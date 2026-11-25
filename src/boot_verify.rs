@@ -126,7 +126,7 @@ pub(crate) fn execute(
                 host.warn(&format!(
                     "could not enter the health trial ({e}); committing without the health gate"
                 ));
-                commit_and_clear(marker, base_dir, host, Some(TRIAL_UNAVAILABLE), false);
+                return commit_and_clear(marker, base_dir, host, Some(TRIAL_UNAVAILABLE), false);
             }
             Ok(false)
         }
@@ -134,8 +134,7 @@ pub(crate) fn execute(
             if note == Some(GATE_UNAVAILABLE) {
                 host.warn("health gate unavailable; committing without the health gate");
             }
-            commit_and_clear(marker, base_dir, host, note, true);
-            Ok(false)
+            commit_and_clear(marker, base_dir, host, note, true)
         }
         BootAction::Interrupted => {
             let mut record = OutcomeRecord::for_marker(marker, Outcome::Interrupted);
@@ -159,30 +158,30 @@ pub(crate) fn execute(
     }
 }
 
-/// Commit, promote the runtime when asked, record and clear. A failed clear is
-/// reported by the host; nothing reboots on this path.
+/// Commit, promote the runtime when asked, record and clear. Nothing reboots
+/// on the success path. A commit that fails fails the update: every loader
+/// reverts an uncommitted slot on its own within a few boots, so promoting the
+/// new runtime here would leave the old OS running the new runtime's
+/// extensions later. Roll back now instead, with no promotion, and return
+/// whether that moved the boot target and sent the machine to reboot.
 fn commit_and_clear(
     marker: &PendingUpdate,
     base_dir: &Path,
     host: &impl BootHost,
     note: Option<&'static str>,
     promote: bool,
-) {
-    let committed = host.commit(marker);
+) -> Result<bool, SystemdError> {
+    if let Err(e) = host.commit(marker) {
+        return roll_back(marker, base_dir, host, &format!("commit failed: {e}"));
+    }
     if promote {
         host.promote_runtime(marker);
     }
-    let mut record = match &committed {
-        Ok(()) => OutcomeRecord::for_marker(marker, Outcome::Verified),
-        Err(e) => {
-            let mut r = OutcomeRecord::for_marker(marker, Outcome::CommitFailed);
-            r.reason = Some(e.clone());
-            r
-        }
-    };
+    let mut record = OutcomeRecord::for_marker(marker, Outcome::Verified);
     record.note = note.map(str::to_string);
     host.record(base_dir, record);
     let _ = host.clear_marker(base_dir);
+    Ok(false)
 }
 
 /// Roll back, record, clear, and reboot when the target moved. A marker that
@@ -526,16 +525,41 @@ mod tests {
     }
 
     #[test]
-    fn boot_exec_commit_error_records_commit_failed_and_still_promotes_and_clears() {
+    fn boot_exec_commit_error_rolls_back_without_promoting_and_reboots() {
         let host = FakeHost {
             commit_error: Some("efibootmgr exploded"),
             ..Default::default()
         };
-        run(BootAction::CommitAndClear { note: None }, &host).unwrap();
-        assert_eq!(host.calls(), ["commit", "promote", "record", "clear"]);
+        let moved = run(BootAction::CommitAndClear { note: None }, &host).unwrap();
+        assert!(moved);
+        assert_eq!(
+            host.calls(),
+            ["commit", "rollback", "record", "clear", "reboot"]
+        );
         let rec = host.records.borrow()[0].clone();
-        assert_eq!(rec.outcome, Outcome::CommitFailed);
-        assert_eq!(rec.reason.as_deref(), Some("efibootmgr exploded"));
+        assert_eq!(rec.outcome, Outcome::RolledBack);
+        assert_eq!(
+            rec.reason.as_deref(),
+            Some("commit failed: efibootmgr exploded")
+        );
+    }
+
+    #[test]
+    fn boot_exec_commit_error_with_a_failed_rollback_records_rollback_failed_and_no_reboot() {
+        let host = FakeHost {
+            commit_error: Some("efibootmgr exploded"),
+            rollback: Some(Err("slot write failed")),
+            ..Default::default()
+        };
+        let moved = run(BootAction::CommitAndClear { note: None }, &host).unwrap();
+        assert!(!moved);
+        assert_eq!(host.calls(), ["commit", "rollback", "record", "clear"]);
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::RollbackFailed);
+        assert_eq!(
+            rec.reason.as_deref(),
+            Some("commit failed: efibootmgr exploded; rollback failed: slot write failed")
+        );
     }
 
     #[test]
