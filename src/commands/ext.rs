@@ -2728,9 +2728,25 @@ fn scan_extensions_from_all_sources_with_verbosity(
         }
     } // end !used_manifest
 
-    // Convert map to vector
-    extensions.extend(extension_map.into_values());
+    // Convert map to vector in a fixed order. A HashMap iterates in a random
+    // order that changes from one merge to the next, and the post-merge hooks
+    // are collected in this order. Sort by merge priority (manifest order:
+    // the highest index is manifest[0]), then by name for extensions without
+    // one.
+    extensions.extend(sorted_by_merge_priority(extension_map.into_values()));
     Ok(extensions)
+}
+
+/// Order extensions by merge priority, highest first (manifest order), then
+/// by name, so that the hook scan order is the same at every merge.
+fn sorted_by_merge_priority(extensions: impl IntoIterator<Item = Extension>) -> Vec<Extension> {
+    let mut sorted: Vec<Extension> = extensions.into_iter().collect();
+    sorted.sort_by(|a, b| {
+        b.merge_index
+            .cmp(&a.merge_index)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    sorted
 }
 
 /// Scan a single directory for directory-based extensions
@@ -3827,6 +3843,25 @@ fn is_pre_daemon_reload_command(command: &str) -> bool {
     PRE_DAEMON_RELOAD_COMMANDS.contains(&first_word)
 }
 
+/// Order of the systemd setup hooks after daemon-reload: users and groups
+/// first, then the tmpfiles lines that may name them, then everything else.
+///
+/// avocado-cli adds `systemd-sysusers` to each extension that ships a
+/// `sysusers.d` file and `systemd-tmpfiles --create` to each one that ships a
+/// `tmpfiles.d` file. The hooks are de-duplicated in extension scan order, so
+/// an extension with only a `tmpfiles.d` file that is scanned first would run
+/// `systemd-tmpfiles --create` before any `systemd-sysusers`. When `/etc` does
+/// not have those users yet, every line that names one of them then fails
+/// and the hook exits 65. systemd orders its own units the same way
+/// (`systemd-tmpfiles-setup.service` runs after `systemd-sysusers.service`).
+fn post_reload_hook_rank(command: &str) -> u8 {
+    match command.split_whitespace().next().unwrap_or("") {
+        "systemd-sysusers" => 0,
+        "systemd-tmpfiles" => 1,
+        _ => 2,
+    }
+}
+
 /// Pluralization helper for narration summaries ("" for 1, "s" otherwise).
 fn plural(n: usize) -> &'static str {
     if n == 1 {
@@ -3891,7 +3926,7 @@ fn extract_service_names(commands: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod narration_tests {
-    use super::{extract_service_names, parse_merged_count, plural};
+    use super::{extract_service_names, parse_merged_count, plural, post_reload_hook_rank};
 
     #[test]
     fn plural_suffix() {
@@ -3916,6 +3951,29 @@ mod narration_tests {
         assert_eq!(parse_merged_count(""), 0);
         assert_eq!(parse_merged_count("not json"), 0);
         assert_eq!(parse_merged_count("[]"), 0);
+    }
+
+    #[test]
+    fn sysusers_hooks_run_before_tmpfiles_hooks() {
+        // Scan order as it was seen on a device: an extension with only a
+        // tmpfiles.d file came before avocado-ext-dev, whose sysusers hook
+        // creates the users that the tmpfiles lines name.
+        let mut cmds = vec![
+            "systemd-tmpfiles --create".to_string(),
+            "systemctl restart some.service".to_string(),
+            "systemd-sysusers".to_string(),
+            "networkctl reload".to_string(),
+        ];
+        cmds.sort_by_key(|cmd| post_reload_hook_rank(cmd));
+        assert_eq!(
+            cmds,
+            vec![
+                "systemd-sysusers".to_string(),
+                "systemd-tmpfiles --create".to_string(),
+                "systemctl restart some.service".to_string(),
+                "networkctl reload".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -3950,9 +4008,12 @@ fn process_post_merge_tasks_for_extensions(
     }
 
     // Split commands into pre-daemon-reload (depmod, ldconfig) and post-daemon-reload
-    let (pre_reload, post_reload): (Vec<_>, Vec<_>) = unique_commands
+    let (pre_reload, mut post_reload): (Vec<_>, Vec<_>) = unique_commands
         .into_iter()
         .partition(|cmd| is_pre_daemon_reload_command(cmd));
+    // Users before tmpfiles before services; a stable sort keeps the scan
+    // order within each group.
+    post_reload.sort_by_key(|cmd| post_reload_hook_rank(cmd));
 
     // Phase 1: Run depmod/ldconfig so modules and libraries are available.
     // Per-command detail is verbose-only; the summary line is the headline.
@@ -4646,6 +4707,43 @@ mod tests {
             }
             other => panic!("wrong variant: {other}"),
         }
+    }
+
+    // --- hook scan order (avocadoctl #56) ---
+
+    /// The extensions come out of a HashMap, whose order changes from one
+    /// merge to the next. The scan order must not: it is manifest order
+    /// (highest merge index first), then name for extensions outside the
+    /// manifest.
+    #[test]
+    fn extensions_are_scanned_in_manifest_order() {
+        let ext = |name: &str, merge_index: Option<usize>| Extension {
+            name: name.to_string(),
+            version: None,
+            path: PathBuf::from("/"),
+            is_sysext: true,
+            is_confext: false,
+            image_type: ImageTypeTag::Directory,
+            merge_index,
+        };
+        let mut map = std::collections::HashMap::new();
+        for e in [
+            ext("zz-loose", None),
+            ext("ext-dev", Some(1)),
+            ext("tmpfiles-only", Some(2)),
+            ext("aa-loose", None),
+            ext("bsp", Some(0)),
+        ] {
+            map.insert(e.name.clone(), e);
+        }
+        let names: Vec<String> = sorted_by_merge_priority(map.into_values())
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names,
+            ["tmpfiles-only", "ext-dev", "bsp", "aa-loose", "zz-loose"]
+        );
     }
 
     // --- merge hook failure visibility (ENG-2803) ---

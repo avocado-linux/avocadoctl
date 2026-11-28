@@ -2740,3 +2740,69 @@ fn test_ext_refresh_executes_on_unmerge_before_unmerge() {
     // Verify that both pre-unmerge and post-merge commands are executed in order
     // Pre-unmerge commands should appear before unmerge, post-merge should appear after merge
 }
+
+/// systemd-sysusers runs before systemd-tmpfiles at each merge, whatever the
+/// order of the hooks in the extension release files (avocadoctl #56).
+///
+/// An extension with only a tmpfiles.d file that was scanned before the one
+/// with the sysusers.d file used to run `systemd-tmpfiles --create` first, so
+/// every tmpfiles line naming one of those users failed with exit 65.
+#[test]
+fn test_ext_refresh_runs_sysusers_before_tmpfiles() {
+    let current_dir = std::env::current_dir().expect("Failed to get current directory");
+    let fixtures_path = current_dir.join("tests/fixtures");
+
+    let work = TempDir::new().expect("Failed to create temp directory");
+    let release_dir = work.path().join("extension-release.d");
+    fs::create_dir_all(&release_dir).unwrap();
+    // One file keeps the scan order fixed: the tmpfiles hook comes first.
+    fs::write(
+        release_dir.join("extension-release.tmpfiles-then-sysusers"),
+        "ID=_any\n\
+         AVOCADO_ON_MERGE=\"systemd-tmpfiles --create\"\n\
+         AVOCADO_ON_MERGE=\"systemd-sysusers\"\n",
+    )
+    .unwrap();
+
+    let mocks = work.path().join("bin");
+    fs::create_dir_all(&mocks).unwrap();
+    for name in ["mock-systemd-sysusers", "mock-systemd-tmpfiles"] {
+        let path = mocks.join(name);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}:{}",
+        mocks.to_string_lossy(),
+        fixtures_path.to_string_lossy(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let (output, _temp_dir) = run_avocadoctl_with_isolated_env(
+        &["ext", "refresh", "--verbose"],
+        &[
+            (
+                "AVOCADO_EXTENSION_RELEASE_DIR",
+                &release_dir.to_string_lossy(),
+            ),
+            ("PATH", &path),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "ext refresh should succeed: {stdout}"
+    );
+
+    let sysusers = stdout
+        .find("post-merge: running: systemd-sysusers")
+        .expect("the sysusers hook should run");
+    let tmpfiles = stdout
+        .find("post-merge: running: systemd-tmpfiles --create")
+        .expect("the tmpfiles hook should run");
+    assert!(
+        sysusers < tmpfiles,
+        "systemd-sysusers must run before systemd-tmpfiles --create:\n{stdout}"
+    );
+}
