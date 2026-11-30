@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
@@ -2023,8 +2023,17 @@ impl EfiBootHost for SystemEfiHost {
         let booted = read_loader_device_part_uuid().map_err(|e| {
             OsUpdateError::ActivationFailed(format!("the booted disk is unknown: {e}"))
         })?;
-        slot_partition_on_booted_disk(Path::new("/sys/class/block"), &booted, label)
-            .map_err(OsUpdateError::ActivationFailed)
+        slot_partition_on_booted_disk(
+            Path::new("/sys/class/block"),
+            Path::new("/dev"),
+            partuuid_source(
+                &fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
+                &proc_cmdline(),
+            ),
+            &booted,
+            label,
+        )
+        .map_err(OsUpdateError::ActivationFailed)
     }
 
     fn lock_nvram(&self) -> Result<NvramLock, OsUpdateError> {
@@ -2047,9 +2056,9 @@ impl EfiBootHost for SystemEfiHost {
 /// another disk, and the initrd runs verify/commit/rollback before the boot
 /// oneshot has removed those.
 ///
-/// When the partition cannot be found - no LoaderDevicePartUUID, a kernel
-/// before 6.13 that publishes no PARTUUID in its uevents, a cloned disk -
-/// an entry is still matched by label alone, as before, and none is created.
+/// When the partition cannot be found - no LoaderDevicePartUUID, a cloned
+/// disk, an unreadable disk - an entry is still matched by label alone, as
+/// before, and none is created.
 /// Failing instead would turn a rollback in the initrd into a failed image
 /// left running, which is worse than the stale-entry risk.
 fn apply_efibootmgr_action(
@@ -2298,13 +2307,286 @@ fn devices_where(
     Ok(names)
 }
 
-/// The one partition carrying `partuuid`, read from each device's uevent
-/// rather than /dev/disk/by-partuuid, which names only one of several. More
-/// than one means a disk flashed from the same image is attached; neither
-/// firmware's HD() path nor udev can tell the copies apart, so nothing may be
-/// pointed at either.
-fn unique_partition_with_partuuid(sysblock: &Path, partuuid: &str) -> Result<String, String> {
-    let mut parts = devices_where(sysblock, "PARTUUID", |u| u.eq_ignore_ascii_case(partuuid))?;
+/// Where partition PARTUUIDs are read from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PartuuidSource {
+    Uevent,
+    /// The uevent, else the GPT entry covering the partition. `force_gpt` is
+    /// the kernel's `gpt` parameter.
+    UeventOrGpt {
+        force_gpt: bool,
+    },
+}
+
+/// Partition uevents carry PARTUUID from 6.13 on (758737d86f8a, "block: add
+/// partition uuid into uevent as "PARTUUID""). Before that the GPT is read.
+fn partuuid_source(osrelease: &str, cmdline: &str) -> PartuuidSource {
+    match kernel_version(osrelease) {
+        Some(version) if version < (6, 13) => PartuuidSource::UeventOrGpt {
+            force_gpt: kernel_forces_gpt(cmdline),
+        },
+        // Unparseable: uevent only, which never reads a disk.
+        _ => PartuuidSource::Uevent,
+    }
+}
+
+/// (major, minor) of a kernel release such as `6.6.151-yocto-standard`.
+fn kernel_version(osrelease: &str) -> Option<(u32, u32)> {
+    let number = |s: &str| {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        s[..end].parse().ok()
+    };
+    let mut parts = osrelease.trim().splitn(3, '.');
+    Some((number(parts.next()?)?, number(parts.next()?)?))
+}
+
+fn read_sysfs_u64(path: &Path) -> Result<u64, String> {
+    fs::read_to_string(path)
+        .map_err(|e| read_err(path, e))?
+        .trim()
+        .parse()
+        .map_err(|e| format!("cannot parse {}: {e}", path.display()))
+}
+
+/// `part`'s PARTUUID: from its uevent, or with [`PartuuidSource::UeventOrGpt`]
+/// from the entry in the disk's GPT, read through `dev`, that the partition
+/// was created from. `None` for a device that is not a partition or has no
+/// such entry.
+fn partition_uuid(
+    sysblock: &Path,
+    dev: &Path,
+    part: &str,
+    source: PartuuidSource,
+) -> Result<Option<String>, String> {
+    let dir = sysblock.join(part);
+    match uevent_value(&dir, "PARTUUID") {
+        Ok(Some(uuid)) => return Ok(Some(uuid)),
+        Ok(None) => {}
+        Err(e) if is_absent(&e) => return Ok(None),
+        Err(e) => return Err(read_err(&dir.join("uevent"), e)),
+    }
+    let PartuuidSource::UeventOrGpt { force_gpt } = source else {
+        return Ok(None);
+    };
+    let Some((disk, number)) = partition_location(sysblock, part)? else {
+        return Ok(None);
+    };
+    let sectors = (
+        read_sysfs_u64(&dir.join("start"))?,
+        read_sysfs_u64(&dir.join("size"))?,
+    );
+    gpt_entry_uuid(sysblock, dev, &disk, number, sectors, force_gpt)
+}
+
+const GPT_HEADER_MIN_SIZE: usize = 92;
+const GPT_ENTRY_SIZE: usize = 128;
+/// The kernel's cap on a GPT entry array (KMALLOC_MAX_SIZE with 4 KiB pages).
+const GPT_MAX_ENTRIES_BYTES: u64 = 4 << 20;
+
+/// Whether `cmdline` carries the kernel's `gpt` parameter (`force_gpt`).
+fn kernel_forces_gpt(cmdline: &str) -> bool {
+    // __setup() matches by prefix.
+    kernel_param_names(cmdline)
+        .iter()
+        .any(|name| name.starts_with(b"gpt"))
+}
+
+/// Parameter names on a kernel command line, split as the kernel's
+/// next_arg() splits them, up to the `--` that starts init's arguments.
+fn kernel_param_names(cmdline: &str) -> Vec<&[u8]> {
+    let is_space = |b: u8| matches!(b, b'\t'..=b'\r' | b' ' | 0xa0);
+    let mut rest = cmdline.as_bytes();
+    let mut names = Vec::new();
+    loop {
+        let Some(start) = rest.iter().position(|&b| !is_space(b)) else {
+            return names;
+        };
+        rest = &rest[start..];
+        let quoted = rest[0] == b'"';
+        let arg = if quoted { &rest[1..] } else { rest };
+        let (mut in_quote, mut equals, mut end) = (quoted, 0, 0);
+        while end < arg.len() && (in_quote || !is_space(arg[end])) {
+            if equals == 0 && arg[end] == b'=' {
+                equals = end;
+            }
+            if arg[end] == b'"' {
+                in_quote = !in_quote;
+            }
+            end += 1;
+        }
+        let name = match &arg[..end] {
+            _ if equals > 0 => &arg[..equals],
+            [name @ .., b'"'] if quoted => name,
+            name => name,
+        };
+        if equals == 0 && name == b"--" {
+            return names;
+        }
+        names.push(name);
+        rest = arg.get(end + 1..).unwrap_or_default();
+    }
+}
+
+fn le32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().expect("4-byte slice"))
+}
+
+fn le64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().expect("8-byte slice"))
+}
+
+/// The unique GUID of GPT entry `number` (1-based, as the kernel numbers
+/// partitions) on `disk`, from the table the kernel's find_valid_gpt() picks.
+/// `None` when the disk has no GPT, or the entry is unused or does not span
+/// `sectors`, the partition's (start, size) in 512-byte sectors.
+fn gpt_entry_uuid(
+    sysblock: &Path,
+    dev: &Path,
+    disk: &str,
+    number: u32,
+    sectors: (u64, u64),
+    force_gpt: bool,
+) -> Result<Option<String>, String> {
+    let lbs_path = sysblock.join(disk).join("queue/logical_block_size");
+    let lbs = read_sysfs_u64(&lbs_path)?;
+    if lbs < 512 {
+        return Err(format!("{} is {lbs}", lbs_path.display()));
+    }
+    let path = dev.join(disk);
+    let mut file = fs::File::open(&path).map_err(|e| read_err(&path, e))?;
+    let blocks = file
+        .seek(SeekFrom::End(0))
+        .map_err(|e| read_err(&path, e))?
+        / lbs;
+    let read_at = |offset: u64, len: usize| -> Result<Vec<u8>, String> {
+        let mut buf = vec![0; len];
+        file.read_exact_at(&mut buf, offset)
+            .map_err(|e| read_err(&path, e))?;
+        Ok(buf)
+    };
+
+    let mbr = read_at(0, 512)?;
+    let signed = mbr[510..] == [0x55, 0xaa];
+    let records = mbr[446..510].as_chunks::<16>().0;
+    let pmbr = signed && records.iter().any(|r| r[4] == 0xee && le32_at(r, 8) == 1);
+    let mut entries = None;
+    if pmbr || force_gpt {
+        entries = gpt_entries(&read_at, &path, 1, lbs, blocks)?;
+    }
+    if entries.is_none() && force_gpt && blocks > 0 {
+        entries = gpt_entries(&read_at, &path, blocks - 1, lbs, blocks)?;
+    }
+    let Some(entries) = entries else {
+        // The MBR parser skips any disk with an 0xEE record, so the kernel
+        // found this partition in a table we did not.
+        if signed && records.iter().any(|r| r[4] == 0xee) {
+            return Err(format!(
+                "{} has a GPT protective MBR but no GPT the kernel accepts",
+                path.display()
+            ));
+        }
+        return Ok(None);
+    };
+    // A partition from partx, addpart or blkdevparts= can share a number with
+    // an entry it does not cover.
+    let ssz = lbs / 512;
+    let covers = |e: &[u8]| {
+        let (first, last) = (le64_at(e, 32), le64_at(e, 40));
+        let size = last.checked_sub(first).and_then(|n| n.checked_add(1));
+        first.checked_mul(ssz) == Some(sectors.0)
+            && size.and_then(|n| n.checked_mul(ssz)) == Some(sectors.1)
+    };
+    let entry = (number as usize)
+        .checked_sub(1)
+        .and_then(|i| entries.as_chunks::<GPT_ENTRY_SIZE>().0.get(i))
+        .filter(|e| e[..16].iter().any(|&b| b != 0) && covers(*e));
+    Ok(entry.map(|e| {
+        let guid: [u8; 16] = e[16..32].try_into().expect("16-byte slice");
+        uuid::Uuid::from_bytes_le(guid).to_string()
+    }))
+}
+
+/// The entry array of the GPT header at `lba` on a disk of `blocks` blocks,
+/// or `None` when the kernel's is_gpt_valid() rejects the header or array.
+fn gpt_entries(
+    read_at: &impl Fn(u64, usize) -> Result<Vec<u8>, String>,
+    disk: &Path,
+    lba: u64,
+    lbs: u64,
+    blocks: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    if lba >= blocks {
+        return Ok(None);
+    }
+    let block = read_at(lba * lbs, lbs as usize)?;
+    let (le32, le64) = (|o| le32_at(&block, o), |o| le64_at(&block, o));
+    let size = le32(12) as usize;
+    if &block[..8] != b"EFI PART" || !(GPT_HEADER_MIN_SIZE..=block.len()).contains(&size) {
+        return Ok(None);
+    }
+    let mut header = block[..size].to_vec();
+    header[16..20].fill(0);
+    let (first_usable, last_usable) = (le64(40), le64(48));
+    if crc32fast::hash(&header) != le32(16)
+        || le64(24) != lba
+        || first_usable >= blocks
+        || last_usable >= blocks
+        || last_usable < first_usable
+        || le32(84) as usize != GPT_ENTRY_SIZE
+    {
+        return Ok(None);
+    }
+    let len = u64::from(le32(80)) * GPT_ENTRY_SIZE as u64;
+    if len > GPT_MAX_ENTRIES_BYTES {
+        // Skipping it could hide a duplicate PARTUUID on a kernel with a higher cap.
+        return Err(format!(
+            "the GPT header at LBA {lba} of {} declares a {len}-byte entry array, \
+             more than the {GPT_MAX_ENTRIES_BYTES} bytes checked",
+            disk.display()
+        ));
+    }
+    let offset = le64(72).checked_mul(lbs);
+    let end = offset.and_then(|o| o.checked_add(len));
+    let (Some(offset), Some(end)) = (offset, end) else {
+        return Ok(None);
+    };
+    if len == 0 || end > blocks * lbs {
+        return Ok(None);
+    }
+    let entries = read_at(offset, len as usize)?;
+    Ok((crc32fast::hash(&entries) == le32(88)).then_some(entries))
+}
+
+/// The one partition carrying `partuuid`, read per partition rather than from
+/// /dev/disk/by-partuuid, which names only one of several. More than one means
+/// a disk flashed from the same image is attached; neither firmware's HD()
+/// path nor udev can tell the copies apart, so nothing may be pointed at
+/// either.
+fn unique_partition_with_partuuid(
+    sysblock: &Path,
+    dev: &Path,
+    source: PartuuidSource,
+    partuuid: &str,
+) -> Result<String, String> {
+    let matches = |u: &str| u.eq_ignore_ascii_case(partuuid);
+    if source == PartuuidSource::Uevent {
+        return only_one(devices_where(sysblock, "PARTUUID", matches)?, partuuid);
+    }
+    let mut parts = Vec::new();
+    for entry in fs::read_dir(sysblock).map_err(|e| read_err(sysblock, e))? {
+        let entry = entry.map_err(|e| read_err(sysblock, e))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if partition_uuid(sysblock, dev, &name, source)?.is_some_and(|u| matches(&u)) {
+            parts.push(name);
+        }
+    }
+    parts.sort();
+    only_one(parts, partuuid)
+}
+
+fn only_one(mut parts: Vec<String>, partuuid: &str) -> Result<String, String> {
     match parts.len() {
         0 => Err(format!("no partition carries PARTUUID {partuuid}")),
         1 => Ok(parts.remove(0)),
@@ -2320,21 +2602,21 @@ fn unique_partition_with_partuuid(sysblock: &Path, partuuid: &str) -> Result<Str
 /// `booted_esp`, the way meta-avocado's avocado-efi-slot-entries finds it.
 fn slot_partition_on_booted_disk(
     sysblock: &Path,
+    dev: &Path,
+    source: PartuuidSource,
     booted_esp: &str,
     label: &str,
 ) -> Result<SlotPartition, String> {
-    let esp = unique_partition_with_partuuid(sysblock, booted_esp)?;
+    let esp = unique_partition_with_partuuid(sysblock, dev, source, booted_esp)?;
     let (disk, _) = partition_location(sysblock, &esp)?
         .ok_or_else(|| format!("cannot find the disk holding the booted ESP {esp}"))?;
     let part = partition_on_disk(sysblock, &disk, label)?;
-    let part_dir = sysblock.join(&part);
-    let partuuid = uevent_value(&part_dir, "PARTUUID")
-        .map_err(|e| read_err(&part_dir.join("uevent"), e))?
+    let partuuid = partition_uuid(sysblock, dev, &part, source)?
         .filter(|u| u.len() == 36)
         .ok_or_else(|| format!("{part} has no PARTUUID"))?
         .to_ascii_lowercase();
     // A second disk carrying just this partition's copy is refused too.
-    unique_partition_with_partuuid(sysblock, &partuuid)?;
+    unique_partition_with_partuuid(sysblock, dev, source, &partuuid)?;
     let (_, number) = partition_location(sysblock, &part)?
         .ok_or_else(|| format!("cannot find the partition number of {part}"))?;
     Ok(SlotPartition {
@@ -4766,8 +5048,8 @@ PRETTY_NAME="Avocado Linux 2024.1"
 
     #[test]
     fn an_unlocatable_partition_falls_back_to_the_label_for_an_existing_entry() {
-        // No LoaderDevicePartUUID, or a kernel with no PARTUUID in its
-        // uevents: a rollback must still reach the previous slot.
+        // No LoaderDevicePartUUID, or a cloned disk: a rollback must still
+        // reach the previous slot.
         let mut host = FakeEfiHost::new(vec![R8000_SLOTS]);
         host.partitions
             .insert("boot-a", Err("the booted disk is unknown".to_string()));
@@ -5112,7 +5394,13 @@ PRETTY_NAME="Avocado Linux 2024.1"
     fn the_slot_partition_is_found_on_the_booted_disk() {
         let sys = fake_sysblock_uevents(&[BOOTED_SDA]);
         assert_eq!(
-            slot_partition_on_booted_disk(sys.path(), A_UUID, "boot-b"),
+            slot_partition_on_booted_disk(
+                sys.path(),
+                Path::new(NO_DEV),
+                PRE_6_13,
+                A_UUID,
+                "boot-b"
+            ),
             Ok(slot_partition(2, B_UUID))
         );
     }
@@ -5129,7 +5417,13 @@ PRETTY_NAME="Avocado Linux 2024.1"
         );
         let sys = fake_sysblock_uevents(&[stick, BOOTED_SDA]);
         assert_eq!(
-            slot_partition_on_booted_disk(sys.path(), A_UUID, "boot-b"),
+            slot_partition_on_booted_disk(
+                sys.path(),
+                Path::new(NO_DEV),
+                PRE_6_13,
+                A_UUID,
+                "boot-b"
+            ),
             Ok(slot_partition(2, B_UUID))
         );
     }
@@ -5145,7 +5439,13 @@ PRETTY_NAME="Avocado Linux 2024.1"
         );
         let sys = fake_sysblock_uevents(&[nvme]);
         assert_eq!(
-            slot_partition_on_booted_disk(sys.path(), A_UUID, "boot-b"),
+            slot_partition_on_booted_disk(
+                sys.path(),
+                Path::new(NO_DEV),
+                PRE_6_13,
+                A_UUID,
+                "boot-b"
+            ),
             Ok(SlotPartition {
                 disk: "/dev/nvme0n1".to_string(),
                 number: 2,
@@ -5161,7 +5461,14 @@ PRETTY_NAME="Avocado Linux 2024.1"
             &[("sdb1", 1, "boot-a", A_UUID), ("sdb2", 2, "boot-b", B_UUID)],
         );
         let sys = fake_sysblock_uevents(&[BOOTED_SDA, clone]);
-        let err = slot_partition_on_booted_disk(sys.path(), A_UUID, "boot-b").unwrap_err();
+        let err = slot_partition_on_booted_disk(
+            sys.path(),
+            Path::new(NO_DEV),
+            PRE_6_13,
+            A_UUID,
+            "boot-b",
+        )
+        .unwrap_err();
         assert!(err.contains("sda1") && err.contains("sdb1"), "{err}");
     }
 
@@ -5176,7 +5483,8 @@ PRETTY_NAME="Avocado Linux 2024.1"
         let uevent = sys.path().join("sdb1/uevent");
         fs::remove_file(&uevent).unwrap();
         fs::create_dir(&uevent).unwrap();
-        let err = unique_partition_with_partuuid(sys.path(), A_UUID).unwrap_err();
+        let err = unique_partition_with_partuuid(sys.path(), Path::new(NO_DEV), PRE_6_13, A_UUID)
+            .unwrap_err();
         assert!(err.starts_with("cannot read "), "{err}");
         assert!(err.contains("sdb1/uevent"), "{err}");
     }
@@ -5185,7 +5493,14 @@ PRETTY_NAME="Avocado Linux 2024.1"
     fn a_clone_of_only_the_slot_partition_is_refused() {
         let partial: (&str, &[FakePart]) = ("sdb", &[("sdb2", 2, "boot-b", B_UUID)]);
         let sys = fake_sysblock_uevents(&[BOOTED_SDA, partial]);
-        let err = slot_partition_on_booted_disk(sys.path(), A_UUID, "boot-b").unwrap_err();
+        let err = slot_partition_on_booted_disk(
+            sys.path(),
+            Path::new(NO_DEV),
+            PRE_6_13,
+            A_UUID,
+            "boot-b",
+        )
+        .unwrap_err();
         assert!(err.contains("sda2") && err.contains("sdb2"), "{err}");
     }
 
@@ -5194,6 +5509,8 @@ PRETTY_NAME="Avocado Linux 2024.1"
         let sys = fake_sysblock_uevents(&[BOOTED_SDA]);
         let err = slot_partition_on_booted_disk(
             sys.path(),
+            Path::new(NO_DEV),
+            PRE_6_13,
             "ffffffff-0000-4000-8000-000000000000",
             "boot-b",
         )
@@ -5212,7 +5529,14 @@ PRETTY_NAME="Avocado Linux 2024.1"
             &[("sdb2", 2, "boot-b", "11111111-0000-4000-8000-000000000002")],
         );
         let sys = fake_sysblock_uevents(&[only_a, stick]);
-        let err = slot_partition_on_booted_disk(sys.path(), A_UUID, "boot-b").unwrap_err();
+        let err = slot_partition_on_booted_disk(
+            sys.path(),
+            Path::new(NO_DEV),
+            PRE_6_13,
+            A_UUID,
+            "boot-b",
+        )
+        .unwrap_err();
         assert!(
             err.contains("no partition labeled 'boot-b' on /dev/sda"),
             "{err}"
@@ -5234,7 +5558,14 @@ PRETTY_NAME="Avocado Linux 2024.1"
             ],
         );
         let sys = fake_sysblock_uevents(&[prefixed]);
-        let err = slot_partition_on_booted_disk(sys.path(), A_UUID, "boot-b").unwrap_err();
+        let err = slot_partition_on_booted_disk(
+            sys.path(),
+            Path::new(NO_DEV),
+            PRE_6_13,
+            A_UUID,
+            "boot-b",
+        )
+        .unwrap_err();
         assert!(
             err.contains("no partition labeled 'boot-b' on /dev/sda"),
             "{err}"
@@ -5249,8 +5580,387 @@ PRETTY_NAME="Avocado Linux 2024.1"
             &[("sda1", 1, "boot-a", A_UUID), ("sda2", 2, "boot-b", "")],
         );
         let sys = fake_sysblock_uevents(&[empty]);
-        let err = slot_partition_on_booted_disk(sys.path(), A_UUID, "boot-b").unwrap_err();
+        let err = slot_partition_on_booted_disk(
+            sys.path(),
+            Path::new(NO_DEV),
+            PRE_6_13,
+            A_UUID,
+            "boot-b",
+        )
+        .unwrap_err();
         assert!(err.contains("sda2 has no PARTUUID"), "{err}");
+    }
+
+    /// Stands in for /dev where no disk may be read.
+    const NO_DEV: &str = "/nonexistent/dev";
+
+    const SECTOR: usize = 512;
+
+    const PRE_6_13: PartuuidSource = PartuuidSource::UeventOrGpt { force_gpt: false };
+    const PRE_6_13_GPT: PartuuidSource = PartuuidSource::UeventOrGpt { force_gpt: true };
+
+    /// First and last LBA of GPT entry `n` in [`gpt_disk`]. The reader does
+    /// not bound entries by the disk size, so the images stay small.
+    fn entry_lbas(n: u32) -> (u64, u64) {
+        let first = u64::from(n) * 2048;
+        (first, first + 1023)
+    }
+
+    /// Writes the sysfs start and size of `part`, in 512-byte sectors, as the
+    /// kernel derives them from GPT entry `n` of a disk with `lbs`-byte blocks.
+    fn set_part_sectors_from_entry(sysblock: &Path, part: &str, n: u32, lbs: u64) {
+        let (first, last) = entry_lbas(n);
+        let ssz = lbs / 512;
+        set_part_sectors(sysblock, part, first * ssz, (last - first + 1) * ssz);
+    }
+
+    fn set_part_sectors(sysblock: &Path, part: &str, start: u64, size: u64) {
+        let dir = sysblock.join(part);
+        fs::write(dir.join("start"), format!("{start}\n")).unwrap();
+        fs::write(dir.join("size"), format!("{size}\n")).unwrap();
+    }
+
+    fn strip_uevent_partuuid(sysblock: &Path, part: &str) {
+        let uevent = sysblock.join(part).join("uevent");
+        let text = fs::read_to_string(&uevent).unwrap();
+        let kept: String = text
+            .lines()
+            .filter(|l| !l.starts_with("PARTUUID="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&uevent, kept).unwrap();
+    }
+
+    /// A disk image with a protective MBR and primary and backup GPTs of
+    /// `slots` entries giving entry `n` (1-based) the GUID `uuid` for each
+    /// `(n, uuid)`.
+    fn gpt_disk(parts: &[(u32, &str)], slots: usize) -> Vec<u8> {
+        gpt_disk_with_block_size(parts, slots, SECTOR)
+    }
+
+    fn gpt_disk_with_block_size(parts: &[(u32, &str)], slots: usize, lbs: usize) -> Vec<u8> {
+        let mut entries = vec![0u8; slots * GPT_ENTRY_SIZE];
+        for (n, uuid) in parts {
+            let e = &mut entries[(*n as usize - 1) * GPT_ENTRY_SIZE..][..GPT_ENTRY_SIZE];
+            e[..16].fill(0xaa);
+            e[16..32].copy_from_slice(&uuid::Uuid::parse_str(uuid).unwrap().to_bytes_le());
+            let (first, last) = entry_lbas(*n);
+            e[32..40].copy_from_slice(&first.to_le_bytes());
+            e[40..48].copy_from_slice(&last.to_le_bytes());
+        }
+        let array = entries.len().div_ceil(lbs);
+        let last = 2 * array + 66;
+        let mut img = vec![0u8; (last + 1) * lbs];
+        img[446 + 4] = 0xee;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[510..512].copy_from_slice(&[0x55, 0xaa]);
+        for (lba, other, entries_lba) in [(1, last, 2), (last, 1, last - array)] {
+            let mut h = vec![0u8; GPT_HEADER_MIN_SIZE];
+            h[..8].copy_from_slice(b"EFI PART");
+            h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            h[12..16].copy_from_slice(&(GPT_HEADER_MIN_SIZE as u32).to_le_bytes());
+            h[24..32].copy_from_slice(&(lba as u64).to_le_bytes());
+            h[32..40].copy_from_slice(&(other as u64).to_le_bytes());
+            h[40..48].copy_from_slice(&(array as u64 + 2).to_le_bytes());
+            h[48..56].copy_from_slice(&((last - array - 1) as u64).to_le_bytes());
+            h[72..80].copy_from_slice(&(entries_lba as u64).to_le_bytes());
+            h[80..84].copy_from_slice(&(slots as u32).to_le_bytes());
+            h[84..88].copy_from_slice(&(GPT_ENTRY_SIZE as u32).to_le_bytes());
+            h[88..92].copy_from_slice(&crc32fast::hash(&entries).to_le_bytes());
+            let crc = crc32fast::hash(&h);
+            h[16..20].copy_from_slice(&crc.to_le_bytes());
+            img[lba * lbs..][..h.len()].copy_from_slice(&h);
+            img[entries_lba * lbs..][..entries.len()].copy_from_slice(&entries);
+        }
+        img
+    }
+
+    fn gpt_image(parts: &[(u32, &str)]) -> Vec<u8> {
+        gpt_disk(parts, 128)
+    }
+
+    /// Applies `edit` to the primary GPT header of `disk` and re-seals its CRC.
+    fn edit_primary_gpt_header(dev: &Path, disk: &str, edit: impl Fn(&mut [u8])) {
+        let mut img = fs::read(dev.join(disk)).unwrap();
+        let h = &mut img[SECTOR..SECTOR + GPT_HEADER_MIN_SIZE];
+        edit(h);
+        h[16..20].fill(0);
+        let crc = crc32fast::hash(h);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        fs::write(dev.join(disk), img).unwrap();
+    }
+
+    /// `disks` as a kernel before 6.13 shows them: no PARTUUID in any uevent,
+    /// each GUID only in the GPT of the disk image at `<dev>/<disk>`.
+    fn fake_pre_6_13(disks: &[(&str, &[FakePart])]) -> (TempDir, TempDir) {
+        let sys = fake_sysblock_uevents(disks);
+        let dev = TempDir::new().unwrap();
+        for (disk, parts) in disks {
+            let queue = sys.path().join(disk).join("queue");
+            fs::create_dir_all(&queue).unwrap();
+            fs::write(queue.join("logical_block_size"), "512\n").unwrap();
+            for &(name, n, ..) in *parts {
+                strip_uevent_partuuid(sys.path(), name);
+                set_part_sectors_from_entry(sys.path(), name, n, 512);
+            }
+            let guids: Vec<(u32, &str)> = parts.iter().map(|&(_, n, _, u)| (n, u)).collect();
+            fs::write(dev.path().join(disk), gpt_image(&guids)).unwrap();
+        }
+        (sys, dev)
+    }
+
+    const CLONE_SDB: (&str, &[FakePart]) = (
+        "sdb",
+        &[("sdb1", 1, "boot-a", A_UUID), ("sdb2", 2, "boot-b", B_UUID)],
+    );
+
+    #[test]
+    fn without_uevent_partuuids_the_slot_partition_is_found_from_the_gpt() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA]);
+        assert_eq!(
+            slot_partition_on_booted_disk(sys.path(), dev.path(), PRE_6_13, A_UUID, "boot-b"),
+            Ok(slot_partition(2, B_UUID))
+        );
+    }
+
+    #[test]
+    fn without_uevent_partuuids_a_cloned_disk_is_still_refused() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA, CLONE_SDB]);
+        let err = slot_partition_on_booted_disk(sys.path(), dev.path(), PRE_6_13, A_UUID, "boot-b")
+            .unwrap_err();
+        assert!(err.contains("sda1") && err.contains("sdb1"), "{err}");
+    }
+
+    #[test]
+    fn without_uevent_partuuids_a_booted_esp_no_gpt_carries_is_an_error() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA]);
+        let missing = "ffffffff-0000-4000-8000-000000000000";
+        let err =
+            slot_partition_on_booted_disk(sys.path(), dev.path(), PRE_6_13, missing, "boot-b")
+                .unwrap_err();
+        assert_eq!(err, format!("no partition carries PARTUUID {missing}"));
+    }
+
+    #[test]
+    fn without_uevent_partuuids_an_unreadable_disk_fails_the_uniqueness_check() {
+        // Skipped, sdb's copy of the booted ESP would go unseen.
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA, CLONE_SDB]);
+        fs::remove_file(dev.path().join("sdb")).unwrap();
+        let err =
+            unique_partition_with_partuuid(sys.path(), dev.path(), PRE_6_13, A_UUID).unwrap_err();
+        assert!(
+            err.starts_with("cannot read ") && err.contains("sdb"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_unused_gpt_entry_gives_its_partition_no_partuuid() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA]);
+        fs::write(dev.path().join("sda"), gpt_image(&[(1, A_UUID)])).unwrap();
+        let err = slot_partition_on_booted_disk(sys.path(), dev.path(), PRE_6_13, A_UUID, "boot-b")
+            .unwrap_err();
+        assert!(err.contains("sda2 has no PARTUUID"), "{err}");
+    }
+
+    const NOT_ACCEPTED: &str = "has a GPT protective MBR but no GPT the kernel accepts";
+
+    #[test]
+    fn a_corrupt_primary_gpt_header_is_an_error_without_the_gpt_parameter() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA]);
+        let mut img = fs::read(dev.path().join("sda")).unwrap();
+        img[SECTOR + 40] ^= 0xff;
+        fs::write(dev.path().join("sda"), img).unwrap();
+        let err =
+            unique_partition_with_partuuid(sys.path(), dev.path(), PRE_6_13, A_UUID).unwrap_err();
+        assert!(err.contains(NOT_ACCEPTED), "{err}");
+        assert_eq!(
+            slot_partition_on_booted_disk(sys.path(), dev.path(), PRE_6_13_GPT, A_UUID, "boot-b"),
+            Ok(slot_partition(2, B_UUID))
+        );
+    }
+
+    #[test]
+    fn a_primary_gpt_with_usable_lbas_beyond_the_disk_is_rejected() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA]);
+        let stale = "5a1e0000-0000-4000-8000-000000000002";
+        let mut img = fs::read(dev.path().join("sda")).unwrap();
+        let array = &mut img[2 * SECTOR..][..128 * GPT_ENTRY_SIZE];
+        array[GPT_ENTRY_SIZE + 16..][..16]
+            .copy_from_slice(&uuid::Uuid::parse_str(stale).unwrap().to_bytes_le());
+        let array_crc = crc32fast::hash(array);
+        let beyond = (img.len() / SECTOR) as u64;
+        fs::write(dev.path().join("sda"), img).unwrap();
+        edit_primary_gpt_header(dev.path(), "sda", |h| {
+            h[48..56].copy_from_slice(&beyond.to_le_bytes());
+            h[88..92].copy_from_slice(&array_crc.to_le_bytes());
+        });
+        let err =
+            unique_partition_with_partuuid(sys.path(), dev.path(), PRE_6_13, A_UUID).unwrap_err();
+        assert!(err.contains(NOT_ACCEPTED), "{err}");
+        assert_eq!(
+            slot_partition_on_booted_disk(sys.path(), dev.path(), PRE_6_13_GPT, A_UUID, "boot-b"),
+            Ok(slot_partition(2, B_UUID))
+        );
+    }
+
+    #[test]
+    fn a_gpt_with_16384_entries_is_read() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA]);
+        let big = gpt_disk(&[(1, A_UUID), (2, B_UUID)], 16384);
+        fs::write(dev.path().join("sda"), big).unwrap();
+        assert_eq!(
+            slot_partition_on_booted_disk(sys.path(), dev.path(), PRE_6_13, A_UUID, "boot-b"),
+            Ok(slot_partition(2, B_UUID))
+        );
+    }
+
+    #[test]
+    fn a_gpt_entry_array_beyond_the_kernel_cap_is_an_error() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA]);
+        edit_primary_gpt_header(dev.path(), "sda", |h| {
+            h[80..84].copy_from_slice(&32769u32.to_le_bytes());
+        });
+        let err =
+            unique_partition_with_partuuid(sys.path(), dev.path(), PRE_6_13, A_UUID).unwrap_err();
+        assert!(err.contains("declares a 4194432-byte entry array"), "{err}");
+    }
+
+    #[test]
+    fn a_protective_mbr_record_starting_at_lba_0_is_rejected() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA]);
+        let mut img = fs::read(dev.path().join("sda")).unwrap();
+        img[446 + 8..446 + 12].fill(0);
+        fs::write(dev.path().join("sda"), img).unwrap();
+        let err =
+            unique_partition_with_partuuid(sys.path(), dev.path(), PRE_6_13, A_UUID).unwrap_err();
+        assert!(err.contains(NOT_ACCEPTED), "{err}");
+        assert_eq!(
+            slot_partition_on_booted_disk(sys.path(), dev.path(), PRE_6_13_GPT, A_UUID, "boot-b"),
+            Ok(slot_partition(2, B_UUID))
+        );
+    }
+
+    #[test]
+    fn a_gpt_without_a_protective_mbr_is_ignored() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA]);
+        let mut img = fs::read(dev.path().join("sda")).unwrap();
+        img[446 + 4] = 0x83;
+        fs::write(dev.path().join("sda"), img).unwrap();
+        let err =
+            unique_partition_with_partuuid(sys.path(), dev.path(), PRE_6_13, A_UUID).unwrap_err();
+        assert_eq!(err, format!("no partition carries PARTUUID {A_UUID}"));
+    }
+
+    #[test]
+    fn from_6_13_a_partition_without_a_uevent_partuuid_never_reads_its_disk() {
+        // sdb1 was added by partx, and sdb cannot be read.
+        let partx: (&str, &[FakePart]) = ("sdb", &[("sdb1", 1, "", "")]);
+        let sys = fake_sysblock_uevents(&[BOOTED_SDA, partx]);
+        strip_uevent_partuuid(sys.path(), "sdb1");
+        assert_eq!(
+            slot_partition_on_booted_disk(
+                sys.path(),
+                Path::new(NO_DEV),
+                PartuuidSource::Uevent,
+                A_UUID,
+                "boot-b"
+            ),
+            Ok(slot_partition(2, B_UUID))
+        );
+    }
+
+    #[test]
+    fn before_6_13_a_partition_its_gpt_entry_does_not_span_gets_no_partuuid() {
+        // sdb carries a copy of the booted GPT, but its partitions came from
+        // blkdevparts=.
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA, CLONE_SDB]);
+        let (first, last) = entry_lbas(1);
+        set_part_sectors(sys.path(), "sdb1", first, last - first);
+        let (first, last) = entry_lbas(2);
+        set_part_sectors(sys.path(), "sdb2", first + 1, last - first + 1);
+        assert_eq!(
+            partition_uuid(sys.path(), dev.path(), "sdb1", PRE_6_13),
+            Ok(None)
+        );
+        assert_eq!(
+            slot_partition_on_booted_disk(sys.path(), dev.path(), PRE_6_13, A_UUID, "boot-b"),
+            Ok(slot_partition(2, B_UUID))
+        );
+    }
+
+    #[test]
+    fn a_gpt_entry_is_matched_in_512_byte_sectors_on_a_4096_byte_block_disk() {
+        let (sys, dev) = fake_pre_6_13(&[BOOTED_SDA]);
+        fs::write(sys.path().join("sda/queue/logical_block_size"), "4096\n").unwrap();
+        let img = gpt_disk_with_block_size(&[(1, A_UUID), (2, B_UUID)], 128, 4096);
+        fs::write(dev.path().join("sda"), img).unwrap();
+        set_part_sectors_from_entry(sys.path(), "sda1", 1, 4096);
+        set_part_sectors_from_entry(sys.path(), "sda2", 2, 4096);
+        assert_eq!(
+            slot_partition_on_booted_disk(sys.path(), dev.path(), PRE_6_13, A_UUID, "boot-b"),
+            Ok(slot_partition(2, B_UUID))
+        );
+    }
+
+    #[test]
+    fn the_kernel_version_is_read_from_plain_and_vendor_releases() {
+        assert_eq!(kernel_version("6.6.151-yocto-standard\n"), Some((6, 6)));
+        assert_eq!(kernel_version("6.12.9"), Some((6, 12)));
+        assert_eq!(kernel_version("6.13-rc1"), Some((6, 13)));
+        assert_eq!(kernel_version("5.15.0-91-generic"), Some((5, 15)));
+        assert_eq!(kernel_version("6.10+"), Some((6, 10)));
+        assert_eq!(kernel_version("7.0"), Some((7, 0)));
+        assert_eq!(kernel_version(""), None);
+        assert_eq!(kernel_version("6"), None);
+        assert_eq!(kernel_version("v6.6"), None);
+        assert_eq!(kernel_version("6.x"), None);
+    }
+
+    #[test]
+    fn only_kernels_before_6_13_read_the_gpt() {
+        assert_eq!(partuuid_source("6.6.151-yocto-standard", "quiet"), PRE_6_13);
+        assert_eq!(partuuid_source("6.12.30", "gpt quiet"), PRE_6_13_GPT);
+        assert_eq!(partuuid_source("6.13.0", "gpt"), PartuuidSource::Uevent);
+        assert_eq!(
+            partuuid_source("6.18.2-yocto-standard", ""),
+            PartuuidSource::Uevent
+        );
+        assert_eq!(partuuid_source("7.0.1", ""), PartuuidSource::Uevent);
+        assert_eq!(partuuid_source("", "gpt"), PartuuidSource::Uevent);
+    }
+
+    #[test]
+    fn the_gpt_kernel_parameter_is_found_before_init_arguments() {
+        assert!(kernel_forces_gpt("gpt root=/dev/sda2"));
+        assert!(kernel_forces_gpt("root=/dev/sda2 gpt quiet"));
+        assert!(kernel_forces_gpt("quiet\tgpt\n"));
+        assert!(kernel_forces_gpt("gpt=1"));
+        assert!(!kernel_forces_gpt("root=PARTUUID=gpt quiet"));
+        assert!(!kernel_forces_gpt("quiet -- gpt"));
+        assert!(!kernel_forces_gpt("quiet \"--\" gpt"));
+        assert!(kernel_forces_gpt("quiet --=1 gpt"));
+    }
+
+    #[test]
+    fn a_gpt_word_inside_a_quoted_kernel_parameter_is_not_the_gpt_parameter() {
+        assert!(!kernel_forces_gpt("dyndbg=\"format gpt +p\" quiet"));
+        assert!(!kernel_forces_gpt("\"dyndbg=format gpt +p\" quiet"));
+        assert!(kernel_forces_gpt("dyndbg=\"format gpt +p\" gpt"));
+    }
+
+    #[test]
+    fn a_quoted_gpt_kernel_parameter_is_the_gpt_parameter() {
+        assert!(kernel_forces_gpt("quiet \"gpt\""));
+        assert!(kernel_forces_gpt("\"gpt=1\" quiet"));
+    }
+
+    #[test]
+    fn an_unterminated_kernel_cmdline_quote_runs_to_the_end() {
+        assert!(!kernel_forces_gpt("dyndbg=\"format gpt"));
+        assert!(!kernel_forces_gpt("\"quiet gpt"));
+        assert!(kernel_forces_gpt("\"gpt quiet"));
+        assert!(!kernel_forces_gpt("quiet \""));
     }
 
     /// A Jetson provisioned to both media: the SD card and the NVMe carry the
@@ -6078,7 +6788,13 @@ PRETTY_NAME="Avocado Linux 2024.1"
         );
         let sys = fake_sysblock_uevents(&[twice]);
         assert_eq!(
-            slot_partition_on_booted_disk(sys.path(), A_UUID, "boot-b"),
+            slot_partition_on_booted_disk(
+                sys.path(),
+                Path::new(NO_DEV),
+                PRE_6_13,
+                A_UUID,
+                "boot-b"
+            ),
             Err(
                 "more than one partition on /dev/sda is labeled 'boot-b' (sda2, sda3); \
                  refusing to pick one"

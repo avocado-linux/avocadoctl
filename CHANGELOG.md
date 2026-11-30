@@ -10,6 +10,15 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **EFI slot entries on kernels before 6.13.** These kernels leave `PARTUUID`
+  out of partition uevents, so an efibootmgr activation could not find the
+  booted disk and failed on a device with no `boot-a`/`boot-b` entries. On
+  those kernels a partition's PARTUUID is now read from the GPT entry it was
+  created from when the uevent has none, and a PARTUUID found on more than one
+  partition is still refused. Kernels from 6.13 on are unchanged.
+
 ## [0.15.0] - 2026-11-11
 
 ### Added
