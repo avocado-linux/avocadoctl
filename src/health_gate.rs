@@ -140,7 +140,7 @@ impl Default for SystemHealthHost {
 impl HealthHost for SystemHealthHost {
     fn unit_state(&self, unit: &str) -> String {
         Command::new("systemctl")
-            .args(["is-active", unit])
+            .args(["is-active", "--", unit])
             .output()
             .ok()
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())

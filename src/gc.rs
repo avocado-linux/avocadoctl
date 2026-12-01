@@ -56,13 +56,21 @@ pub fn collect_garbage(base_dir: &Path, retention: u32) -> Result<GcResult, Stag
 
     // Protect any runtime referenced by pending-update.json
     let pending_path = base_dir.join("pending-update.json");
-    if let Some(pending) = crate::os_update::read_pending_update_from(&pending_path) {
-        if let Some(ref rt_id) = pending.runtime_id {
-            protected.insert(rt_id.clone());
+    match crate::os_update::load_pending_update_from(&pending_path) {
+        crate::os_update::PendingLoad::Present(pending) => {
+            if let Some(ref rt_id) = pending.runtime_id {
+                protected.insert(rt_id.clone());
+            }
+            // The runtime a rollback returns to.
+            if let Some(prev) = pending.previous_runtime_id {
+                protected.insert(prev);
+            }
         }
-        // The runtime a rollback returns to.
-        if let Some(prev) = pending.previous_runtime_id {
-            protected.insert(prev);
+        crate::os_update::PendingLoad::Missing => {}
+        crate::os_update::PendingLoad::Unreadable(reason) => {
+            return Err(StagingError::StagingFailed(format!(
+                "refusing to collect garbage: pending-update marker unreadable: {reason}"
+            )));
         }
     }
 
@@ -418,6 +426,29 @@ mod tests {
         assert_eq!(result.removed_runtimes.len(), 2, "{result:?}");
         assert!(!tmp.path().join("runtimes/rt-2").exists());
         assert!(!tmp.path().join("runtimes/rt-3").exists());
+    }
+
+    #[test]
+    fn previous_runtime_gc_refuses_with_an_unreadable_marker() {
+        let tmp = TempDir::new().unwrap();
+        for (id, at) in [
+            ("rt-1", "2026-01-01T00:00:00Z"),
+            ("rt-2", "2026-01-02T00:00:00Z"),
+            ("rt-3", "2026-01-03T00:00:00Z"),
+            ("rt-4", "2026-01-04T00:00:00Z"),
+            ("rt-5", "2026-01-05T00:00:00Z"),
+        ] {
+            write_manifest(tmp.path(), &make_manifest(id, at, &format!("img-{id}")));
+        }
+        set_active(tmp.path(), "rt-5");
+        fs::write(tmp.path().join("pending-update.json"), b"{ not json").unwrap();
+
+        let err = collect_garbage(tmp.path(), 1).unwrap_err().to_string();
+
+        assert!(err.contains("pending-update marker unreadable"), "{err}");
+        for id in ["rt-1", "rt-2", "rt-3", "rt-4", "rt-5"] {
+            assert!(tmp.path().join("runtimes").join(id).exists(), "{id}");
+        }
     }
 
     #[test]
