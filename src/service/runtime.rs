@@ -105,6 +105,7 @@ pub fn add_from_url_streaming(
         config.stream_os_to_partition(),
         false,
         config.get_spot_check_bytes(),
+        &update::UpdatePolicy::from_config(config),
     )
     .map_err(|e| {
         eprintln!("✗ Update failed: {e}");
@@ -233,6 +234,7 @@ pub fn add_from_url(
         config.stream_os_to_partition(),
         false,
         config.get_spot_check_bytes(),
+        &update::UpdatePolicy::from_config(config),
     )
     .map_err(|e| {
         eprintln!("✗ Update failed: {e}");
