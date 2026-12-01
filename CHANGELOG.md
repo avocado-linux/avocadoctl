@@ -10,6 +10,43 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ## [Unreleased]
 
+### Added
+
+- **`expiry` and `versions` update settings.** Both live under `[avocado.update]`
+  and default to `warn`, so an existing device keeps updating. `expiry` takes
+  `enforce-timestamp` (refuse an expired `timestamp.json`; an expired
+  `snapshot.json`, `targets.json` or delegated file only warns), `warn` (log
+  expired metadata and continue) or `off` (no expiry check). `versions` takes
+  `enforce` (refuse a metadata version lower than the one last trusted) or
+  `warn` (log and continue). The versions an update accepted are kept in
+  `metadata/trusted-versions.json` under `runtimes_dir`
+  (`/var/lib/avocado/metadata/trusted-versions.json` by default); an unreadable
+  store is reported and rewritten, and never blocks an update. Under
+  `enforce-timestamp` the expiry check is skipped, with a warning, when the
+  system clock reads earlier than the last recorded update or the root
+  metadata's modification time, so a wrong clock cannot block every update.
+
+### Changed
+
+- **Streaming an OS bundle needs a signed `bundle_json_sha256`.** With
+  `stream_os_to_partition` enabled, a runtime manifest that does not record
+  `bundle_json_sha256` is now refused, before any write, with a message naming
+  the setting. Runtimes must be built with a current avocado-cli to stream.
+  Without `stream_os_to_partition` nothing changes.
+
+### Security
+
+- **Snapshot and targets metadata are linked to their parents.** The snapshot
+  must now match the hash and length the timestamp records for it, and the
+  targets metadata must match the hash and length the snapshot records for it.
+  Delegation entries in the snapshot now need a length as well as a hash.
+- **A signature threshold counts distinct keys.** A key listed more than once,
+  or the same signature repeated, counts once toward a role's threshold.
+- **A streamed OS bundle is authenticated before it is activated.** Streaming
+  an OS bundle to a partition now verifies it before activation, and, when the
+  manifest records `bundle_json_sha256`, verifies the bundle's `bundle.json`
+  digest before any partition write.
+
 ### Fixed
 
 - **EFI slot entries on kernels before 6.13.** These kernels leave `PARTUUID`

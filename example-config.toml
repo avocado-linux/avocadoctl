@@ -29,3 +29,31 @@ confext_mutable = "ephemeral"
 # sysext_mutable = "auto"         # Enable mutable mode for /usr, /opt if write routing directories present
 # confext_mutable = "import"      # Immutable mode for /etc but merge write routing contents
 # sysext_mutable = "ephemeral-import" # Mutable mode for /usr, /opt with write routing merged but changes discarded after unmerge
+
+[avocado.update]
+# Stream the OS bundle straight from HTTP to the target partition instead of
+# staging it on disk. Downloads of the OS bundle are not resumable in this mode.
+# Requires the runtime manifest to record bundle_json_sha256; a manifest without
+# it is refused before any write.
+# Default: false
+stream_os_to_partition = false
+
+# Handling of expired update metadata
+# Valid values: enforce-timestamp, warn, off
+#   enforce-timestamp - refuse an expired timestamp.json; other expired files
+#                       only warn. Skipped with a warning when the system clock
+#                       reads earlier than the last recorded update or the
+#                       root metadata's modification time.
+#   warn              - log expired metadata and continue
+#   off               - no expiry check
+# Default: warn
+expiry = "warn"
+
+# Handling of a metadata version lower than the one last trusted. The versions
+# an update accepted are stored in <runtimes_dir>/metadata/trusted-versions.json
+# (/var/lib/avocado/metadata/trusted-versions.json by default).
+# Valid values: enforce, warn
+#   enforce - refuse a version lower than the stored one
+#   warn    - log it and continue
+# Default: warn
+versions = "warn"
