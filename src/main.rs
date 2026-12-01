@@ -5,6 +5,7 @@ pub mod ext_diff;
 pub mod ext_services;
 pub mod gc;
 pub mod hash;
+pub mod health_gate;
 pub mod manifest;
 pub mod metadata;
 pub mod os_update;
