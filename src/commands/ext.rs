@@ -369,10 +369,10 @@ pub fn merge_extensions(config: &Config, output: &OutputManager) {
 
 /// Compare the booted rootfs (and, in the initrd, the initramfs) against what
 /// the pending-update marker expects, printing one line per check.
-fn pending_identity_matches(marker_path: &Path, output: &OutputManager) -> bool {
-    let Some(pending) = crate::os_update::read_pending_update_from(marker_path) else {
-        return false;
-    };
+fn pending_identity_matches(
+    pending: &crate::os_update::PendingUpdate,
+    output: &OutputManager,
+) -> bool {
     let mut verified = true;
 
     // Verify rootfs os-release (/sysroot/etc/os-release when in initrd)
@@ -562,10 +562,15 @@ pub(crate) fn merge_extensions_internal(
     let marker_path = crate::os_update::pending_update_path_in(base_path);
     let in_initrd = is_running_in_initrd();
     let host = RealBootHost { output, base_path };
+    let load = crate::os_update::load_pending_update_from(&marker_path);
+    let loaded = match &load {
+        crate::os_update::PendingLoad::Present(p) => Some(p.clone()),
+        _ => None,
+    };
     let pass = crate::boot_verify::boot_pass(
-        crate::os_update::load_pending_update_from(&marker_path),
+        load,
         base_path,
-        || pending_identity_matches(&marker_path, output),
+        || loaded.is_some_and(|p| pending_identity_matches(&p, output)),
         crate::boot_verify::gate_unit_state,
         in_initrd,
         &host,

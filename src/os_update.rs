@@ -785,6 +785,13 @@ fn ensure_not_in_trial(base_dir: &Path) -> Result<(), OsUpdateError> {
              before applying another OS update"
                 .to_string(),
         )),
+        // A rejected update may still be the live sdboot slot until the next
+        // boot rolls it back, so a new apply must wait for that reboot.
+        PendingLoad::Present(p) if p.phase == Phase::Rejected => Err(OsUpdateError::UpdateFailed(
+            "the previous update was rejected and must be rolled back by a reboot \
+             before applying another OS update"
+                .to_string(),
+        )),
         PendingLoad::Unreadable(reason) => {
             eprintln!("    Warning: {reason}; not treating it as a health trial");
             Ok(())
@@ -8605,6 +8612,13 @@ PRETTY_NAME="Avocado Linux 2024.1"
     }
 
     #[test]
+    fn health_config_accepts_a_systemd_escaped_unit_name() {
+        let mut h = health_ok();
+        h.units = vec![r"dev-disk-by\x2dlabel-data.device".to_string()];
+        assert!(validate_health(&h).is_ok());
+    }
+
+    #[test]
     fn health_config_names_the_bad_command() {
         let mut h = health_ok();
         h.commands = vec![vec![]];
@@ -8956,6 +8970,54 @@ PRETTY_NAME="Avocado Linux 2024.1"
             &ApplyOptions::default(),
         ));
         assert!(streamed.contains("health trial"), "{streamed}");
+
+        assert_eq!(fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn apply_guard_rejected_an_update_is_refused_until_a_reboot_rolls_back() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+
+        let base = TempDir::new().unwrap();
+        apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            base.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        promote_marker_phase(base.path(), Phase::Rejected).unwrap();
+        let marker = base.path().join(PENDING_UPDATE_FILENAME);
+        let before = fs::read(&marker).unwrap();
+        assert_eq!(marker_phase(&marker), Phase::Rejected);
+
+        let staged = guard_err(apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            base.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        ));
+        assert!(staged.contains("was rejected"), "{staged}");
+        assert!(!base.path().join(OS_UPDATE_STAGING_DIR).exists());
+
+        let streamed = guard_err(apply_os_update_streaming_in(
+            &sys.host(),
+            PanicReader,
+            base.path(),
+            false,
+            None,
+            &expectation_of(&aos),
+            &ApplyOptions::default(),
+        ));
+        assert!(streamed.contains("was rejected"), "{streamed}");
 
         assert_eq!(fs::read(&marker).unwrap(), before);
     }
