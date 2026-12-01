@@ -1090,7 +1090,9 @@ fn verify_delegation_signatures<K: AsRef<[u8]>>(
     let canonical = extract_signed_canonical(raw_json)
         .map_err(|e| UpdateError::SignatureVerification(name.to_string(), e))?;
 
-    let mut valid_count = 0;
+    // Count each authorized key once: a repeated signature from one key must
+    // not satisfy a threshold above 1.
+    let mut valid_key_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for sig in signatures {
         let sig_key_id = hex_encode(sig.keyid.as_ref());
@@ -1102,12 +1104,13 @@ fn verify_delegation_signatures<K: AsRef<[u8]>>(
         if let Some((_, pk)) = key_map.iter().find(|(id, _)| *id == sig_key_id) {
             if let Ok(signature) = ed25519_compact::Signature::from_slice(sig.sig.as_ref()) {
                 if pk.verify(canonical.as_bytes(), &signature).is_ok() {
-                    valid_count += 1;
+                    valid_key_ids.insert(sig_key_id);
                 }
             }
         }
     }
 
+    let valid_count = valid_key_ids.len();
     if valid_count < threshold {
         return Err(UpdateError::SignatureVerification(
             name.to_string(),
@@ -1175,7 +1178,9 @@ fn verify_signatures(
     let canonical = extract_signed_canonical(raw_json)
         .map_err(|e| UpdateError::SignatureVerification(name.to_string(), e))?;
 
-    let mut valid_count = 0;
+    // Count each authorized key once: a repeated signature from one key must
+    // not satisfy a threshold above 1.
+    let mut valid_key_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for sig in signatures {
         let sig_key_id = hex_encode(sig.keyid.as_ref());
@@ -1187,12 +1192,13 @@ fn verify_signatures(
         if let Some((_, pk)) = trusted_keys.iter().find(|(id, _)| *id == sig_key_id) {
             if let Ok(signature) = ed25519_compact::Signature::from_slice(sig.sig.as_ref()) {
                 if pk.verify(canonical.as_bytes(), &signature).is_ok() {
-                    valid_count += 1;
+                    valid_key_ids.insert(sig_key_id);
                 }
             }
         }
     }
 
+    let valid_count = valid_key_ids.len();
     if valid_count < threshold {
         return Err(UpdateError::SignatureVerification(
             name.to_string(),
@@ -2706,6 +2712,188 @@ mod tests {
             role.threshold,
         );
         assert!(result.is_err(), "Should fail with wrong signing key");
+    }
+
+    // ---- Distinct-key threshold tests ----
+
+    fn tuf_key_id(kp: &ed25519_compact::KeyPair) -> (String, String) {
+        let pk_hex = hex_encode(kp.pk.as_ref());
+        let id = sha256_hex(
+            format!(
+                r#"{{"keytype":"ed25519","keyval":{{"public":"{pk_hex}"}},"scheme":"ed25519"}}"#
+            )
+            .as_bytes(),
+        );
+        (id, pk_hex)
+    }
+
+    /// Envelope over `payload` carrying one signature per entry of `signers`
+    /// (a repeated keypair yields a repeated identical signature).
+    fn envelope_signed_by(
+        payload: &serde_json::Value,
+        signers: &[&ed25519_compact::KeyPair],
+    ) -> String {
+        let unsigned =
+            serde_json::to_string(&serde_json::json!({ "signatures": [], "signed": payload }))
+                .unwrap();
+        let canonical = extract_signed_canonical(&unsigned).unwrap();
+        let sigs: Vec<serde_json::Value> = signers
+            .iter()
+            .map(|kp| {
+                serde_json::json!({
+                    "keyid": tuf_key_id(kp).0,
+                    "sig": hex_encode(kp.sk.sign(canonical.as_bytes(), None).as_ref()),
+                })
+            })
+            .collect();
+        serde_json::to_string(&serde_json::json!({ "signatures": sigs, "signed": payload }))
+            .unwrap()
+    }
+
+    fn targets_payload() -> serde_json::Value {
+        serde_json::json!({
+            "_type": "targets",
+            "expires": "2030-01-01T00:00:00Z",
+            "spec_version": "1.0.0",
+            "targets": {},
+            "version": 1
+        })
+    }
+
+    /// Run `verify_signatures` against a root authorizing keys A and B for
+    /// every role with `threshold`, on a targets file signed by `signers`.
+    fn top_level_verdict(
+        threshold: u64,
+        signers: &[&ed25519_compact::KeyPair],
+    ) -> Result<(), UpdateError> {
+        let a = test_keypair();
+        let b = content_keypair();
+        let (a_id, a_pk) = tuf_key_id(&a);
+        let (b_id, b_pk) = tuf_key_id(&b);
+        let role = serde_json::json!({ "keyids": [&a_id, &b_id], "threshold": threshold });
+        let root_signed = serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": "2030-01-01T00:00:00Z",
+            "keys": {
+                &a_id: { "keytype": "ed25519", "keyval": { "public": a_pk }, "scheme": "ed25519" },
+                &b_id: { "keytype": "ed25519", "keyval": { "public": b_pk }, "scheme": "ed25519" }
+            },
+            "roles": { "root": role, "snapshot": role, "targets": role, "timestamp": role },
+            "spec_version": "1.0.0",
+            "version": 1
+        });
+        let root_raw = envelope_signed_by(&root_signed, &[&a]);
+        let root: tough::schema::Signed<tough::schema::Root> =
+            serde_json::from_str(&root_raw).unwrap();
+        let trusted_keys = extract_trusted_keys(&root.signed).unwrap();
+
+        let raw = envelope_signed_by(&targets_payload(), signers);
+        let parsed: tough::schema::Signed<tough::schema::Targets> =
+            serde_json::from_str(&raw).unwrap();
+        verify_signatures(
+            "targets.json",
+            &raw,
+            &parsed.signatures,
+            &trusted_keys,
+            &root.signed,
+            &tough::schema::RoleType::Targets,
+        )
+    }
+
+    /// Run `verify_delegation_signatures` against a parent targets file whose
+    /// delegation role authorizes keys A and B with `threshold`.
+    fn delegation_verdict(
+        threshold: u64,
+        signers: &[&ed25519_compact::KeyPair],
+    ) -> Result<(), UpdateError> {
+        let a = test_keypair();
+        let b = content_keypair();
+        let (a_id, a_pk) = tuf_key_id(&a);
+        let (b_id, b_pk) = tuf_key_id(&b);
+        let parent_payload = serde_json::json!({
+            "_type": "targets",
+            "expires": "2030-01-01T00:00:00Z",
+            "spec_version": "1.0.0",
+            "targets": {},
+            "delegations": {
+                "keys": {
+                    &a_id: { "keytype": "ed25519", "keyval": { "public": a_pk }, "scheme": "ed25519" },
+                    &b_id: { "keytype": "ed25519", "keyval": { "public": b_pk }, "scheme": "ed25519" }
+                },
+                "roles": [{
+                    "name": "runtime-x",
+                    "keyids": [&a_id, &b_id],
+                    "threshold": threshold,
+                    "paths": ["*.raw"],
+                    "terminating": true
+                }]
+            },
+            "version": 1
+        });
+        let parent: tough::schema::Signed<tough::schema::Targets> =
+            serde_json::from_str(&envelope_signed_by(&parent_payload, &[&a])).unwrap();
+        let delegations = parent.signed.delegations.unwrap();
+        let role = &delegations.roles[0];
+
+        let raw = envelope_signed_by(&targets_payload(), signers);
+        let del: tough::schema::Signed<tough::schema::Targets> =
+            serde_json::from_str(&raw).unwrap();
+        verify_delegation_signatures(
+            "delegations/runtime-x.json",
+            &raw,
+            &del.signatures,
+            &delegations.keys,
+            &role.keyids,
+            role.threshold,
+        )
+    }
+
+    fn insufficient_message(result: Result<(), UpdateError>) -> String {
+        match result {
+            Err(UpdateError::SignatureVerification(_, msg)) => msg,
+            other => panic!("expected SignatureVerification error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn distinct_key_duplicate_signature_does_not_meet_top_level_threshold() {
+        let a = test_keypair();
+        let msg = insufficient_message(top_level_verdict(2, &[&a, &a]));
+        assert_eq!(msg, "Insufficient valid signatures: got 1, need 2");
+    }
+
+    #[test]
+    fn distinct_key_two_keys_meet_top_level_threshold() {
+        let a = test_keypair();
+        let b = content_keypair();
+        top_level_verdict(2, &[&a, &b]).unwrap();
+    }
+
+    #[test]
+    fn distinct_key_single_key_meets_top_level_threshold_of_one() {
+        let a = test_keypair();
+        top_level_verdict(1, &[&a]).unwrap();
+    }
+
+    #[test]
+    fn distinct_key_duplicate_signature_does_not_meet_delegation_threshold() {
+        let a = test_keypair();
+        let msg = insufficient_message(delegation_verdict(2, &[&a, &a]));
+        assert_eq!(msg, "Insufficient valid signatures: got 1, need 2");
+    }
+
+    #[test]
+    fn distinct_key_two_keys_meet_delegation_threshold() {
+        let a = test_keypair();
+        let b = content_keypair();
+        delegation_verdict(2, &[&a, &b]).unwrap();
+    }
+
+    #[test]
+    fn distinct_key_single_key_meets_delegation_threshold_of_one() {
+        let a = test_keypair();
+        delegation_verdict(1, &[&a]).unwrap();
     }
 
     #[test]
