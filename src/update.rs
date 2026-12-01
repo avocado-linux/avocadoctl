@@ -1005,10 +1005,22 @@ fn streamed_bundle_expectation(
              manifest says {manifest_sha256}; refusing to stream it"
         )));
     }
+    // Refuse here, before any target is fetched: the streaming code refuses the
+    // same case as a second line of defense, but only after every extension
+    // image has been downloaded and the runtime staged.
+    let bundle_json_sha256 =
+        crate::manifest::os_bundle_json_sha256(manifest_json).ok_or_else(|| {
+            UpdateError::StagingFailed(format!(
+            "{bundle_filename}: the runtime manifest does not record bundle_json_sha256, so the \
+             streamed bundle's bundle.json cannot be authenticated. Disable \
+             stream_os_to_partition in [avocado.update], or rebuild the runtime with a current \
+             avocado-cli"
+        ))
+        })?;
     Ok(crate::os_update::StreamExpectation {
         sha256: signed_sha256,
         length: entry.length,
-        bundle_json_sha256: crate::manifest::os_bundle_json_sha256(manifest_json),
+        bundle_json_sha256: Some(bundle_json_sha256),
     })
 }
 
@@ -2660,6 +2672,7 @@ mod tests {
                 manifest["os_bundle"] = serde_json::json!({
                     "image_id": bundle.image_id,
                     "sha256": bundle.manifest_sha256,
+                    "bundle_json_sha256": "cd".repeat(32),
                     "os_build_id": "not-the-running-os",
                 });
             }
@@ -3633,7 +3646,9 @@ mod tests {
         let delegated = vec![("x.raw".to_string(), target)];
 
         // The manifest's copy of the digest may differ in case.
-        let manifest = r#"{ "os_bundle": { "image_id": "x", "sha256": "ignored" } }"#;
+        let manifest = r#"{ "os_bundle": {
+            "image_id": "x", "sha256": "ignored", "bundle_json_sha256": "cd12"
+        } }"#;
         let expectation =
             streamed_bundle_expectation("x.raw", &"AB".repeat(32), manifest, &inline, &delegated)
                 .unwrap();
@@ -3643,9 +3658,30 @@ mod tests {
             crate::os_update::StreamExpectation {
                 sha256: "ab".repeat(32),
                 length: 4242,
-                bundle_json_sha256: None,
+                bundle_json_sha256: Some("cd12".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn bundle_json_digest_missing_value_is_refused_before_any_fetch() {
+        let target: tough::schema::Target = serde_json::from_value(serde_json::json!({
+            "length": 1,
+            "hashes": { "sha256": "ab".repeat(32) },
+        }))
+        .unwrap();
+        let inline: Vec<(String, &tough::schema::Target)> = Vec::new();
+        let delegated = vec![("x.raw".to_string(), target)];
+        let manifest = r#"{ "os_bundle": { "image_id": "x", "sha256": "ab" } }"#;
+
+        let err =
+            streamed_bundle_expectation("x.raw", &"ab".repeat(32), manifest, &inline, &delegated)
+                .unwrap_err()
+                .to_string();
+
+        assert!(err.contains("bundle_json_sha256"), "{err}");
+        assert!(err.contains("stream_os_to_partition"), "{err}");
+        assert!(err.contains("current avocado-cli"), "{err}");
     }
 
     #[test]
@@ -3915,13 +3951,22 @@ mod tests {
     #[test]
     fn policy_versions_rejected_rollback_leaves_store_byte_identical() {
         let tmp = harness_base();
-        let before = seed_store(tmp.path(), 5, 5, 5);
+        // Only the snapshot's baseline is above what the repository carries, so
+        // the snapshot is the role that must be refused.
+        let before = seed_store(tmp.path(), 1, 5, 1);
         let mut repo = TestRepo::new();
         repo.set_role_version("snapshot", 2);
 
         let result = policy_update(&repo, tmp.path(), &policy_with(VersionMode::Enforce));
 
-        assert!(result.is_err());
+        // Pin the cause: any other early refusal would also leave the store alone.
+        match result {
+            Err(UpdateError::MetadataError(msg)) => {
+                assert!(msg.contains("snapshot.json"), "{msg}");
+                assert!(msg.contains('2') && msg.contains('5'), "{msg}");
+            }
+            other => panic!("expected the rollback to be refused, got {other:?}"),
+        }
         let after = fs::read(crate::trusted_versions::store_path(tmp.path())).unwrap();
         assert_eq!(after, before);
     }
@@ -4333,7 +4378,12 @@ mod tests {
             &expiry_policy(ExpiryMode::EnforceTimestamp, interop_clock),
         ));
 
-        assert!(msg.contains("targets.json"), "{msg}");
+        // The link check, not a signature or parse failure, must be what refuses it.
+        assert!(
+            msg.contains("targets.json does not match its entry in snapshot.json"),
+            "{msg}"
+        );
+        assert!(msg.contains("retry"), "{msg}");
         assert!(RuntimeManifest::load_active(tmp.path()).is_none());
     }
 
