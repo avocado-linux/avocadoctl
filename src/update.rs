@@ -1,3 +1,4 @@
+use crate::config::{Config, ExpiryMode, VersionMode};
 use crate::manifest::{RuntimeManifest, IMAGES_DIR_NAME};
 use crate::staging;
 use ed25519_compact::PublicKey;
@@ -63,9 +64,64 @@ pub enum UpdateOutcome {
     AlreadyCurrent,
 }
 
+/// How strictly an update treats stale or rolled-back metadata.
+pub struct UpdatePolicy {
+    pub expiry: ExpiryMode,
+    pub versions: VersionMode,
+    /// Unix seconds. A plain fn pointer so tests inject a fixed clock.
+    pub now: fn() -> u64,
+}
+
+fn system_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Default for UpdatePolicy {
+    fn default() -> Self {
+        Self {
+            expiry: ExpiryMode::Warn,
+            versions: VersionMode::Warn,
+            now: system_now,
+        }
+    }
+}
+
+impl UpdatePolicy {
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            expiry: config.expiry_mode(),
+            versions: config.version_mode(),
+            now: system_now,
+        }
+    }
+}
+
+/// Report a policy finding that does not fail the update. Tests also collect
+/// it, because stderr is not capturable from a unit test.
+fn policy_warn(msg: &str) {
+    eprintln!("  {msg}");
+    #[cfg(test)]
+    WARNINGS.with(|w| w.borrow_mut().push(msg.to_string()));
+}
+
+#[cfg(test)]
+thread_local! {
+    static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drain the warnings `policy_warn` recorded on this thread.
+#[cfg(test)]
+fn take_warnings() -> Vec<String> {
+    WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
 /// Perform a TUF-based runtime update.
 ///
 /// See [`UpdateOutcome`] for what the return value obliges the caller to do.
+#[allow(clippy::too_many_arguments)]
 pub fn perform_update(
     url: &str,
     base_dir: &Path,
@@ -74,6 +130,7 @@ pub fn perform_update(
     stream_os_to_partition: bool,
     verbose: bool,
     spot_check_bytes: u64,
+    policy: &UpdatePolicy,
 ) -> Result<UpdateOutcome, UpdateError> {
     let url = url.trim_end_matches('/');
 
@@ -85,6 +142,47 @@ pub fn perform_update(
     // cannot unlink the inode we hold.
     let _lock = acquire_update_lock(base_dir)?;
 
+    let (outcome, accepted) = run_update(
+        url,
+        base_dir,
+        auth_token,
+        artifacts_url,
+        stream_os_to_partition,
+        verbose,
+        spot_check_bytes,
+        policy,
+    )?;
+
+    // Record only after the whole update succeeded, and still under the lock so
+    // two passes cannot interleave their writes. A store that cannot be written
+    // costs the next pass its baseline, never this pass its success.
+    let store = crate::trusted_versions::store_path(base_dir);
+    let record = crate::trusted_versions::TrustedVersions {
+        last_update_unix: Some((policy.now)()),
+        ..accepted
+    };
+    if let Err(e) = crate::trusted_versions::save(&store, &record) {
+        policy_warn(&format!(
+            "WARNING: could not record the accepted metadata versions in {}: {e}",
+            store.display()
+        ));
+    }
+    Ok(outcome)
+}
+
+/// Everything `perform_update` does while holding the update lock. Returns the
+/// metadata versions the update accepted alongside the outcome.
+#[allow(clippy::too_many_arguments)]
+fn run_update(
+    url: &str,
+    base_dir: &Path,
+    auth_token: Option<&str>,
+    artifacts_url: Option<&str>,
+    stream_os_to_partition: bool,
+    verbose: bool,
+    spot_check_bytes: u64,
+    policy: &UpdatePolicy,
+) -> Result<(UpdateOutcome, crate::trusted_versions::TrustedVersions), UpdateError> {
     // 1. Load the local trust anchor
     let root_path = base_dir.join("metadata").join("root.json");
     let root_content = fs::read_to_string(&root_path).map_err(|_| UpdateError::NoTrustAnchor)?;
@@ -177,6 +275,24 @@ pub fn perform_update(
             println!("    inline target: {}", name.raw());
         }
     }
+
+    // Rollback and freeze protection: metadata older than what an earlier
+    // update accepted is refused (or reported) before anything is downloaded.
+    check_trusted_versions(
+        base_dir,
+        policy.versions,
+        [
+            ("timestamp.json", timestamp.signed.version.get()),
+            ("snapshot.json", snapshot.signed.version.get()),
+            ("targets.json", targets.signed.version.get()),
+        ],
+    )?;
+    let accepted = crate::trusted_versions::TrustedVersions {
+        timestamp: Some(timestamp.signed.version.get()),
+        snapshot: Some(snapshot.signed.version.get()),
+        targets: Some(targets.signed.version.get()),
+        last_update_unix: None,
+    };
 
     // 3a. Walk delegations if present — collect delegated targets
     let mut delegated_targets: Vec<(String, tough::schema::Target)> = Vec::new();
@@ -447,7 +563,7 @@ pub fn perform_update(
     if is_already_current(&new_manifest, base_dir) {
         println!("  Runtime already at target version ({short_id}), nothing to do.");
         let _ = fs::remove_dir_all(&staging_dir);
-        return Ok(UpdateOutcome::AlreadyCurrent);
+        return Ok((UpdateOutcome::AlreadyCurrent, accepted));
     }
 
     staging::install_images_from_staging(
@@ -505,7 +621,50 @@ pub fn perform_update(
 
     let outcome = result?;
     println!("  Update staged successfully.");
-    Ok(outcome)
+    Ok((outcome, accepted))
+}
+
+/// Compare fetched role versions with the trusted-version store. A missing or
+/// unreadable store compares nothing: damage to it must never block an update.
+fn check_trusted_versions(
+    base_dir: &Path,
+    mode: VersionMode,
+    fetched: [(&str, u64); 3],
+) -> Result<(), UpdateError> {
+    use crate::trusted_versions::{load, store_path, Loaded};
+
+    let path = store_path(base_dir);
+    let stored = match load(&path) {
+        Loaded::Missing => return Ok(()),
+        Loaded::Unreadable(reason) => {
+            policy_warn(&format!(
+                "WARNING: trusted version store {} is unreadable ({reason}); \
+                 versions were not compared and the store will be rewritten",
+                path.display()
+            ));
+            return Ok(());
+        }
+        Loaded::Present(v) => v,
+    };
+    let trusted = [stored.timestamp, stored.snapshot, stored.targets];
+    for ((file, version), trusted) in fetched.into_iter().zip(trusted) {
+        let Some(trusted) = trusted else { continue };
+        if version >= trusted {
+            continue;
+        }
+        match mode {
+            VersionMode::Enforce => {
+                return Err(UpdateError::MetadataError(format!(
+                    "{file} version {version} is older than the trusted version {trusted}; \
+                     refusing a rollback"
+                )));
+            }
+            VersionMode::Warn => policy_warn(&format!(
+                "WARNING: {file} version {version} is older than the trusted version {trusted}"
+            )),
+        }
+    }
+    Ok(())
 }
 
 /// Take an exclusive advisory lock on `<base_dir>/.update.lock` for the lifetime
@@ -1792,8 +1951,18 @@ mod tests {
         });
 
         let base = tmp.path().to_path_buf();
-        let first =
-            std::thread::spawn(move || perform_update(&url, &base, None, None, false, false, 0));
+        let first = std::thread::spawn(move || {
+            perform_update(
+                &url,
+                &base,
+                None,
+                None,
+                false,
+                false,
+                0,
+                &UpdatePolicy::default(),
+            )
+        });
         arrived_rx.recv().unwrap();
 
         let second = perform_update(
@@ -1804,6 +1973,7 @@ mod tests {
             false,
             false,
             0,
+            &UpdatePolicy::default(),
         );
         assert!(
             matches!(second, Err(UpdateError::UpdateInProgress)),
@@ -1826,6 +1996,7 @@ mod tests {
             false,
             false,
             0,
+            &UpdatePolicy::default(),
         );
         assert!(
             matches!(third, Err(UpdateError::FetchFailed(..))),
@@ -1981,6 +2152,7 @@ mod tests {
             false,
             false,
             4096,
+            &UpdatePolicy::default(),
         );
         assert!(matches!(result, Err(UpdateError::NoTrustAnchor)));
     }
@@ -2419,7 +2591,16 @@ mod tests {
         let (url, _seen) = serve_repo(repo.files());
         let tmp = harness_base();
 
-        let outcome = perform_update(&url, tmp.path(), None, None, false, false, 0);
+        let outcome = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        );
 
         assert_eq!(outcome.unwrap(), UpdateOutcome::Activated);
         assert!(tmp.path().join("runtimes").join(repo.runtime_id()).is_dir());
@@ -2434,7 +2615,17 @@ mod tests {
         let (url, seen) = serve_repo(files);
         let tmp = harness_base();
 
-        let err = perform_update(&url, tmp.path(), None, None, false, false, 0).unwrap_err();
+        let err = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        )
+        .unwrap_err();
 
         match err {
             UpdateError::FetchFailed(failed_url, reason) => {
@@ -2458,7 +2649,17 @@ mod tests {
         let (url, seen) = serve_repo(repo.files());
         let tmp = harness_base();
 
-        perform_update(&url, tmp.path(), None, None, false, false, 0).unwrap();
+        perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        )
+        .unwrap();
 
         assert_eq!(
             *seen.lock().unwrap(),
@@ -2539,7 +2740,17 @@ mod tests {
         // And a repo with these versions still updates.
         let (url, _) = serve_repo(files);
         let tmp = harness_base();
-        assert!(perform_update(&url, tmp.path(), None, None, false, false, 0).is_ok());
+        assert!(perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default()
+        )
+        .is_ok());
     }
 
     #[test]
@@ -2587,7 +2798,16 @@ mod tests {
     fn chain_link_update(repo: &TestRepo) -> (Result<UpdateOutcome, UpdateError>, Vec<String>) {
         let (url, seen) = serve_repo(repo.files());
         let tmp = harness_base();
-        let result = perform_update(&url, tmp.path(), None, None, false, false, 0);
+        let result = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        );
         let paths = seen.lock().unwrap().clone();
         (result, paths)
     }
@@ -3161,7 +3381,16 @@ mod tests {
     fn stream_update(repo: &TestRepo) -> (Result<UpdateOutcome, UpdateError>, Vec<String>) {
         let (url, seen) = serve_repo(repo.files());
         let tmp = harness_base();
-        let result = perform_update(&url, tmp.path(), None, None, true, false, 0);
+        let result = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            true,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        );
         let paths = seen.lock().unwrap().clone();
         (result, paths)
     }
@@ -3224,7 +3453,16 @@ mod tests {
         )
         .unwrap();
 
-        let result = perform_update(&url, tmp.path(), None, None, true, false, 0);
+        let result = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            true,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        );
 
         let paths = seen.lock().unwrap().clone();
         assert!(
@@ -3254,6 +3492,237 @@ mod tests {
                 sha256: "ab".repeat(32),
                 length: 4242,
             }
+        );
+    }
+
+    // ---- Trusted-version policy ----
+
+    fn policy_with(versions: VersionMode) -> UpdatePolicy {
+        UpdatePolicy {
+            versions,
+            ..UpdatePolicy::default()
+        }
+    }
+
+    fn policy_update(
+        repo: &TestRepo,
+        base: &Path,
+        policy: &UpdatePolicy,
+    ) -> Result<UpdateOutcome, UpdateError> {
+        let (url, _seen) = serve_repo(repo.files());
+        perform_update(&url, base, None, None, false, false, 0, policy)
+    }
+
+    fn seed_store(base: &Path, timestamp: u64, snapshot: u64, targets: u64) -> Vec<u8> {
+        let tv = crate::trusted_versions::TrustedVersions {
+            timestamp: Some(timestamp),
+            snapshot: Some(snapshot),
+            targets: Some(targets),
+            last_update_unix: Some(1),
+        };
+        crate::trusted_versions::save(&crate::trusted_versions::store_path(base), &tv).unwrap();
+        fs::read(crate::trusted_versions::store_path(base)).unwrap()
+    }
+
+    fn loaded_store(base: &Path) -> crate::trusted_versions::TrustedVersions {
+        match crate::trusted_versions::load(&crate::trusted_versions::store_path(base)) {
+            crate::trusted_versions::Loaded::Present(v) => v,
+            other => panic!("expected a readable store, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_versions_enforce_rejects_lower_timestamp_and_leaves_runtime_inactive() {
+        let tmp = harness_base();
+        seed_store(tmp.path(), 5, 1, 1);
+        let mut repo = TestRepo::new();
+        repo.set_role_version("timestamp", 3);
+
+        let err = policy_update(&repo, tmp.path(), &policy_with(VersionMode::Enforce)).unwrap_err();
+
+        match err {
+            UpdateError::MetadataError(msg) => {
+                assert!(msg.contains("timestamp.json"), "{msg}");
+                assert!(msg.contains('3') && msg.contains('5'), "{msg}");
+            }
+            other => panic!("expected MetadataError, got {other:?}"),
+        }
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn policy_versions_enforce_rejects_lower_snapshot_and_targets() {
+        for role in ["snapshot", "targets"] {
+            let tmp = harness_base();
+            match role {
+                "snapshot" => seed_store(tmp.path(), 1, 5, 1),
+                _ => seed_store(tmp.path(), 1, 1, 5),
+            };
+            let mut repo = TestRepo::new();
+            repo.set_role_version(role, 3);
+
+            let err =
+                policy_update(&repo, tmp.path(), &policy_with(VersionMode::Enforce)).unwrap_err();
+
+            match err {
+                UpdateError::MetadataError(msg) => {
+                    assert!(msg.contains(&format!("{role}.json")), "{msg}");
+                }
+                other => panic!("expected MetadataError, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn policy_versions_warn_proceeds_and_names_file_and_both_versions() {
+        let tmp = harness_base();
+        seed_store(tmp.path(), 5, 1, 1);
+        let mut repo = TestRepo::new();
+        repo.set_role_version("timestamp", 3);
+        let _ = take_warnings();
+
+        let outcome = policy_update(&repo, tmp.path(), &policy_with(VersionMode::Warn)).unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Activated);
+        assert_eq!(
+            take_warnings(),
+            ["WARNING: timestamp.json version 3 is older than the trusted version 5"]
+        );
+    }
+
+    #[test]
+    fn policy_versions_equal_version_is_accepted_silently() {
+        let tmp = harness_base();
+        seed_store(tmp.path(), 1, 1, 1);
+        let _ = take_warnings();
+
+        let outcome = policy_update(
+            &TestRepo::new(),
+            tmp.path(),
+            &policy_with(VersionMode::Enforce),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Activated);
+        assert!(take_warnings().is_empty());
+    }
+
+    #[test]
+    fn policy_versions_no_store_seeds_store_after_success() {
+        let tmp = harness_base();
+        let mut repo = TestRepo::new();
+        repo.set_role_version("timestamp", 7);
+        repo.set_role_version("snapshot", 8);
+        repo.set_role_version("targets", 9);
+        let _ = take_warnings();
+
+        policy_update(&repo, tmp.path(), &policy_with(VersionMode::Enforce)).unwrap();
+
+        let stored = loaded_store(tmp.path());
+        assert_eq!(
+            (stored.timestamp, stored.snapshot, stored.targets),
+            (Some(7), Some(8), Some(9))
+        );
+        assert!(stored.last_update_unix.is_some_and(|t| t > 0));
+        assert!(take_warnings().is_empty());
+    }
+
+    #[test]
+    fn policy_versions_already_current_outcome_still_records_versions() {
+        let tmp = harness_base();
+        let mut repo = TestRepo::new();
+        policy_update(&repo, tmp.path(), &UpdatePolicy::default()).unwrap();
+        repo.set_role_version("timestamp", 4);
+
+        let outcome = policy_update(&repo, tmp.path(), &UpdatePolicy::default()).unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::AlreadyCurrent);
+        assert_eq!(loaded_store(tmp.path()).timestamp, Some(4));
+    }
+
+    #[test]
+    fn policy_versions_failed_update_leaves_store_byte_identical() {
+        let tmp = harness_base();
+        let before = seed_store(tmp.path(), 1, 1, 1);
+        let mut repo = TestRepo::new();
+        repo.set_role_version("timestamp", 9);
+        repo.tamper("targets/manifest.json", |mut b| {
+            b.push(b' ');
+            b
+        });
+
+        let result = policy_update(&repo, tmp.path(), &policy_with(VersionMode::Enforce));
+
+        assert!(result.is_err(), "{result:?}");
+        let after = fs::read(crate::trusted_versions::store_path(tmp.path())).unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn policy_versions_rejected_rollback_leaves_store_byte_identical() {
+        let tmp = harness_base();
+        let before = seed_store(tmp.path(), 5, 5, 5);
+        let mut repo = TestRepo::new();
+        repo.set_role_version("snapshot", 2);
+
+        let result = policy_update(&repo, tmp.path(), &policy_with(VersionMode::Enforce));
+
+        assert!(result.is_err());
+        let after = fs::read(crate::trusted_versions::store_path(tmp.path())).unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn policy_versions_corrupt_store_proceeds_warns_and_is_rewritten_as_json() {
+        let tmp = harness_base();
+        let path = crate::trusted_versions::store_path(tmp.path());
+        fs::write(&path, "not json at all").unwrap();
+        let _ = take_warnings();
+
+        let outcome = policy_update(
+            &TestRepo::new(),
+            tmp.path(),
+            &policy_with(VersionMode::Enforce),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Activated);
+        let warnings = take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("trusted-versions.json"),
+            "{warnings:?}"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["timestamp"], 1);
+    }
+
+    #[test]
+    fn policy_versions_unwritable_store_dir_warns_and_update_still_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = harness_base();
+        let meta = tmp.path().join("metadata");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(meta.join("probe"), b"").is_ok() {
+            // Running as root: permissions do not bind, so the case cannot be built.
+            fs::set_permissions(&meta, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let _ = take_warnings();
+
+        let result = policy_update(
+            &TestRepo::new(),
+            tmp.path(),
+            &policy_with(VersionMode::Enforce),
+        );
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+        let warnings = take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("trusted-versions.json"),
+            "{warnings:?}"
         );
     }
 }

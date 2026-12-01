@@ -149,6 +149,7 @@ fn handle_add(matches: &ArgMatches, config: &Config, output: &OutputManager) {
             config.stream_os_to_partition(),
             output.is_verbose(),
             config.get_spot_check_bytes(),
+            &update::UpdatePolicy::from_config(config),
         ) {
             Ok(UpdateOutcome::RebootRequired) => {
                 println!();
