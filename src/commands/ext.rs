@@ -367,150 +367,218 @@ pub fn merge_extensions(config: &Config, output: &OutputManager) {
     }
 }
 
-/// Internal merge function that returns a Result
-pub(crate) fn merge_extensions_internal(
-    config: &Config,
-    output: &OutputManager,
-) -> Result<(), SystemdError> {
-    let started = std::time::Instant::now();
-    // Check for pending OS update — verify the new OS booted correctly.
-    // If a runtime_id is set, the runtime hasn't been activated yet and depends
-    // on OS verification. On success, promote the pending runtime to active.
-    // On failure, rollback the boot slot and keep the current active runtime.
-    let base_dir = config.get_avocado_base_dir();
-    let base_path = Path::new(&base_dir);
-    if let Some(pending) = crate::os_update::read_pending_update() {
-        let mut verified = true;
-        let mut rolled_back = false;
+/// Compare the booted rootfs (and, in the initrd, the initramfs) against what
+/// the pending-update marker expects, printing one line per check.
+fn pending_identity_matches(marker_path: &Path, output: &OutputManager) -> bool {
+    let Some(pending) = crate::os_update::read_pending_update_from(marker_path) else {
+        return false;
+    };
+    let mut verified = true;
 
-        // Verify rootfs os-release (/sysroot/etc/os-release when in initrd)
-        if let Some(ref verify) = pending.verify {
-            match crate::os_update::verify_os_release(verify) {
+    // Verify rootfs os-release (/sysroot/etc/os-release when in initrd)
+    if let Some(ref verify) = pending.verify {
+        match crate::os_update::verify_os_release(verify) {
+            Ok(true) => {
+                output.step(
+                    "OS Update",
+                    &format!("Verified rootfs — {}={}", verify.field, verify.expected),
+                );
+            }
+            Ok(false) => {
+                output.error(
+                    "OS Update",
+                    &format!(
+                        "Rootfs {} mismatch — expected '{}'",
+                        verify.field, verify.expected
+                    ),
+                );
+                verified = false;
+            }
+            Err(e) => {
+                output.error("OS Update", &format!("Rootfs verification error: {e}"));
+                verified = false;
+            }
+        }
+    }
+
+    // Verify initrd identity (/etc/initrd-release when in initrd)
+    if is_running_in_initrd() {
+        if let Some(ref verify_initramfs) = pending.verify_initramfs {
+            match crate::os_update::verify_os_release_initrd(verify_initramfs) {
                 Ok(true) => {
                     output.step(
                         "OS Update",
-                        &format!("Verified rootfs — {}={}", verify.field, verify.expected),
+                        &format!(
+                            "Verified initramfs — {}={}",
+                            verify_initramfs.field, verify_initramfs.expected
+                        ),
                     );
                 }
                 Ok(false) => {
                     output.error(
                         "OS Update",
                         &format!(
-                            "Rootfs {} mismatch — expected '{}'",
-                            verify.field, verify.expected
+                            "Initramfs {} mismatch — expected '{}'",
+                            verify_initramfs.field, verify_initramfs.expected
                         ),
                     );
                     verified = false;
                 }
                 Err(e) => {
-                    output.error("OS Update", &format!("Rootfs verification error: {e}"));
+                    output.error("OS Update", &format!("Initramfs verification error: {e}"));
                     verified = false;
                 }
             }
         }
+    }
+    verified
+}
 
-        // Verify initrd identity (/etc/initrd-release when in initrd)
-        if is_running_in_initrd() {
-            if let Some(ref verify_initramfs) = pending.verify_initramfs {
-                match crate::os_update::verify_os_release_initrd(verify_initramfs) {
-                    Ok(true) => {
-                        output.step(
-                            "OS Update",
-                            &format!(
-                                "Verified initramfs — {}={}",
-                                verify_initramfs.field, verify_initramfs.expected
-                            ),
-                        );
-                    }
-                    Ok(false) => {
-                        output.error(
-                            "OS Update",
-                            &format!(
-                                "Initramfs {} mismatch — expected '{}'",
-                                verify_initramfs.field, verify_initramfs.expected
-                            ),
-                        );
-                        verified = false;
-                    }
-                    Err(e) => {
-                        output.error("OS Update", &format!("Initramfs verification error: {e}"));
-                        verified = false;
-                    }
-                }
-            }
+/// The machine-touching half of a boot pass: real commit and rollback actions,
+/// runtime promotion, the marker and outcome files, and the reboot.
+struct RealBootHost<'a> {
+    output: &'a OutputManager,
+    base_path: &'a Path,
+}
+
+impl RealBootHost<'_> {
+    /// Promote the pending runtime to active, once. Refuse before activation,
+    /// not after: a manifest this build cannot honor must not become the
+    /// active one and lose every extension at merge.
+    fn promote(&self, base_path: &Path, runtime_id: &str) {
+        let pending_dir = base_path
+            .join(crate::manifest::RUNTIMES_DIR_NAME)
+            .join(runtime_id);
+        let preflight = crate::manifest::RuntimeManifest::load_from(&pending_dir)
+            .ok_or_else(|| format!("no readable manifest in {}", pending_dir.display()))
+            .and_then(|m| m.preflight(base_path));
+        if let Err(e) = preflight {
+            self.output.error(
+                "OS Update",
+                &format!("Not activating pending runtime {runtime_id}: {e}"),
+            );
+            return;
         }
-
-        if verified {
-            output.step("OS Update", "Verification passed, clearing pending marker");
-            // Tell the boot path this slot is good, before anything else: the
-            // runtime activation below can fail on its own merits, and a
-            // loader still counting down retries on an OS that demonstrably
-            // booted is the one failure here that gets worse with time.
-            if let Err(e) = crate::os_update::commit_os_update(&pending, false) {
-                output.error("OS Update", &format!("Commit action failed: {e}"));
-            }
-            // Promote pending runtime to active if one is set
-            if let Some(ref runtime_id) = pending.runtime_id {
-                // Refuse before activation, not after: a manifest this build
-                // cannot honor must not become the active one and lose every
-                // extension at merge.
-                let pending_dir = base_path
-                    .join(crate::manifest::RUNTIMES_DIR_NAME)
-                    .join(runtime_id);
-                let preflight = crate::manifest::RuntimeManifest::load_from(&pending_dir)
-                    .ok_or_else(|| format!("no readable manifest in {}", pending_dir.display()))
-                    .and_then(|m| m.preflight(base_path));
-                if let Err(e) = preflight {
-                    output.error(
-                        "OS Update",
-                        &format!("Not activating pending runtime {runtime_id}: {e}"),
-                    );
-                } else {
-                    match crate::staging::activate_runtime(runtime_id, base_path) {
-                        Ok(()) => {
-                            output.step(
-                                "OS Update",
-                                &format!("Activated pending runtime: {runtime_id}"),
-                            );
-                        }
-                        Err(e) => {
-                            output.error(
-                                "OS Update",
-                                &format!("Failed to activate pending runtime {runtime_id}: {e}"),
-                            );
-                        }
-                    }
-                }
-            }
-        } else {
-            output.error("OS Update", "Pending update verification failed");
-            // Rollback boot slot to previous OS
-            match crate::os_update::rollback_os_update(&pending, false) {
-                Ok(moved) => rolled_back = moved,
-                Err(e) => output.error("OS Update", &format!("Rollback failed: {e}")),
-            }
-            if pending.runtime_id.is_some() {
-                output.step(
-                    "OS Update",
-                    "Keeping current active runtime (OS update did not succeed)",
-                );
-            }
+        match crate::staging::activate_runtime(runtime_id, base_path) {
+            Ok(()) => self.output.step(
+                "OS Update",
+                &format!("Activated pending runtime: {runtime_id}"),
+            ),
+            Err(e) => self.output.error(
+                "OS Update",
+                &format!("Failed to activate pending runtime {runtime_id}: {e}"),
+            ),
         }
-        // Always clear pending marker to avoid re-checking on subsequent boots
-        crate::os_update::clear_pending_update().ok();
+    }
+}
 
+impl crate::boot_verify::BootHost for RealBootHost<'_> {
+    fn commit(&self, marker: &crate::os_update::PendingUpdate) -> Result<(), String> {
+        self.output
+            .step("OS Update", "Verification passed, clearing pending marker");
+        // Tell the boot path this slot is good, before anything else: the
+        // runtime activation can fail on its own merits, and a loader still
+        // counting down retries on an OS that demonstrably booted is the one
+        // failure here that gets worse with time.
+        crate::os_update::commit_os_update(marker, false).map_err(|e| {
+            self.output
+                .error("OS Update", &format!("Commit action failed: {e}"));
+            e.to_string()
+        })
+    }
+
+    fn rollback(&self, marker: &crate::os_update::PendingUpdate) -> Result<bool, String> {
+        self.output
+            .error("OS Update", "Pending update verification failed");
+        let result = crate::os_update::run_rollback_actions(marker, false);
+        if let Err(e) = &result {
+            self.output
+                .error("OS Update", &format!("Rollback failed: {e}"));
+        }
+        if marker.runtime_id.is_some() {
+            self.output.step(
+                "OS Update",
+                "Keeping current active runtime (OS update did not succeed)",
+            );
+        }
+        result.map_err(|e| e.to_string())
+    }
+
+    fn promote_runtime(&self, marker: &crate::os_update::PendingUpdate) {
+        if let Some(runtime_id) = marker.runtime_id.as_deref() {
+            self.promote(self.base_path, runtime_id);
+        }
+    }
+
+    fn enter_trial(&self, base_dir: &Path) {
+        match crate::os_update::enter_trial(base_dir) {
+            Ok(()) => self.output.step(
+                "OS Update",
+                "Verification passed, waiting for the health gate",
+            ),
+            Err(e) => self.output.error(
+                "OS Update",
+                &format!("Could not enter the health trial: {e}"),
+            ),
+        }
+    }
+
+    fn record(&self, base_dir: &Path, record: crate::outcome::OutcomeRecord) {
+        crate::outcome::record_best_effort(base_dir, &record);
+    }
+
+    fn clear_marker(&self, base_dir: &Path) {
+        // Not `clear_pending_update()`: it reads AVOCADO_BASE_DIR and ignores a
+        // configured base, which would leave this marker behind.
+        let path = crate::os_update::pending_update_path_in(base_dir);
+        if let Err(e) = crate::os_update::clear_pending_update_at(&path) {
+            self.output.error("OS Update", &e.to_string());
+        }
+    }
+
+    fn reboot(&self) -> Result<(), SystemdError> {
         // The next boot now targets the previous slot, but this boot is still
-        // the failed one: without a reboot it stays up, running the image that
-        // just failed verification, until something else restarts it. Reboot
-        // now, before its extensions are merged. Only after a rollback that
-        // moved the boot target - otherwise the reboot returns to this slot.
-        if rolled_back {
-            output.step("OS Update", "Rebooting into the previous slot");
-            if std::env::var("AVOCADO_TEST_MODE").is_err() {
-                reboot_via(&SystemReboot)?;
-            }
-            return Ok(());
+        // the failed one: reboot before its extensions are merged.
+        self.output
+            .step("OS Update", "Rebooting into the previous slot");
+        if std::env::var("AVOCADO_TEST_MODE").is_err() {
+            reboot_via(&SystemReboot)?;
         }
+        Ok(())
+    }
+}
+
+/// Internal merge function that returns a Result
+pub(crate) fn merge_extensions_internal(
+    config: &Config,
+    output: &OutputManager,
+) -> Result<(), SystemdError> {
+    let started = std::time::Instant::now();
+    // Check for a pending OS update: decide from the marker and the identity of
+    // the booted OS whether to commit, enter the health trial, or roll back,
+    // and record the outcome. See `boot_verify`.
+    let base_dir = config.get_avocado_base_dir();
+    let base_path = Path::new(&base_dir);
+    let marker_path = crate::os_update::pending_update_path_in(base_path);
+    let in_initrd = is_running_in_initrd();
+    let host = RealBootHost { output, base_path };
+    let pass = crate::boot_verify::boot_pass(
+        crate::os_update::load_pending_update_from(&marker_path),
+        base_path,
+        || pending_identity_matches(&marker_path, output),
+        crate::boot_verify::gate_unit_state,
+        in_initrd,
+        &host,
+    )?;
+    match pass {
+        crate::boot_verify::BootPass::Unreadable(message) => {
+            // Neither commit nor roll back on a file this build cannot read:
+            // either would be a guess about an update it knows nothing about.
+            output.error("OS Update", &format!("{message}; continuing to merge"));
+        }
+        crate::boot_verify::BootPass::Executed { moved: true } => return Ok(()),
+        crate::boot_verify::BootPass::Executed { moved: false }
+        | crate::boot_verify::BootPass::NoMarker => {}
     }
 
     // Verify rootfs matches what the active runtime expects.

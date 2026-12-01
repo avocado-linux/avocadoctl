@@ -626,6 +626,33 @@ pub fn set_pending_runtime_id(runtime_id: &str, base_dir: &Path) -> Result<(), O
     write_pending_update_at(&pending, &path)
 }
 
+/// The marker file inside `base_dir`.
+pub fn pending_update_path_in(base_dir: &Path) -> PathBuf {
+    base_dir.join(PENDING_UPDATE_FILENAME)
+}
+
+/// Move the marker into the health trial: phase Trial, no runtime to promote.
+///
+/// The runtime is promoted once, by the pass that enters the trial, whether or
+/// not that promotion succeeded - the same single attempt the commit path
+/// makes. Clearing `runtime_id` is what keeps a later pass from trying again.
+pub fn enter_trial(base_dir: &Path) -> Result<(), OsUpdateError> {
+    let path = pending_update_path_in(base_dir);
+    let mut pending = match load_pending_update_from(&path) {
+        PendingLoad::Present(p) => p,
+        PendingLoad::Missing => {
+            return Err(OsUpdateError::UpdateFailed(format!(
+                "no pending-update marker at {}",
+                path.display()
+            )))
+        }
+        PendingLoad::Unreadable(reason) => return Err(OsUpdateError::UpdateFailed(reason)),
+    };
+    pending.phase = Phase::Trial;
+    pending.runtime_id = None;
+    write_pending_update_at(&pending, &path)
+}
+
 /// Remove the pending-update marker at a specific path (for testing).
 pub fn clear_pending_update_at(path: &Path) -> Result<(), OsUpdateError> {
     if path.exists() {
@@ -740,7 +767,10 @@ pub fn rollback_os_update(pending: &PendingUpdate, verbose: bool) -> Result<bool
     moved
 }
 
-fn run_rollback_actions(pending: &PendingUpdate, verbose: bool) -> Result<bool, OsUpdateError> {
+pub(crate) fn run_rollback_actions(
+    pending: &PendingUpdate,
+    verbose: bool,
+) -> Result<bool, OsUpdateError> {
     let Some(rollback_actions) = pending.rollback.as_deref() else {
         return Ok(false);
     };
@@ -4646,6 +4676,32 @@ PRETTY_NAME="Avocado Linux 2024.1"
             health: None,
             previous_runtime_id: None,
         }
+    }
+
+    #[test]
+    fn enter_trial_sets_phase_and_clears_runtime_id() {
+        let tmp = TempDir::new().unwrap();
+        let mut p = pending_with_rollback(None);
+        p.runtime_id = Some("rt-1".to_string());
+        write_pending_update_at(&p, &pending_update_path_in(tmp.path())).unwrap();
+
+        enter_trial(tmp.path()).unwrap();
+
+        match load_pending_update_from(&pending_update_path_in(tmp.path())) {
+            PendingLoad::Present(after) => {
+                assert_eq!(after.phase, Phase::Trial);
+                assert_eq!(after.runtime_id, None);
+                assert_eq!(after.os_build_id, "build-123");
+            }
+            other => panic!("expected a readable marker, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enter_trial_without_a_marker_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        assert!(enter_trial(tmp.path()).is_err());
+        assert!(!pending_update_path_in(tmp.path()).exists());
     }
 
     fn command(argv: &[&str]) -> SlotAction {
