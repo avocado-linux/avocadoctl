@@ -180,6 +180,82 @@ pub struct VerifyConfig {
     pub expected: String,
 }
 
+/// Where an update stands. `Writing` is set before any artifact is written,
+/// `Activated` once the boot slot flipped, `Trial` while the new OS is being
+/// health-checked, `Rejected` after a rollback decision. A string this build
+/// does not know reads as `Unknown`; use `effective()` to act on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    Writing,
+    #[default]
+    Activated,
+    Trial,
+    Rejected,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Phase {
+    /// The phase to act on: a phase written by a newer avocadoctl is treated
+    /// as `Activated`, the behaviour every marker had before phases existed.
+    pub fn effective(self) -> Phase {
+        match self {
+            Phase::Unknown => Phase::Activated,
+            other => other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HealthNetwork {
+    #[default]
+    None,
+    DefaultRoute,
+}
+
+fn default_settle_seconds() -> u32 {
+    10
+}
+
+fn default_deadline_seconds() -> u32 {
+    300
+}
+
+/// The health gate the update asks for. Types only here; bounds are checked
+/// when the bundle is parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HealthConfig {
+    #[serde(default)]
+    pub units: Vec<String>,
+    #[serde(default)]
+    pub commands: Vec<Vec<String>>,
+    #[serde(default)]
+    pub network: HealthNetwork,
+    #[serde(default = "default_settle_seconds")]
+    pub settle_seconds: u32,
+    #[serde(default = "default_deadline_seconds")]
+    pub deadline_seconds: u32,
+}
+
+fn default_format_version() -> u32 {
+    1
+}
+
+/// Result of loading the marker: a missing file and an unreadable one are
+/// different facts and must not both read as "no update pending".
+// devtool-debt: PendingLoad is loaded once per boot or gate run, so the size of
+// the Present variant costs nothing. Ceiling: a caller that loads it in a loop.
+// Upgrade trigger: a second caller that loads the marker repeatedly.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum PendingLoad {
+    Missing,
+    Present(PendingUpdate),
+    Unreadable(String),
+}
+
 // --- Pending update marker ---
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -208,6 +284,16 @@ pub struct PendingUpdate {
     /// the OS build ID is verified on the next boot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_id: Option<String>,
+    /// Marker format: 1 before phases existed, 2 once written with a phase.
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
+    #[serde(default)]
+    pub phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthConfig>,
+    /// Runtime active before this update, for restoring it on rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_runtime_id: Option<String>,
 }
 
 // --- Public API ---
@@ -317,6 +403,10 @@ fn apply_os_update_in(
         new_slot: Some(inactive_slot.clone()),
         layout: bundle.layout.clone(),
         runtime_id: None,
+        format_version: 2,
+        phase: Phase::Writing,
+        health: None,
+        previous_runtime_id: None,
     };
     write_pending_update(&pending, base_dir)?;
 
@@ -439,6 +529,27 @@ pub fn read_pending_update() -> Option<PendingUpdate> {
 pub fn read_pending_update_from(path: &Path) -> Option<PendingUpdate> {
     let content = fs::read_to_string(path).ok()?;
     serde_json::from_str(&content).ok()
+}
+
+/// Load the marker, telling a missing file from an unreadable one.
+pub fn load_pending_update_from(path: &Path) -> PendingLoad {
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return PendingLoad::Missing,
+        Err(e) => {
+            return PendingLoad::Unreadable(format!(
+                "cannot read pending-update marker {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    match serde_json::from_str(&content) {
+        Ok(p) => PendingLoad::Present(p),
+        Err(e) => PendingLoad::Unreadable(format!(
+            "cannot parse pending-update marker {}: {e}",
+            path.display()
+        )),
+    }
 }
 
 /// Remove the pending-update marker.
@@ -3325,6 +3436,10 @@ fn apply_os_update_streaming_in<R: Read>(
         new_slot: Some(inactive_slot.clone()),
         layout: bundle.layout.clone(),
         runtime_id: None,
+        format_version: 2,
+        phase: Phase::Writing,
+        health: None,
+        previous_runtime_id: None,
     };
     write_pending_update(&pending, base_dir)?;
 
@@ -4349,6 +4464,10 @@ PRETTY_NAME="Avocado Linux 2024.1"
             new_slot: Some("b".to_string()),
             layout: None,
             runtime_id: None,
+            format_version: 1,
+            phase: Phase::Activated,
+            health: None,
+            previous_runtime_id: None,
         };
         assert!(commit_os_update(&pending, false).is_ok());
 
@@ -4380,6 +4499,10 @@ PRETTY_NAME="Avocado Linux 2024.1"
             new_slot: Some("b".to_string()),
             layout: None,
             runtime_id: None,
+            format_version: 1,
+            phase: Phase::Activated,
+            health: None,
+            previous_runtime_id: None,
         };
         let path = tmp.path().join("pending.json");
         write_pending_update_at(&pending, &path).unwrap();
@@ -4420,6 +4543,10 @@ PRETTY_NAME="Avocado Linux 2024.1"
             previous_slot: "a".to_string(),
             layout: None,
             runtime_id: Some("test-runtime-uuid".to_string()),
+            format_version: 1,
+            phase: Phase::Activated,
+            health: None,
+            previous_runtime_id: None,
         };
 
         write_pending_update(&pending, tmp.path()).unwrap();
@@ -4456,6 +4583,10 @@ PRETTY_NAME="Avocado Linux 2024.1"
             previous_slot: "a".to_string(),
             layout: None,
             runtime_id: None,
+            format_version: 1,
+            phase: Phase::Activated,
+            health: None,
+            previous_runtime_id: None,
         }
     }
 
@@ -7596,5 +7727,109 @@ PRETTY_NAME="Avocado Linux 2024.1"
             "{err}"
         );
         assert_nothing_happened(&sys, base.path(), &canary);
+    }
+
+    const MARKER_BASE: &str =
+        r#"{"os_build_id":"os-2","verify":null,"rollback":null,"previous_slot":"a"}"#;
+
+    #[test]
+    fn marker_phase_absent_fields_default_to_activated_v1() {
+        let p: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        assert_eq!(p.phase, Phase::Activated);
+        assert_eq!(p.format_version, 1);
+        assert!(p.health.is_none());
+        assert!(p.previous_runtime_id.is_none());
+    }
+
+    #[test]
+    fn marker_phase_new_fields_roundtrip() {
+        let mut p: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        p.phase = Phase::Trial;
+        p.format_version = 2;
+        p.previous_runtime_id = Some("rt-1".to_string());
+        p.health = Some(HealthConfig {
+            units: vec!["a.service".to_string()],
+            commands: vec![vec!["true".to_string()]],
+            network: HealthNetwork::DefaultRoute,
+            settle_seconds: 7,
+            deadline_seconds: 120,
+        });
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains(r#""phase":"trial""#), "{json}");
+        assert!(json.contains(r#""network":"default-route""#), "{json}");
+        let back: PendingUpdate = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.phase, Phase::Trial);
+        assert_eq!(back.format_version, 2);
+        assert_eq!(back.previous_runtime_id.as_deref(), Some("rt-1"));
+        assert_eq!(back.health, p.health);
+    }
+
+    #[test]
+    fn marker_phase_unknown_extra_field_parses() {
+        let json = format!(
+            r#"{},"from_the_future":{{"x":1}}}}"#,
+            MARKER_BASE.trim_end_matches('}')
+        );
+        assert!(
+            serde_json::from_str::<PendingUpdate>(&json).is_ok(),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn marker_phase_health_defaults_fill_in() {
+        let json = MARKER_BASE.replacen(
+            "\"previous_slot\"",
+            r#""health":{"commands":[["true"]]},"previous_slot""#,
+            1,
+        );
+        let p: PendingUpdate = serde_json::from_str(&json).unwrap();
+        let h = p.health.unwrap();
+        assert!(h.units.is_empty());
+        assert_eq!(h.commands, vec![vec!["true".to_string()]]);
+        assert_eq!(h.network, HealthNetwork::None);
+        assert_eq!(h.settle_seconds, 10);
+        assert_eq!(h.deadline_seconds, 300);
+    }
+
+    #[test]
+    fn marker_phase_unknown_string_reads_as_unknown_and_activated() {
+        let json = MARKER_BASE.replacen(
+            "\"previous_slot\"",
+            r#""phase":"future","previous_slot""#,
+            1,
+        );
+        let p: PendingUpdate = serde_json::from_str(&json).unwrap();
+        assert_eq!(p.phase, Phase::Unknown);
+        assert_eq!(p.phase.effective(), Phase::Activated);
+        assert_eq!(Phase::Trial.effective(), Phase::Trial);
+    }
+
+    #[test]
+    fn marker_phase_load_tells_missing_from_unreadable() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("pending-update.json");
+        assert!(matches!(
+            load_pending_update_from(&path),
+            PendingLoad::Missing
+        ));
+
+        fs::write(&path, MARKER_BASE).unwrap();
+        assert!(matches!(
+            load_pending_update_from(&path),
+            PendingLoad::Present(_)
+        ));
+        assert!(read_pending_update_from(&path).is_some());
+
+        for bad in ["not json at all", ""] {
+            fs::write(&path, bad).unwrap();
+            match load_pending_update_from(&path) {
+                PendingLoad::Unreadable(reason) => {
+                    assert!(reason.contains(path.to_str().unwrap()), "{reason}")
+                }
+                _ => panic!("{bad:?} must load as Unreadable"),
+            }
+            assert!(read_pending_update_from(&path).is_none());
+        }
     }
 }
