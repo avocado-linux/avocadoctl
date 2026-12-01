@@ -493,6 +493,7 @@ fn run_update(
                             stream_expectation = Some(streamed_bundle_expectation(
                                 &bundle_filename,
                                 &os_bundle.sha256,
+                                &content,
                                 &inline_targets,
                                 &delegated_targets,
                             )?);
@@ -959,6 +960,7 @@ fn finish_update(
 fn streamed_bundle_expectation(
     bundle_filename: &str,
     manifest_sha256: &str,
+    manifest_json: &str,
     inline_targets: &[(String, &tough::schema::Target)],
     delegated_targets: &[(String, tough::schema::Target)],
 ) -> Result<crate::os_update::StreamExpectation, UpdateError> {
@@ -987,6 +989,7 @@ fn streamed_bundle_expectation(
     Ok(crate::os_update::StreamExpectation {
         sha256: signed_sha256,
         length: entry.length,
+        bundle_json_sha256: crate::manifest::os_bundle_json_sha256(manifest_json),
     })
 }
 
@@ -3611,16 +3614,39 @@ mod tests {
         let delegated = vec![("x.raw".to_string(), target)];
 
         // The manifest's copy of the digest may differ in case.
+        let manifest = r#"{ "os_bundle": { "image_id": "x", "sha256": "ignored" } }"#;
         let expectation =
-            streamed_bundle_expectation("x.raw", &"AB".repeat(32), &inline, &delegated).unwrap();
+            streamed_bundle_expectation("x.raw", &"AB".repeat(32), manifest, &inline, &delegated)
+                .unwrap();
 
         assert_eq!(
             expectation,
             crate::os_update::StreamExpectation {
                 sha256: "ab".repeat(32),
                 length: 4242,
+                bundle_json_sha256: None,
             }
         );
+    }
+
+    #[test]
+    fn bundle_json_digest_expectation_carries_the_manifest_value() {
+        let target: tough::schema::Target = serde_json::from_value(serde_json::json!({
+            "length": 1,
+            "hashes": { "sha256": "ab".repeat(32) },
+        }))
+        .unwrap();
+        let inline: Vec<(String, &tough::schema::Target)> = Vec::new();
+        let delegated = vec![("x.raw".to_string(), target)];
+        let manifest = r#"{ "os_bundle": {
+            "image_id": "x", "sha256": "ab", "bundle_json_sha256": "cd12"
+        } }"#;
+
+        let expectation =
+            streamed_bundle_expectation("x.raw", &"ab".repeat(32), manifest, &inline, &delegated)
+                .unwrap();
+
+        assert_eq!(expectation.bundle_json_sha256, Some("cd12".to_string()));
     }
 
     // ---- Trusted-version policy ----
