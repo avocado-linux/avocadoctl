@@ -979,6 +979,16 @@ fn os_update_spool_dir(base_dir: &Path) -> Result<PathBuf, OsUpdateError> {
     Ok(dir)
 }
 
+/// A spool file removed when it goes out of scope, so a streamed update that
+/// returns early leaves none behind.
+struct SpoolFile(PathBuf);
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn run_avocado_dir() -> Result<PathBuf, OsUpdateError> {
     let dir = PathBuf::from("/run/avocado");
     fs::create_dir_all(&dir).map_err(|e| {
@@ -3289,6 +3299,8 @@ fn apply_os_update_streaming_in<R: Read>(
         .collect();
 
     let mut seen = std::collections::HashSet::new();
+    // Boot entry writes held back until the whole body is authenticated.
+    let mut deferred: Vec<(SpoolFile, &str, &str, &str)> = Vec::new();
 
     // 5. Process remaining tar entries — stream each artifact to its partition
     for entry_result in entries {
@@ -3373,26 +3385,30 @@ fn apply_os_update_streaming_in<R: Read>(
                 // Same reason as the eMMC boot arm: the write is a rename over
                 // a live boot entry and is read back afterwards, so it needs a
                 // whole file on disk with a verified digest before it starts.
-                let tmp = os_update_spool_dir(base_dir)?
-                    .join(format!("spool-{}.fsfile", uuid::Uuid::new_v4()));
-                let spooled = (|| -> Result<(), OsUpdateError> {
-                    let mut out = fs::File::create_new(&tmp).map_err(|e| {
-                        OsUpdateError::ArtifactWriteFailed(format!(
-                            "spool file {}: {e}",
-                            tmp.display()
-                        ))
-                    })?;
-                    io::copy(&mut entry, &mut out).map_err(|e| {
-                        OsUpdateError::ArtifactWriteFailed(format!(
-                            "spooling {}: {e}",
-                            artifact.name
-                        ))
-                    })?;
-                    verify_sha256(&tmp, &artifact.sha256, &artifact.name)?;
-                    write_to_fs_file(&tmp, label, rel_path, &artifact.name)
-                })();
-                let _ = fs::remove_file(&tmp);
-                spooled?;
+                // On a sorting loader (sdboot-ab) the write is also the
+                // activation, so it waits in `deferred` until the whole body
+                // has been authenticated (step 7). The guard removes the spool
+                // file on every way out of this function.
+                let tmp = SpoolFile(
+                    os_update_spool_dir(base_dir)?
+                        .join(format!("spool-{}.fsfile", uuid::Uuid::new_v4())),
+                );
+                let mut out = fs::File::create_new(&tmp.0).map_err(|e| {
+                    OsUpdateError::ArtifactWriteFailed(format!(
+                        "spool file {}: {e}",
+                        tmp.0.display()
+                    ))
+                })?;
+                io::copy(&mut entry, &mut out).map_err(|e| {
+                    OsUpdateError::ArtifactWriteFailed(format!("spooling {}: {e}", artifact.name))
+                })?;
+                verify_sha256(&tmp.0, &artifact.sha256, &artifact.name)?;
+                deferred.push((
+                    tmp,
+                    label.as_str(),
+                    rel_path.as_str(),
+                    artifact.name.as_str(),
+                ));
             }
             WriteTarget::NotOnThisMedium(reason) => {
                 println!(
@@ -3442,14 +3458,12 @@ fn apply_os_update_streaming_in<R: Read>(
     };
     // An unreadable tail is unauthenticated for the same reason a wrong one is.
     if drained.is_err() || mismatch.is_some() {
-        // A pointer loader is activated by its activate actions, which have
-        // not run, so dropping the marker leaves nothing to undo. A sorting
-        // loader (sdboot-ab) is activated by the file write above: the marker
-        // stays for the next boot to verify and roll back.
-        let rolls_back = update.strategy == "sdboot-ab";
-        if !rolls_back {
-            let _ = clear_pending_update_at(&base_dir.join(PENDING_UPDATE_FILENAME));
-        }
+        // Nothing has activated the new slot: a pointer loader is activated by
+        // its activate actions and a sorting loader (sdboot-ab) by the boot
+        // entry write, and both are still ahead. Every partition write went to
+        // the inactive slot and matched an authenticated sha256, so dropping
+        // the marker leaves nothing to undo.
+        let _ = clear_pending_update_at(&base_dir.join(PENDING_UPDATE_FILENAME));
         let outcome = match (&drained, mismatch) {
             (Err(e), _) => format!("the end of the stream could not be read: {e}"),
             (Ok(_), what) => format!(
@@ -3460,13 +3474,14 @@ fn apply_os_update_streaming_in<R: Read>(
             ),
         };
         return Err(OsUpdateError::UpdateFailed(format!(
-            "streamed OS bundle does not match the signed targets entry: {outcome}{}",
-            if rolls_back {
-                "; the bundle was already written, the next boot will roll back"
-            } else {
-                ""
-            }
+            "streamed OS bundle does not match the signed targets entry: {outcome}"
         )));
+    }
+
+    // The body is authentic: write the held-back boot entries. Doing it last
+    // makes sdboot-ab activate after the check like the pointer loaders.
+    for (spool, label, rel_path, name) in &deferred {
+        write_to_fs_file(&spool.0, label, rel_path, name)?;
     }
 
     // 8. Patch BLS entries if needed (sdboot-ab: fix rootfs PARTLABEL in boot partition)
@@ -7203,13 +7218,20 @@ PRETTY_NAME="Avocado Linux 2024.1"
     }
 
     #[test]
-    fn streaming_digest_a_refused_sdboot_bundle_keeps_the_marker_for_rollback() {
-        // On a sorting loader the file write is already the activation, so the
-        // marker stays and the next boot rolls back.
+    fn streaming_digest_a_refused_sdboot_bundle_writes_no_boot_entry_and_drops_the_marker() {
+        // On a sorting loader the boot entry write is the activation, so it
+        // waits for the whole-body check. A refused bundle then wrote none,
+        // and there is nothing for the next boot to roll back.
         let sys = booted_slot_a();
         let base = TempDir::new().unwrap();
-        let canary = base.path().join("canary");
-        let aos = streaming_slot_b_bundle("sdboot-ab", plant(&canary));
+        let aos = slot_b_aos(
+            "sdboot-ab",
+            None,
+            &[
+                ("first", "APP_b", b"new os"),
+                ("boot", "file:APP_b:/EFI/x.efi", b"uki"),
+            ],
+        );
         let mut tampered = aos.clone();
         tampered.push(0);
 
@@ -7217,8 +7239,39 @@ PRETTY_NAME="Avocado Linux 2024.1"
             .unwrap_err()
             .to_string();
 
-        assert!(err.contains("next boot will roll back"), "{err}");
-        assert!(!canary.exists(), "the planted command ran");
+        // The boot entry write mounts APP_b, which the fake disk cannot do and
+        // would report as "Partition not found": reaching it is the failure.
+        assert!(
+            err.contains("does not match the signed targets entry"),
+            "{err}"
+        );
+        assert!(!err.contains("roll back"), "{err}");
+        assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
+        let leftovers: Vec<_> = fs::read_dir(os_update_spool_dir(base.path()).unwrap())
+            .unwrap()
+            .collect();
+        assert!(leftovers.is_empty(), "spool files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn streaming_digest_a_matching_sdboot_bundle_writes_its_boot_entry_after_the_check() {
+        // The control for the test above: the write is deferred, not dropped.
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let aos = slot_b_aos(
+            "sdboot-ab",
+            None,
+            &[
+                ("first", "APP_b", b"new os"),
+                ("boot", "file:APP_b:/EFI/x.efi", b"uki"),
+            ],
+        );
+
+        let err = stream_bundle(&sys, base.path(), &aos, &expectation_of(&aos))
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("Partition not found"), "{err}");
         assert!(base.path().join(PENDING_UPDATE_FILENAME).exists());
     }
 
