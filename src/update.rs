@@ -70,6 +70,8 @@ pub struct UpdatePolicy {
     pub versions: VersionMode,
     /// Unix seconds. A plain fn pointer so tests inject a fixed clock.
     pub now: fn() -> u64,
+    /// Read each OS partition back after writing it (`[avocado.update] verify_written`).
+    pub verify_written: bool,
 }
 
 fn system_now() -> u64 {
@@ -85,6 +87,7 @@ impl Default for UpdatePolicy {
             expiry: ExpiryMode::Warn,
             versions: VersionMode::Warn,
             now: system_now,
+            verify_written: true,
         }
     }
 }
@@ -95,8 +98,20 @@ impl UpdatePolicy {
             expiry: config.expiry_mode(),
             versions: config.version_mode(),
             now: system_now,
+            verify_written: config.verify_written(),
         }
     }
+
+    fn apply_options(&self) -> crate::os_update::ApplyOptions {
+        crate::os_update::ApplyOptions {
+            verify_written: self.verify_written,
+        }
+    }
+}
+
+/// The OS apply options the configuration asks for.
+pub fn apply_options(config: &Config) -> crate::os_update::ApplyOptions {
+    UpdatePolicy::from_config(config).apply_options()
 }
 
 /// Report a policy finding that does not fail the update. Tests also collect
@@ -676,6 +691,7 @@ fn run_update(
         stream_expectation.as_ref(),
         verbose,
         os_bundle_skipped,
+        &policy.apply_options(),
     );
 
     if result.is_err() {
@@ -883,6 +899,7 @@ fn finish_update(
     stream_expectation: Option<&crate::os_update::StreamExpectation>,
     verbose: bool,
     _os_bundle_skipped: bool,
+    apply_options: &crate::os_update::ApplyOptions,
 ) -> Result<UpdateOutcome, UpdateError> {
     let mut reboot_required = false;
 
@@ -918,12 +935,13 @@ fn finish_update(
 
             println!("  OS bundle detected. Streaming directly to partitions...");
             let mut body = fetch_url_response(&target_url, auth_token)?;
-            let applied = crate::os_update::apply_os_update_streaming(
+            let applied = crate::os_update::apply_os_update_streaming_with(
                 body.as_reader(),
                 base_dir,
                 verbose,
                 Some(os_bundle),
                 expected,
+                apply_options,
             )
             .map_err(|e| UpdateError::StagingFailed(format!("Streaming OS update failed: {e}")))?;
             if applied {
@@ -934,9 +952,14 @@ fn finish_update(
                 .join(IMAGES_DIR_NAME)
                 .join(format!("{}.raw", os_bundle.image_id));
             println!("  OS bundle detected. Applying OS update...");
-            let applied =
-                crate::os_update::apply_os_update(&aos_path, base_dir, verbose, Some(os_bundle))
-                    .map_err(|e| UpdateError::StagingFailed(format!("OS update failed: {e}")))?;
+            let applied = crate::os_update::apply_os_update_with(
+                &aos_path,
+                base_dir,
+                verbose,
+                Some(os_bundle),
+                apply_options,
+            )
+            .map_err(|e| UpdateError::StagingFailed(format!("OS update failed: {e}")))?;
             if applied {
                 reboot_required = true;
             }
@@ -4427,5 +4450,27 @@ mod tests {
 
         assert!(msg.contains("timestamp.json"), "{msg}");
         assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+    }
+
+    // ---- Write-integrity option ----
+
+    #[test]
+    fn apply_options_from_config_verifies_by_default() {
+        assert!(apply_options(&Config::default()).verify_written);
+    }
+
+    #[test]
+    fn apply_options_from_config_follows_verify_written_false() {
+        let mut config = Config::default();
+        config.avocado.update.verify_written = false;
+        assert!(!apply_options(&config).verify_written);
+    }
+
+    #[test]
+    fn apply_options_from_config_reaches_the_update_policy() {
+        let mut config = Config::default();
+        assert!(UpdatePolicy::from_config(&config).verify_written);
+        config.avocado.update.verify_written = false;
+        assert!(!UpdatePolicy::from_config(&config).verify_written);
     }
 }

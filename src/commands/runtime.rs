@@ -329,9 +329,13 @@ fn handle_activate(matches: &ArgMatches, config: &Config, output: &OutputManager
                     },
                 );
 
-            if let Err(e) =
-                crate::os_update::apply_os_update(&aos_path, base_path, false, Some(os_bundle))
-            {
+            if let Err(e) = crate::os_update::apply_os_update_with(
+                &aos_path,
+                base_path,
+                false,
+                Some(os_bundle),
+                &update::apply_options(config),
+            ) {
                 output.error("Runtime Activate", &format!("OS update failed: {e}"));
                 std::process::exit(1);
             }
