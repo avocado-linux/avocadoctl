@@ -7,6 +7,7 @@ pub mod hash;
 pub mod manifest;
 pub mod metadata;
 pub mod os_update;
+pub mod outcome;
 mod output;
 pub mod overrides;
 pub mod service;
