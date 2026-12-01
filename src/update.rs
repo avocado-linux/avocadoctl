@@ -192,6 +192,7 @@ fn run_update(
             UpdateError::MetadataError(format!("Failed to parse local root.json: {e}"))
         })?;
 
+    let root_sha256 = sha256_hex(root_content.as_bytes());
     let root = &signed_root.signed;
 
     // One read of the store serves both the expiry clock guard and the
@@ -310,8 +311,19 @@ fn run_update(
 
     // Rollback and freeze protection: metadata older than what an earlier
     // update accepted is refused (or reported) before anything is downloaded.
+    //
+    // The versions only bind under the root they were recorded under: a
+    // rotated root may sign a repository whose versions restart, so a store
+    // from another root is no baseline. The expiry clock guard above still
+    // reads it.
+    let baseline = stored
+        .as_ref()
+        .filter(|v| v.root_sha256.as_deref() == Some(root_sha256.as_str()));
+    if stored.is_some() && baseline.is_none() {
+        println!("  Trust anchor changed since the last update; metadata versions not compared");
+    }
     check_trusted_versions(
-        stored.as_ref(),
+        baseline,
         policy.versions,
         [
             ("timestamp.json", timestamp.signed.version.get()),
@@ -324,6 +336,7 @@ fn run_update(
         snapshot: Some(snapshot.signed.version.get()),
         targets: Some(targets.signed.version.get()),
         last_update_unix: None,
+        root_sha256: Some(root_sha256),
     };
 
     // 3a. Walk delegations if present — collect delegated targets
@@ -3634,6 +3647,9 @@ mod tests {
             snapshot: Some(snapshot),
             targets: Some(targets),
             last_update_unix: Some(1),
+            root_sha256: Some(sha256_hex(
+                &fs::read(base.join("metadata").join("root.json")).unwrap(),
+            )),
         };
         crate::trusted_versions::save(&crate::trusted_versions::store_path(base), &tv).unwrap();
         fs::read(crate::trusted_versions::store_path(base)).unwrap()
@@ -3720,6 +3736,48 @@ mod tests {
 
         assert_eq!(outcome, UpdateOutcome::Activated);
         assert!(take_warnings().is_empty());
+    }
+
+    #[test]
+    fn policy_versions_a_rotated_root_starts_a_new_baseline_and_enforce_does_not_refuse() {
+        let tmp = harness_base();
+        seed_store(tmp.path(), 5, 1, 1);
+        // The store was recorded under a different root.json.
+        let mut recorded = loaded_store(tmp.path());
+        recorded.root_sha256 = Some("0".repeat(64));
+        crate::trusted_versions::save(&crate::trusted_versions::store_path(tmp.path()), &recorded)
+            .unwrap();
+        let mut repo = TestRepo::new();
+        repo.set_role_version("timestamp", 3);
+        let _ = take_warnings();
+
+        let outcome = policy_update(&repo, tmp.path(), &policy_with(VersionMode::Enforce)).unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Activated);
+        assert!(take_warnings().is_empty());
+        let stored = loaded_store(tmp.path());
+        assert_eq!(stored.timestamp, Some(3));
+        assert_eq!(
+            stored.root_sha256,
+            Some(sha256_hex(
+                &fs::read(tmp.path().join("metadata").join("root.json")).unwrap()
+            ))
+        );
+    }
+
+    #[test]
+    fn policy_versions_an_unchanged_root_keeps_enforcing() {
+        let tmp = harness_base();
+        seed_store(tmp.path(), 5, 1, 1);
+        let mut repo = TestRepo::new();
+        repo.set_role_version("timestamp", 3);
+
+        let result = policy_update(&repo, tmp.path(), &policy_with(VersionMode::Enforce));
+
+        assert!(
+            matches!(&result, Err(UpdateError::MetadataError(m)) if m.contains("refusing a rollback")),
+            "{result:?}"
+        );
     }
 
     #[test]
