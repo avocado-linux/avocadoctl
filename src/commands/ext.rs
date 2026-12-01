@@ -3862,6 +3862,22 @@ fn post_reload_hook_rank(command: &str) -> u8 {
     }
 }
 
+/// Split each `a; b` hook into its commands, in order.
+///
+/// The runner runs the parts of a compound hook one after the other anyway.
+/// Splitting first lets the phases and the setup order apply to each command:
+/// `systemd-sysusers; systemctl restart x.service` then runs its sysusers part
+/// before any tmpfiles hook, and a repeated part runs only once.
+fn split_compound_hooks(commands: Vec<String>) -> Vec<String> {
+    commands
+        .iter()
+        .flat_map(|command| command.split(';'))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Pluralization helper for narration summaries ("" for 1, "s" otherwise).
 fn plural(n: usize) -> &'static str {
     if n == 1 {
@@ -3926,7 +3942,10 @@ fn extract_service_names(commands: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod narration_tests {
-    use super::{extract_service_names, parse_merged_count, plural, post_reload_hook_rank};
+    use super::{
+        extract_service_names, parse_merged_count, plural, post_reload_hook_rank,
+        split_compound_hooks,
+    };
 
     #[test]
     fn plural_suffix() {
@@ -3977,6 +3996,36 @@ mod narration_tests {
     }
 
     #[test]
+    fn compound_hooks_are_split_before_ordering() {
+        let mut cmds = split_compound_hooks(vec![
+            "systemd-tmpfiles --create".to_string(),
+            "systemctl restart example.service ; systemd-sysusers;".to_string(),
+            "ldconfig; systemctl restart other.service".to_string(),
+        ]);
+        assert_eq!(
+            cmds,
+            vec![
+                "systemd-tmpfiles --create".to_string(),
+                "systemctl restart example.service".to_string(),
+                "systemd-sysusers".to_string(),
+                "ldconfig".to_string(),
+                "systemctl restart other.service".to_string(),
+            ]
+        );
+        cmds.retain(|cmd| !super::is_pre_daemon_reload_command(cmd));
+        cmds.sort_by_key(|cmd| post_reload_hook_rank(cmd));
+        assert_eq!(
+            cmds,
+            vec![
+                "systemd-sysusers".to_string(),
+                "systemd-tmpfiles --create".to_string(),
+                "systemctl restart example.service".to_string(),
+                "systemctl restart other.service".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn service_names_extracted_and_deduped() {
         let cmds = vec![
             "systemctl start --no-block avocado-conn.service".to_string(),
@@ -4001,7 +4050,7 @@ fn process_post_merge_tasks_for_extensions(
 
     // Remove duplicates while preserving order
     let mut unique_commands = Vec::new();
-    for command in on_merge_commands {
+    for command in split_compound_hooks(on_merge_commands) {
         if !unique_commands.contains(&command) {
             unique_commands.push(command);
         }

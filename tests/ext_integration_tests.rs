@@ -2749,18 +2749,38 @@ fn test_ext_refresh_executes_on_unmerge_before_unmerge() {
 /// every tmpfiles line naming one of those users failed with exit 65.
 #[test]
 fn test_ext_refresh_runs_sysusers_before_tmpfiles() {
+    // One file keeps the scan order fixed: the tmpfiles hook comes first.
+    let stdout =
+        run_refresh_with_on_merge_hooks(&["systemd-tmpfiles --create", "systemd-sysusers"]);
+    assert_sysusers_before_tmpfiles(&stdout);
+}
+
+/// A sysusers command inside a compound hook also runs before tmpfiles.
+#[test]
+fn test_ext_refresh_runs_compound_sysusers_before_tmpfiles() {
+    let stdout = run_refresh_with_on_merge_hooks(&[
+        "systemd-tmpfiles --create",
+        "systemctl restart example.service; systemd-sysusers",
+    ]);
+    assert_sysusers_before_tmpfiles(&stdout);
+}
+
+/// Run `ext refresh` with one extension release file that lists `hooks` as
+/// AVOCADO_ON_MERGE lines, in that order, and return stdout.
+fn run_refresh_with_on_merge_hooks(hooks: &[&str]) -> String {
     let current_dir = std::env::current_dir().expect("Failed to get current directory");
     let fixtures_path = current_dir.join("tests/fixtures");
 
     let work = TempDir::new().expect("Failed to create temp directory");
     let release_dir = work.path().join("extension-release.d");
     fs::create_dir_all(&release_dir).unwrap();
-    // One file keeps the scan order fixed: the tmpfiles hook comes first.
+    let mut release = String::from("ID=_any\n");
+    for hook in hooks {
+        release.push_str(&format!("AVOCADO_ON_MERGE=\"{hook}\"\n"));
+    }
     fs::write(
         release_dir.join("extension-release.tmpfiles-then-sysusers"),
-        "ID=_any\n\
-         AVOCADO_ON_MERGE=\"systemd-tmpfiles --create\"\n\
-         AVOCADO_ON_MERGE=\"systemd-sysusers\"\n",
+        release,
     )
     .unwrap();
 
@@ -2789,18 +2809,31 @@ fn test_ext_refresh_runs_sysusers_before_tmpfiles() {
             ("PATH", &path),
         ],
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
         output.status.success(),
         "ext refresh should succeed: {stdout}"
     );
+    stdout
+}
 
-    let sysusers = stdout
-        .find("post-merge: running: systemd-sysusers")
-        .expect("the sysusers hook should run");
-    let tmpfiles = stdout
-        .find("post-merge: running: systemd-tmpfiles --create")
-        .expect("the tmpfiles hook should run");
+/// Where `command` first runs in the verbose output, as a hook of its own
+/// (`running: <command>`) or as part of a compound hook
+/// (`running sub-command: <command>`).
+fn first_run_of(stdout: &str, command: &str) -> Option<usize> {
+    [
+        format!("running: {command}"),
+        format!("running sub-command: {command}"),
+    ]
+    .iter()
+    .filter_map(|line| stdout.find(line.as_str()))
+    .min()
+}
+
+fn assert_sysusers_before_tmpfiles(stdout: &str) {
+    let sysusers = first_run_of(stdout, "systemd-sysusers").expect("the sysusers hook should run");
+    let tmpfiles =
+        first_run_of(stdout, "systemd-tmpfiles --create").expect("the tmpfiles hook should run");
     assert!(
         sysusers < tmpfiles,
         "systemd-sysusers must run before systemd-tmpfiles --create:\n{stdout}"
