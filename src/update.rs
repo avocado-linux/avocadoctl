@@ -157,9 +157,26 @@ pub fn perform_update(
     // two passes cannot interleave their writes. A store that cannot be written
     // costs the next pass its baseline, never this pass its success.
     let store = crate::trusted_versions::store_path(base_dir);
+    // Keep the highest version seen per role: under `versions = warn` an older
+    // repository is accepted, and recording its lower numbers would make the
+    // next replay of it look current. `last_update_unix` is deliberately the
+    // current clock, not a maximum, so one pass with a wrong clock heals on the
+    // next update instead of switching the clock guard off for good.
+    // Read quietly: an unreadable store was already reported when it was loaded.
+    let prior = match crate::trusted_versions::load(&store) {
+        crate::trusted_versions::Loaded::Present(v) => Some(v),
+        _ => None,
+    };
+    let highest =
+        |new: Option<u64>, old: fn(&crate::trusted_versions::TrustedVersions) -> Option<u64>| {
+            new.max(prior.as_ref().and_then(old))
+        };
     let record = crate::trusted_versions::TrustedVersions {
+        timestamp: highest(accepted.timestamp, |t| t.timestamp),
+        snapshot: highest(accepted.snapshot, |t| t.snapshot),
+        targets: highest(accepted.targets, |t| t.targets),
         last_update_unix: Some((policy.now)()),
-        ..accepted
+        root_sha256: accepted.root_sha256.clone(),
     };
     if let Err(e) = crate::trusted_versions::save(&store, &record) {
         policy_warn(&format!(
@@ -713,7 +730,9 @@ impl ExpiryCheck {
         let mut enforcing = policy.expiry == ExpiryMode::EnforceTimestamp;
         if enforcing {
             // A clock that reads earlier than a time this device already saw
-            // is wrong, and enforcing against it could block every update.
+            // is wrong, so expiry cannot be judged against it. Skip enforcement
+            // with a warning rather than decide on a clock known to be bad; the
+            // cost is that an expired repository passes while the clock is wrong.
             let root_mtime = fs::metadata(root_path)
                 .and_then(|m| m.modified())
                 .ok()
@@ -3654,6 +3673,10 @@ mod tests {
     fn policy_with(versions: VersionMode) -> UpdatePolicy {
         UpdatePolicy {
             versions,
+            // A fixed clock inside the fixtures' validity, so the exact warning
+            // lists asserted below do not start to include expiry warnings once
+            // the real date passes the fixtures' expiry.
+            now: clock_inside_validity,
             ..UpdatePolicy::default()
         }
     }
@@ -3745,6 +3768,33 @@ mod tests {
             take_warnings(),
             ["WARNING: timestamp.json version 3 is older than the trusted version 5"]
         );
+    }
+
+    #[test]
+    fn policy_versions_warn_keeps_the_highest_stored_version() {
+        let tmp = harness_base();
+        seed_store(tmp.path(), 5, 4, 6);
+        let mut repo = TestRepo::new();
+        repo.set_role_version("timestamp", 3);
+        let _ = take_warnings();
+
+        let outcome = policy_update(&repo, tmp.path(), &policy_with(VersionMode::Warn)).unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Activated);
+        let stored = loaded_store(tmp.path());
+        // No role's baseline may drop to the older numbers the repository carried.
+        assert_eq!(stored.timestamp, Some(5));
+        assert_eq!(stored.snapshot, Some(4));
+        assert_eq!(stored.targets, Some(6));
+        let _ = take_warnings();
+
+        // A second pass of the same older repository still reports the rollback
+        // under enforce, because the baseline was kept.
+        let err = policy_update(&repo, tmp.path(), &policy_with(VersionMode::Enforce)).unwrap_err();
+        match err {
+            UpdateError::MetadataError(msg) => assert!(msg.contains("timestamp.json"), "{msg}"),
+            other => panic!("expected MetadataError, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3852,7 +3902,12 @@ mod tests {
 
         let result = policy_update(&repo, tmp.path(), &policy_with(VersionMode::Enforce));
 
-        assert!(result.is_err(), "{result:?}");
+        // The failure must come from the tampered manifest, after the versions
+        // passed: a refusal for any other reason would also leave the store alone.
+        match result {
+            Err(UpdateError::HashMismatch { .. }) | Err(UpdateError::LengthMismatch { .. }) => {}
+            other => panic!("expected the tampered manifest to be refused, got {other:?}"),
+        }
         let after = fs::read(crate::trusted_versions::store_path(tmp.path())).unwrap();
         assert_eq!(after, before);
     }
@@ -4093,7 +4148,13 @@ mod tests {
 
     #[test]
     fn policy_expiry_enforce_timestamp_skips_the_check_when_the_clock_is_behind_the_store() {
-        let tmp = expiry_base();
+        // Only the store may trigger the guard here: the root's mtime is older
+        // than the clock, and the clock is earlier than the stored update time.
+        fn clock_between_root_and_store() -> u64 {
+            1_600_000_000
+        }
+        let tmp = harness_base();
+        set_root_mtime(tmp.path(), 1_000);
         let tv = crate::trusted_versions::TrustedVersions {
             last_update_unix: Some(1_700_000_000),
             ..Default::default()
@@ -4107,7 +4168,7 @@ mod tests {
         let outcome = policy_update(
             &repo,
             tmp.path(),
-            &expiry_policy(ExpiryMode::EnforceTimestamp, clock_at_epoch),
+            &expiry_policy(ExpiryMode::EnforceTimestamp, clock_between_root_and_store),
         )
         .unwrap();
 
