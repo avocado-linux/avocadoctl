@@ -34,6 +34,20 @@ pub struct OsBundleRef {
     pub initramfs_build_id: Option<String>,
 }
 
+/// The `bundle_json_sha256` an avocado-cli records in the manifest's
+/// `os_bundle` entry: the sha256 of the bundle's `bundle.json`. Read from the
+/// raw JSON rather than from [`OsBundleRef`], which is built by literal in many
+/// places. `None` when the entry or the field is absent, or the value is not a
+/// string, so a malformed value never counts as a digest.
+pub fn os_bundle_json_sha256(manifest_json: &str) -> Option<String> {
+    let manifest: serde_json::Value = serde_json::from_str(manifest_json).ok()?;
+    manifest
+        .get("os_bundle")?
+        .get("bundle_json_sha256")?
+        .as_str()
+        .map(str::to_string)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeManifest {
     pub manifest_version: u32,
@@ -878,5 +892,74 @@ mod tests {
             !json.contains("image_type"),
             "manifest should not contain image_type when None"
         );
+    }
+
+    fn manifest_with_os_bundle(os_bundle: &str) -> String {
+        format!(
+            r#"{{
+                "manifest_version": 1,
+                "id": "test-id",
+                "built_at": "2026-03-01T00:00:00Z",
+                "runtime": {{ "name": "dev", "version": "0.1.0" }},
+                "extensions": [],
+                "os_bundle": {os_bundle}
+            }}"#
+        )
+    }
+
+    #[test]
+    fn bundle_json_digest_is_read_from_the_os_bundle_entry() {
+        let json = manifest_with_os_bundle(
+            r#"{ "image_id": "deadbeef", "sha256": "ab", "bundle_json_sha256": "cd12" }"#,
+        );
+        assert_eq!(os_bundle_json_sha256(&json), Some("cd12".to_string()));
+    }
+
+    #[test]
+    fn bundle_json_digest_is_none_without_the_field() {
+        let json = manifest_with_os_bundle(r#"{ "image_id": "deadbeef", "sha256": "ab" }"#);
+        assert_eq!(os_bundle_json_sha256(&json), None);
+    }
+
+    #[test]
+    fn bundle_json_digest_is_none_without_an_os_bundle_entry() {
+        let json = r#"{
+            "manifest_version": 1,
+            "id": "test-id",
+            "built_at": "2026-03-01T00:00:00Z",
+            "runtime": { "name": "dev", "version": "0.1.0" },
+            "extensions": [],
+            "bundle_json_sha256": "a top-level value is not the entry's"
+        }"#;
+        assert_eq!(os_bundle_json_sha256(json), None);
+    }
+
+    #[test]
+    fn bundle_json_digest_is_none_when_the_value_is_not_a_string() {
+        for value in ["7", "null", r#"["ab"]"#, "{}", "true"] {
+            let json = manifest_with_os_bundle(&format!(
+                r#"{{ "image_id": "deadbeef", "sha256": "ab", "bundle_json_sha256": {value} }}"#
+            ));
+            assert_eq!(os_bundle_json_sha256(&json), None, "value {value}");
+        }
+    }
+
+    #[test]
+    fn bundle_json_digest_is_none_for_text_that_is_not_json() {
+        assert_eq!(os_bundle_json_sha256("not json"), None);
+    }
+
+    #[test]
+    fn bundle_json_digest_manifest_parses_with_and_without_the_field() {
+        for os_bundle in [
+            r#"{ "image_id": "deadbeef", "sha256": "ab" }"#,
+            r#"{ "image_id": "deadbeef", "sha256": "ab", "bundle_json_sha256": "cd12" }"#,
+        ] {
+            let parsed: RuntimeManifest =
+                serde_json::from_str(&manifest_with_os_bundle(os_bundle)).unwrap();
+            let bundle = parsed.os_bundle.unwrap();
+            assert_eq!(bundle.image_id, "deadbeef");
+            assert_eq!(bundle.sha256, "ab");
+        }
     }
 }

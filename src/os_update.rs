@@ -3115,6 +3115,10 @@ fn stream_to_device_at_offset(
 pub struct StreamExpectation {
     pub sha256: String,
     pub length: u64,
+    /// The sha256 of the bundle's `bundle.json`, from the signed manifest.
+    /// Streaming refuses to start without it: the whole-body check above only
+    /// completes at the end of the stream, after the writes.
+    pub bundle_json_sha256: Option<String>,
 }
 
 /// Length and sha256 of every byte taken from a [`DigestReader`]'s source.
@@ -3187,6 +3191,17 @@ fn apply_os_update_streaming_in<R: Read>(
     target: Option<&crate::manifest::OsBundleRef>,
     expected: &StreamExpectation,
 ) -> Result<bool, OsUpdateError> {
+    // Refuse before reading a byte: without the signed digest nothing in the
+    // bundle's bundle.json can be trusted, whatever the rest of the stream says.
+    let expected_bundle_json = expected.bundle_json_sha256.as_deref().ok_or_else(|| {
+        OsUpdateError::UpdateFailed(
+            "stream_os_to_partition needs the runtime manifest to record bundle_json_sha256, \
+             and this one does not; disable stream_os_to_partition, or rebuild the runtime \
+             with a current avocado-cli"
+                .to_string(),
+        )
+    })?;
+
     // Build streaming pipeline: reader → digest → zstd decoder → tar archive
     let (reader, stream_digest) = DigestReader::new(reader);
     let decoder = zstd::stream::Decoder::new(BufReader::new(reader)).map_err(|e| {
@@ -3218,12 +3233,24 @@ fn apply_os_update_streaming_in<R: Read>(
         )));
     }
 
-    let mut bundle_content = String::new();
-    first_entry
-        .read_to_string(&mut bundle_content)
-        .map_err(|e| {
-            OsUpdateError::ExtractionFailed(format!("Failed to read bundle.json from stream: {e}"))
-        })?;
+    let mut bundle_bytes = Vec::new();
+    first_entry.read_to_end(&mut bundle_bytes).map_err(|e| {
+        OsUpdateError::ExtractionFailed(format!("Failed to read bundle.json from stream: {e}"))
+    })?;
+
+    // bundle.json supplies the partitions written and the commands run as root,
+    // and the whole-body check below only completes after the writes, so it is
+    // authenticated by the signed manifest's digest before it is parsed or acted on.
+    let actual_bundle_json = format!("{:x}", Sha256::digest(&bundle_bytes));
+    if !actual_bundle_json.eq_ignore_ascii_case(expected_bundle_json) {
+        return Err(OsUpdateError::UpdateFailed(format!(
+            "bundle.json does not match the signed bundle_json_sha256: expected \
+             {expected_bundle_json}, got {actual_bundle_json}; refusing to apply the bundle"
+        )));
+    }
+    let bundle_content = String::from_utf8(bundle_bytes).map_err(|e| {
+        OsUpdateError::ExtractionFailed(format!("bundle.json is not valid UTF-8: {e}"))
+    })?;
 
     let bundle: OsBundle = serde_json::from_str(&bundle_content).map_err(|e| {
         OsUpdateError::ExtractionFailed(format!("Failed to parse bundle.json: {e}"))
@@ -7090,7 +7117,18 @@ PRETTY_NAME="Avocado Linux 2024.1"
         StreamExpectation {
             sha256: format!("{:x}", Sha256::digest(aos)),
             length: aos.len() as u64,
+            bundle_json_sha256: Some(first_entry_sha256(aos)),
         }
+    }
+
+    /// The sha256 of the first archive entry of `aos`, which is where the
+    /// producer takes `bundle_json_sha256` from.
+    fn first_entry_sha256(aos: &[u8]) -> String {
+        let mut archive = tar::Archive::new(zstd::stream::Decoder::new(aos).unwrap());
+        let mut first = archive.entries().unwrap().next().unwrap().unwrap();
+        let mut bytes = Vec::new();
+        first.read_to_end(&mut bytes).unwrap();
+        format!("{:x}", Sha256::digest(&bytes))
     }
 
     /// A bundle with one artifact, "new os", written to slot b's `APP_b`, and
@@ -7205,6 +7243,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
         let expected = StreamExpectation {
             sha256: "0".repeat(64),
             length: aos.len() as u64,
+            bundle_json_sha256: Some(first_entry_sha256(&aos)),
         };
 
         let err = stream_bundle(&sys, base.path(), &aos, &expected)
@@ -7331,10 +7370,13 @@ PRETTY_NAME="Avocado Linux 2024.1"
             count: count.clone(),
         };
         let base = TempDir::new().unwrap();
-        // An expectation nothing can satisfy: the early return must not look.
+        // A whole-stream expectation nothing can satisfy: the early return must
+        // not look. The bundle.json digest is checked before the early return,
+        // so it has to be the real one.
         let never = StreamExpectation {
             sha256: "0".repeat(64),
             length: 1,
+            bundle_json_sha256: Some(first_entry_sha256(&aos)),
         };
 
         let applied =
@@ -7347,5 +7389,166 @@ PRETTY_NAME="Avocado Linux 2024.1"
             count.get(),
             padded.len()
         );
+    }
+
+    // The signed manifest carries the sha256 of the bundle's bundle.json. It
+    // is checked on the bytes as read, ahead of everything that acts on them,
+    // so a tampered bundle.json cannot run an action or write a partition even
+    // though the whole-stream check only completes at the end of the body.
+
+    /// Everything a refused bundle must not have done: written the slot b
+    /// partition, run the planted activate command, or left a marker.
+    fn assert_nothing_happened(sys: &FakeSys, base: &Path, canary: &Path) {
+        assert_eq!(
+            fs::read(sys.dev.join("nvme0n1p2")).unwrap(),
+            b"",
+            "a partition was written"
+        );
+        assert!(!canary.exists(), "the planted command ran");
+        assert!(
+            !base.join(PENDING_UPDATE_FILENAME).exists(),
+            "a pending-update marker was left"
+        );
+    }
+
+    #[test]
+    fn bundle_json_digest_matching_bundle_proceeds() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let canary = base.path().join("canary");
+        let aos = streaming_slot_b_bundle("uboot-ab", plant(&canary));
+        let expected = expectation_of(&aos);
+        assert!(expected.bundle_json_sha256.is_some());
+
+        assert!(stream_bundle(&sys, base.path(), &aos, &expected).unwrap());
+
+        assert_eq!(fs::read(sys.dev.join("nvme0n1p2")).unwrap(), b"new os");
+        assert!(canary.exists(), "the control: an authentic bundle runs");
+    }
+
+    #[test]
+    fn bundle_json_digest_mismatch_is_refused_with_nothing_written() {
+        for strategy in ["uboot-ab", "sdboot-ab"] {
+            let sys = booted_slot_a();
+            let base = TempDir::new().unwrap();
+            let canary = base.path().join("canary");
+            let aos = streaming_slot_b_bundle(strategy, plant(&canary));
+            // The whole-stream check passes for these exact bytes, so only the
+            // bundle.json digest stands between this bundle and its activate
+            // action: the control above shows the same bytes run when it matches.
+            let mut expected = expectation_of(&aos);
+            let actual = first_entry_sha256(&aos);
+            let wrong = "0".repeat(64);
+            expected.bundle_json_sha256 = Some(wrong.clone());
+
+            let err = stream_bundle(&sys, base.path(), &aos, &expected)
+                .unwrap_err()
+                .to_string();
+
+            assert!(err.contains("bundle_json_sha256"), "{strategy}: {err}");
+            assert!(err.contains(&wrong), "expected value: {err}");
+            assert!(err.contains(&actual), "actual value: {err}");
+            assert_nothing_happened(&sys, base.path(), &canary);
+        }
+    }
+
+    #[test]
+    fn bundle_json_digest_is_compared_without_regard_to_case() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let aos = streaming_slot_b_bundle("uboot-ab", serde_json::json!([]));
+        let mut expected = expectation_of(&aos);
+        expected.bundle_json_sha256 = expected.bundle_json_sha256.map(|d| d.to_uppercase());
+
+        assert!(stream_bundle(&sys, base.path(), &aos, &expected).unwrap());
+    }
+
+    #[test]
+    fn bundle_json_digest_is_checked_before_bundle_json_is_parsed() {
+        // bundle.json that is not JSON at all: with a wrong digest the digest
+        // is what is reported, with the right one the parse error is.
+        let mut out = Vec::new();
+        let mut tar = tar::Builder::new(zstd::stream::Encoder::new(&mut out, 3).unwrap());
+        append_entry(&mut tar, "bundle.json", b"{ not json");
+        tar.into_inner().unwrap().finish().unwrap();
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let mut expected = expectation_of(&out);
+
+        let right = stream_bundle(&sys, base.path(), &out, &expected)
+            .unwrap_err()
+            .to_string();
+        assert!(right.contains("Failed to parse bundle.json"), "{right}");
+
+        expected.bundle_json_sha256 = Some("0".repeat(64));
+        let wrong = stream_bundle(&sys, base.path(), &out, &expected)
+            .unwrap_err()
+            .to_string();
+        assert!(wrong.contains("bundle_json_sha256"), "{wrong}");
+        assert!(
+            !wrong.contains("parse"),
+            "parsed before the digest: {wrong}"
+        );
+    }
+
+    #[test]
+    fn bundle_json_digest_is_checked_before_targets_are_resolved() {
+        // An artifact whose partition does not exist fails target resolution
+        // with a partition error; a wrong digest must be reported first.
+        let bundle = serde_json::json!({
+            "format_version": 1,
+            "platform": "test-platform",
+            "architecture": "x86_64",
+            "os_build_id": "test-build-2",
+            "update": {
+                "strategy": "uboot-ab",
+                "slot_detection": { "type": "command", "command": ["echo", "a"] },
+                "artifacts": [{
+                    "name": "first",
+                    "file": "images/first.img",
+                    "sha256": format!("{:x}", Sha256::digest(b"x")),
+                    "slot_targets": { "b": { "partition": "NO_SUCH_b" } },
+                }],
+                "activate": [],
+            },
+        });
+        let aos = build_streaming_bundle(&bundle, &[("images/first.img", b"x")]);
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let mut expected = expectation_of(&aos);
+
+        let right = stream_bundle(&sys, base.path(), &aos, &expected)
+            .unwrap_err()
+            .to_string();
+        assert!(right.contains("Partition not found"), "{right}");
+
+        expected.bundle_json_sha256 = Some("0".repeat(64));
+        let wrong = stream_bundle(&sys, base.path(), &aos, &expected)
+            .unwrap_err()
+            .to_string();
+        assert!(wrong.contains("bundle_json_sha256"), "{wrong}");
+        assert!(!wrong.contains("Partition not found"), "{wrong}");
+    }
+
+    #[test]
+    fn bundle_json_digest_missing_is_refused_with_nothing_written() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let canary = base.path().join("canary");
+        let aos = streaming_slot_b_bundle("uboot-ab", plant(&canary));
+        let mut expected = expectation_of(&aos);
+        expected.bundle_json_sha256 = None;
+
+        let err = stream_bundle(&sys, base.path(), &aos, &expected)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("stream_os_to_partition"), "{err}");
+        assert!(err.contains("disable"), "{err}");
+        assert!(
+            err.contains("rebuild") && err.contains("avocado-cli"),
+            "{err}"
+        );
+        assert_nothing_happened(&sys, base.path(), &canary);
     }
 }
