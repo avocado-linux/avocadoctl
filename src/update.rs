@@ -193,6 +193,20 @@ fn run_update(
         })?;
 
     let root = &signed_root.signed;
+
+    // One read of the store serves both the expiry clock guard and the
+    // rollback check below.
+    let stored = load_trusted_store(base_dir);
+    let expiry = ExpiryCheck::new(
+        policy,
+        &root_path,
+        stored.as_ref().and_then(|v| v.last_update_unix),
+    );
+    expiry.check(
+        "root.json",
+        root.expires.timestamp(),
+        &root.expires.to_rfc3339(),
+    )?;
     let trusted_keys = extract_trusted_keys(root)?;
 
     println!(
@@ -215,6 +229,12 @@ fn run_update(
         &trusted_keys,
         root,
         &tough::schema::RoleType::Timestamp,
+    )?;
+
+    expiry.check(
+        "timestamp.json",
+        timestamp.signed.expires.timestamp(),
+        &timestamp.signed.expires.to_rfc3339(),
     )?;
 
     println!(
@@ -241,6 +261,12 @@ fn run_update(
         &tough::schema::RoleType::Snapshot,
     )?;
 
+    expiry.check(
+        "snapshot.json",
+        snapshot.signed.expires.timestamp(),
+        &snapshot.signed.expires.to_rfc3339(),
+    )?;
+
     println!(
         "  Verified snapshot.json (version {})",
         snapshot.signed.version
@@ -265,6 +291,12 @@ fn run_update(
         &tough::schema::RoleType::Targets,
     )?;
 
+    expiry.check(
+        "targets.json",
+        targets.signed.expires.timestamp(),
+        &targets.signed.expires.to_rfc3339(),
+    )?;
+
     let inline_count = targets.signed.targets.len();
     println!(
         "  Verified targets.json (version {}, {} inline target(s))",
@@ -279,7 +311,7 @@ fn run_update(
     // Rollback and freeze protection: metadata older than what an earlier
     // update accepted is refused (or reported) before anything is downloaded.
     check_trusted_versions(
-        base_dir,
+        stored.as_ref(),
         policy.versions,
         [
             ("timestamp.json", timestamp.signed.version.get()),
@@ -321,6 +353,12 @@ fn run_update(
                 &delegations.keys,
                 &role.keyids,
                 role.threshold,
+            )?;
+
+            expiry.check(
+                &role_path,
+                delegation.signed.expires.timestamp(),
+                &delegation.signed.expires.to_rfc3339(),
             )?;
 
             println!(
@@ -624,27 +662,92 @@ fn run_update(
     Ok((outcome, accepted))
 }
 
-/// Compare fetched role versions with the trusted-version store. A missing or
-/// unreadable store compares nothing: damage to it must never block an update.
-fn check_trusted_versions(
-    base_dir: &Path,
-    mode: VersionMode,
-    fetched: [(&str, u64); 3],
-) -> Result<(), UpdateError> {
+/// Read the trusted-version store. A missing or unreadable store yields None:
+/// damage to it must never block an update.
+fn load_trusted_store(base_dir: &Path) -> Option<crate::trusted_versions::TrustedVersions> {
     use crate::trusted_versions::{load, store_path, Loaded};
 
     let path = store_path(base_dir);
-    let stored = match load(&path) {
-        Loaded::Missing => return Ok(()),
+    match load(&path) {
+        Loaded::Missing => None,
         Loaded::Unreadable(reason) => {
             policy_warn(&format!(
                 "WARNING: trusted version store {} is unreadable ({reason}); \
                  versions were not compared and the store will be rewritten",
                 path.display()
             ));
+            None
+        }
+        Loaded::Present(v) => Some(v),
+    }
+}
+
+/// Applies the expiry mode to each metadata file's `expires`.
+///
+/// Only `timestamp.json` can refuse an update, and only under
+/// `enforce-timestamp` with a clock that is not behind anything this device
+/// recorded earlier; every other file and mode reports a warning at most.
+struct ExpiryCheck {
+    mode: ExpiryMode,
+    now: i64,
+    enforcing: bool,
+}
+
+impl ExpiryCheck {
+    fn new(policy: &UpdatePolicy, root_path: &Path, last_update_unix: Option<u64>) -> Self {
+        let now = (policy.now)();
+        let mut enforcing = policy.expiry == ExpiryMode::EnforceTimestamp;
+        if enforcing {
+            // A clock that reads earlier than a time this device already saw
+            // is wrong, and enforcing against it could block every update.
+            let root_mtime = fs::metadata(root_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            let newest = last_update_unix.max(root_mtime);
+            if let Some(newest) = newest.filter(|n| now < *n) {
+                policy_warn(&format!(
+                    "WARNING: the system clock is behind the last recorded time \
+                     ({now} < {newest}); metadata expiry was not checked"
+                ));
+                enforcing = false;
+            }
+        }
+        Self {
+            mode: policy.expiry,
+            now: i64::try_from(now).unwrap_or(i64::MAX),
+            enforcing,
+        }
+    }
+
+    fn check(&self, file: &str, expires: i64, expires_text: &str) -> Result<(), UpdateError> {
+        if self.mode == ExpiryMode::Off || expires > self.now {
             return Ok(());
         }
-        Loaded::Present(v) => v,
+        if self.mode == ExpiryMode::EnforceTimestamp {
+            if !self.enforcing {
+                return Ok(());
+            }
+            if file == "timestamp.json" {
+                return Err(UpdateError::MetadataError(format!(
+                    "{file} expired at {expires_text}; refusing to update from stale metadata"
+                )));
+            }
+        }
+        policy_warn(&format!("WARNING: {file} expired at {expires_text}"));
+        Ok(())
+    }
+}
+
+/// Compare fetched role versions with the trusted-version store.
+fn check_trusted_versions(
+    stored: Option<&crate::trusted_versions::TrustedVersions>,
+    mode: VersionMode,
+    fetched: [(&str, u64); 3],
+) -> Result<(), UpdateError> {
+    let Some(stored) = stored else {
+        return Ok(());
     };
     let trusted = [stored.timestamp, stored.snapshot, stored.targets];
     for ((file, version), trusted) in fetched.into_iter().zip(trusted) {
@@ -2408,6 +2511,8 @@ mod tests {
         timestamp: (u64, String),
         snapshot: (u64, String),
         targets: (u64, String),
+        /// Overrides the delegation file's `expires` when set.
+        delegation_expires: Option<String>,
         /// Applied to the built files last, so the chain stays valid until a
         /// test deliberately breaks it.
         overrides: std::collections::HashMap<String, Vec<u8>>,
@@ -2431,6 +2536,7 @@ mod tests {
                 timestamp: role(),
                 snapshot: role(),
                 targets: role(),
+                delegation_expires: None,
                 overrides: std::collections::HashMap::new(),
                 os_bundle: None,
             }
@@ -2474,6 +2580,10 @@ mod tests {
 
         fn set_role_expires(&mut self, role: &str, expires: &str) {
             self.role_mut(role).1 = expires.to_string();
+        }
+
+        fn set_delegation_expires(&mut self, expires: &str) {
+            self.delegation_expires = Some(expires.to_string());
         }
 
         /// Replace the served bytes of `path` with `f` applied to the built ones.
@@ -2540,7 +2650,12 @@ mod tests {
             {
                 delegated.push((name, sha256.as_str(), *length));
             }
-            let delegation = make_delegated_targets_json(uuid, &ckp, &delegated);
+            let mut delegation = make_delegated_targets_json(uuid, &ckp, &delegated);
+            if let Some(expires) = &self.delegation_expires {
+                let mut envelope: serde_json::Value = serde_json::from_str(&delegation).unwrap();
+                envelope["signed"]["expires"] = expires.as_str().into();
+                delegation = sign_json(&envelope["signed"], &ckp).0;
+            }
             let targets = resign_role(
                 &make_targets_with_delegation(uuid, &ckp, &kp),
                 self.targets.0,
@@ -3724,5 +3839,235 @@ mod tests {
             warnings[0].contains("trusted-versions.json"),
             "{warnings:?}"
         );
+    }
+
+    // ---- Expiry policy ----
+
+    /// 2026-01-01T01:00:00Z, one hour after `EXPIRED`.
+    fn clock_inside_validity() -> u64 {
+        1_767_229_200
+    }
+
+    fn clock_at_epoch() -> u64 {
+        0
+    }
+
+    /// 2001-09-09, before `ROOT_MTIME`.
+    fn clock_before_root_mtime() -> u64 {
+        1_000_000_000
+    }
+
+    const EXPIRED: &str = "2026-01-01T00:00:00Z";
+    /// 2023-11-14: before `clock_inside_validity`, after `clock_before_root_mtime`.
+    const ROOT_MTIME: u64 = 1_700_000_000;
+
+    fn expiry_policy(mode: ExpiryMode, now: fn() -> u64) -> UpdatePolicy {
+        UpdatePolicy {
+            expiry: mode,
+            now,
+            ..UpdatePolicy::default()
+        }
+    }
+
+    fn set_root_mtime(base: &Path, secs: u64) {
+        File::options()
+            .write(true)
+            .open(base.join("metadata").join("root.json"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// A base whose local root.json was modified at a fixed, old time, so a
+    /// test's clock does not depend on when the test runs.
+    fn expiry_base() -> tempfile::TempDir {
+        let tmp = harness_base();
+        set_root_mtime(tmp.path(), ROOT_MTIME);
+        tmp
+    }
+
+    fn expire_local_root(base: &Path) {
+        let path = base.join("metadata").join("root.json");
+        let mut root: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        root["signed"]["expires"] = EXPIRED.into();
+        fs::write(&path, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+        set_root_mtime(base, ROOT_MTIME);
+    }
+
+    fn expire_file(repo: &mut TestRepo, base: &Path, file: &str) {
+        match file {
+            "timestamp.json" => repo.set_role_expires("timestamp", EXPIRED),
+            "snapshot.json" => repo.set_role_expires("snapshot", EXPIRED),
+            "targets.json" => repo.set_role_expires("targets", EXPIRED),
+            "delegation" => repo.set_delegation_expires(EXPIRED),
+            "root.json" => expire_local_root(base),
+            other => panic!("unknown file {other}"),
+        }
+    }
+
+    #[test]
+    fn policy_expiry_enforce_timestamp_rejects_an_expired_timestamp() {
+        let tmp = expiry_base();
+        let mut repo = TestRepo::new();
+        repo.set_role_expires("timestamp", EXPIRED);
+
+        let err = policy_update(
+            &repo,
+            tmp.path(),
+            &expiry_policy(ExpiryMode::EnforceTimestamp, clock_inside_validity),
+        )
+        .unwrap_err();
+
+        match err {
+            UpdateError::MetadataError(msg) => {
+                assert!(msg.contains("timestamp.json"), "{msg}");
+                assert!(msg.contains("2026-01-01T00:00:00"), "{msg}");
+            }
+            other => panic!("expected MetadataError, got {other:?}"),
+        }
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn policy_expiry_warn_proceeds_and_names_the_expired_timestamp_and_its_time() {
+        let tmp = expiry_base();
+        let mut repo = TestRepo::new();
+        repo.set_role_expires("timestamp", EXPIRED);
+        let _ = take_warnings();
+
+        let outcome = policy_update(
+            &repo,
+            tmp.path(),
+            &expiry_policy(ExpiryMode::Warn, clock_inside_validity),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Activated);
+        let warnings = take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("timestamp.json"), "{warnings:?}");
+        assert!(warnings[0].contains("2026-01-01T00:00:00"), "{warnings:?}");
+    }
+
+    #[test]
+    fn policy_expiry_off_prints_nothing_for_any_expired_file() {
+        let tmp = expiry_base();
+        let mut repo = TestRepo::new();
+        for file in [
+            "timestamp.json",
+            "snapshot.json",
+            "targets.json",
+            "delegation",
+            "root.json",
+        ] {
+            expire_file(&mut repo, tmp.path(), file);
+        }
+        let _ = take_warnings();
+
+        let outcome = policy_update(
+            &repo,
+            tmp.path(),
+            &expiry_policy(ExpiryMode::Off, clock_inside_validity),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Activated);
+        assert!(take_warnings().is_empty());
+    }
+
+    #[test]
+    fn policy_expiry_enforce_timestamp_only_warns_for_every_other_expired_file() {
+        for (file, named) in [
+            ("snapshot.json", "snapshot.json"),
+            ("targets.json", "targets.json"),
+            ("delegation", "delegations/"),
+            ("root.json", "root.json"),
+        ] {
+            let tmp = expiry_base();
+            let mut repo = TestRepo::new();
+            expire_file(&mut repo, tmp.path(), file);
+            let _ = take_warnings();
+
+            let outcome = policy_update(
+                &repo,
+                tmp.path(),
+                &expiry_policy(ExpiryMode::EnforceTimestamp, clock_inside_validity),
+            )
+            .unwrap_or_else(|e| panic!("{file} must not refuse the update: {e}"));
+
+            assert_eq!(outcome, UpdateOutcome::Activated, "{file}");
+            let warnings = take_warnings();
+            assert_eq!(warnings.len(), 1, "{file}: {warnings:?}");
+            assert!(warnings[0].contains(named), "{file}: {warnings:?}");
+            assert!(
+                warnings[0].contains("2026-01-01T00:00:00"),
+                "{file}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_expiry_enforce_timestamp_skips_the_check_when_the_clock_is_behind_the_store() {
+        let tmp = expiry_base();
+        let tv = crate::trusted_versions::TrustedVersions {
+            last_update_unix: Some(1_700_000_000),
+            ..Default::default()
+        };
+        crate::trusted_versions::save(&crate::trusted_versions::store_path(tmp.path()), &tv)
+            .unwrap();
+        let mut repo = TestRepo::new();
+        repo.set_role_expires("timestamp", EXPIRED);
+        let _ = take_warnings();
+
+        let outcome = policy_update(
+            &repo,
+            tmp.path(),
+            &expiry_policy(ExpiryMode::EnforceTimestamp, clock_at_epoch),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Activated);
+        let warnings = take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("clock is behind"), "{warnings:?}");
+        assert!(warnings[0].contains("not checked"), "{warnings:?}");
+    }
+
+    #[test]
+    fn policy_expiry_enforce_timestamp_skips_the_check_when_the_clock_is_behind_the_root_mtime() {
+        let tmp = expiry_base();
+        let mut repo = TestRepo::new();
+        repo.set_role_expires("timestamp", EXPIRED);
+        let _ = take_warnings();
+
+        let outcome = policy_update(
+            &repo,
+            tmp.path(),
+            &expiry_policy(ExpiryMode::EnforceTimestamp, clock_before_root_mtime),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Activated);
+        let warnings = take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("clock is behind"), "{warnings:?}");
+    }
+
+    #[test]
+    fn policy_expiry_warn_and_off_never_print_the_clock_warning() {
+        for mode in [ExpiryMode::Warn, ExpiryMode::Off] {
+            let tmp = expiry_base();
+            let _ = take_warnings();
+
+            policy_update(
+                &TestRepo::new(),
+                tmp.path(),
+                &expiry_policy(mode, clock_at_epoch),
+            )
+            .unwrap();
+
+            assert!(take_warnings().is_empty(), "{mode:?}");
+        }
     }
 }
