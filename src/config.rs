@@ -33,7 +33,7 @@ pub struct AvocadoConfig {
 }
 
 /// Update configuration
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateSettings {
     /// Stream OS bundle artifacts directly from HTTP to partitions without staging to disk.
     /// Reduces disk I/O and temporary storage but disables resumable downloads for the OS bundle.
@@ -50,6 +50,26 @@ pub struct UpdateSettings {
     /// Default: "warn"
     #[serde(default)]
     pub versions: VersionMode,
+    /// Read each OS partition back after writing and compare its hash with the
+    /// expected one. Costs one extra full read of the written image per update.
+    /// Default: true
+    #[serde(default = "default_verify_written")]
+    pub verify_written: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            stream_os_to_partition: false,
+            expiry: ExpiryMode::default(),
+            versions: VersionMode::default(),
+            verify_written: default_verify_written(),
+        }
+    }
+}
+
+fn default_verify_written() -> bool {
+    true
 }
 
 /// Expiry handling for update metadata
@@ -186,6 +206,11 @@ impl Config {
     /// Whether to stream OS bundle artifacts directly to partitions (default: false)
     pub fn stream_os_to_partition(&self) -> bool {
         self.avocado.update.stream_os_to_partition
+    }
+
+    /// Whether OS partitions are read back and hash-checked after writing (default: true)
+    pub fn verify_written(&self) -> bool {
+        self.avocado.update.verify_written
     }
 
     /// How update metadata expiry is handled (default: warn)
@@ -769,6 +794,46 @@ stream_os_to_partition = true
 
         let config = Config::load(&config_path).unwrap();
         assert!(config.stream_os_to_partition());
+    }
+
+    #[test]
+    fn verify_written_config_default_is_true() {
+        assert!(Config::default().verify_written());
+    }
+
+    #[test]
+    fn verify_written_config_true_without_update_table() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("no_update.toml");
+        fs::write(
+            &config_path,
+            "[avocado.ext]\ndir = \"/var/lib/avocado/images\"\n",
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+        assert!(config.verify_written());
+    }
+
+    #[test]
+    fn verify_written_config_true_when_key_absent_from_table() {
+        let config = load_update_section("stream_os_to_partition = true").unwrap();
+        assert!(config.verify_written());
+        assert!(config.stream_os_to_partition());
+    }
+
+    #[test]
+    fn verify_written_config_false_when_set_false() {
+        let config = load_update_section("verify_written = false").unwrap();
+        assert!(!config.verify_written());
+    }
+
+    #[test]
+    fn verify_written_config_rejects_non_boolean() {
+        let err = load_update_section("verify_written = \"no\"").unwrap_err();
+        assert!(
+            err.to_string().contains("verify_written"),
+            "error should name the key: {err}"
+        );
     }
 
     fn load_update_section(body: &str) -> Result<Config, ConfigError> {

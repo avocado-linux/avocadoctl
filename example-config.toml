@@ -38,6 +38,11 @@ confext_mutable = "ephemeral"
 # Default: false
 stream_os_to_partition = false
 
+# Read each OS partition back after writing and compare its hash with the
+# expected one. Costs one extra full read of the written image per update.
+# Default: true
+# verify_written = true
+
 # Handling of expired update metadata
 # Valid values: enforce-timestamp, warn, off
 #   enforce-timestamp - refuse an expired timestamp.json; other expired files
