@@ -40,6 +40,35 @@ pub struct UpdateSettings {
     /// Default: false
     #[serde(default)]
     pub stream_os_to_partition: bool,
+    /// Handling of expired update metadata: "enforce-timestamp" (refuse an expired
+    /// timestamp), "warn" (log and continue) or "off" (no expiry check).
+    /// Default: "warn"
+    #[serde(default)]
+    pub expiry: ExpiryMode,
+    /// Handling of metadata version rollback: "enforce" (refuse a version lower than
+    /// the stored one) or "warn" (log and continue).
+    /// Default: "warn"
+    #[serde(default)]
+    pub versions: VersionMode,
+}
+
+/// Expiry handling for update metadata
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExpiryMode {
+    EnforceTimestamp,
+    #[default]
+    Warn,
+    Off,
+}
+
+/// Version rollback handling for update metadata
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VersionMode {
+    Enforce,
+    #[default]
+    Warn,
 }
 
 /// Garbage collection configuration
@@ -157,6 +186,16 @@ impl Config {
     /// Whether to stream OS bundle artifacts directly to partitions (default: false)
     pub fn stream_os_to_partition(&self) -> bool {
         self.avocado.update.stream_os_to_partition
+    }
+
+    /// How update metadata expiry is handled (default: warn)
+    pub fn expiry_mode(&self) -> ExpiryMode {
+        self.avocado.update.expiry
+    }
+
+    /// How update metadata version rollback is handled (default: warn)
+    pub fn version_mode(&self) -> VersionMode {
+        self.avocado.update.versions
     }
 
     /// Get the extensions directory, checking environment variable first
@@ -730,6 +769,59 @@ stream_os_to_partition = true
 
         let config = Config::load(&config_path).unwrap();
         assert!(config.stream_os_to_partition());
+    }
+
+    fn load_update_section(body: &str) -> Result<Config, ConfigError> {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("policy.toml");
+        let content = format!(
+            "[avocado.ext]\ndir = \"/var/lib/avocado/images\"\n\n[avocado.update]\n{body}\n"
+        );
+        fs::write(&config_path, content).unwrap();
+        Config::load(&config_path)
+    }
+
+    #[test]
+    fn update_policy_config_defaults_are_warn() {
+        let config = Config::default();
+        assert_eq!(config.expiry_mode(), ExpiryMode::Warn);
+        assert_eq!(config.version_mode(), VersionMode::Warn);
+
+        let config = load_update_section("").unwrap();
+        assert_eq!(config.expiry_mode(), ExpiryMode::Warn);
+        assert_eq!(config.version_mode(), VersionMode::Warn);
+    }
+
+    #[test]
+    fn update_policy_config_enforce_values_read_as_set() {
+        let config =
+            load_update_section("expiry = \"enforce-timestamp\"\nversions = \"enforce\"").unwrap();
+        assert_eq!(config.expiry_mode(), ExpiryMode::EnforceTimestamp);
+        assert_eq!(config.version_mode(), VersionMode::Enforce);
+    }
+
+    #[test]
+    fn update_policy_config_expiry_off() {
+        let config = load_update_section("expiry = \"off\"").unwrap();
+        assert_eq!(config.expiry_mode(), ExpiryMode::Off);
+        assert_eq!(config.version_mode(), VersionMode::Warn);
+    }
+
+    #[test]
+    fn update_policy_config_invalid_versions_names_key_and_values() {
+        let err = load_update_section("versions = \"strict\"").unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(text.contains("versions"), "{text}");
+        assert!(text.contains("enforce"), "{text}");
+        assert!(text.contains("warn"), "{text}");
+    }
+
+    #[test]
+    fn update_policy_config_invalid_expiry_names_key_and_values() {
+        let err = load_update_section("expiry = \"always\"").unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(text.contains("expiry"), "{text}");
+        assert!(text.contains("enforce-timestamp"), "{text}");
     }
 
     #[test]
