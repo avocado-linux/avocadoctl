@@ -901,6 +901,59 @@ pub fn rollback_os_update(pending: &PendingUpdate, verbose: bool) -> Result<bool
     moved
 }
 
+/// The reason recorded when the streamed body does not match the signed entry.
+const STREAM_DIGEST_MISMATCH: &str = "stream digest mismatch";
+
+/// Undo a sorting-loader slot whose body failed whole-stream authentication.
+/// Runs the manifest rollback actions, then clears the marker and records
+/// `rolled_back`; when that cannot be done the marker is promoted to `Rejected`
+/// so the next boot rolls back, and the failure is recorded. Returns the
+/// sentence to append to the refusal error.
+fn reject_unauthenticated_slot(pending: &PendingUpdate, base_dir: &Path) -> String {
+    use crate::outcome::{record_best_effort, Outcome, OutcomeRecord};
+    let record = |outcome: Outcome, reason: String| {
+        let mut r = OutcomeRecord::new(outcome);
+        r.reason = Some(reason);
+        r.os_build_id = Some(pending.os_build_id.clone());
+        r.previous_slot = Some(pending.previous_slot.clone());
+        r.new_slot = pending.new_slot.clone();
+        record_best_effort(base_dir, &r);
+    };
+    let reject = || {
+        if let Err(e) = promote_marker_phase(base_dir, Phase::Rejected) {
+            eprintln!("warning: could not mark the pending update rejected: {e}");
+        }
+    };
+    match run_rollback_actions(pending, false) {
+        Ok(true) => {
+            let _ = clear_pending_update_at(&pending_update_path_in(base_dir));
+            record(Outcome::RolledBack, STREAM_DIGEST_MISMATCH.to_string());
+            "; the bundle was already written and the update was rolled back".to_string()
+        }
+        Ok(false) => {
+            reject();
+            record(
+                Outcome::FailedNoRollback,
+                STREAM_DIGEST_MISMATCH.to_string(),
+            );
+            "; the bundle was already written and the update has no rollback actions, so the \
+             pending-update marker is kept as rejected for the next boot"
+                .to_string()
+        }
+        Err(e) => {
+            reject();
+            record(
+                Outcome::RollbackFailed,
+                format!("{STREAM_DIGEST_MISMATCH}: {e}"),
+            );
+            format!(
+                "; the bundle was already written and rolling it back failed ({e}); \
+                 the next boot will roll back"
+            )
+        }
+    }
+}
+
 pub(crate) fn run_rollback_actions(
     pending: &PendingUpdate,
     verbose: bool,
@@ -4007,12 +4060,16 @@ fn apply_os_update_streaming_in<R: Read>(
     };
     // An unreadable tail is unauthenticated for the same reason a wrong one is.
     if drained.is_err() || mismatch.is_some() {
-        // Nothing has activated the new slot: a pointer loader is activated by
-        // its activate actions and a sorting loader (sdboot-ab) by the boot
-        // entry write, and both are still ahead. Every partition write went to
-        // the inactive slot and matched an authenticated sha256, so dropping
-        // the marker leaves nothing to undo.
-        let _ = clear_pending_update_at(&base_dir.join(PENDING_UPDATE_FILENAME));
+        // Boot entries are written only after this check, so nothing has
+        // activated the new slot unless the marker was promoted: dropping the
+        // marker then leaves nothing to undo. Once something activating ran,
+        // the unauthenticated slot is rolled back here rather than left to
+        // boot once more: the rollback actions run in-process, never the
+        // activate or commit actions.
+        let rolls_back = promoted;
+        if !rolls_back {
+            let _ = clear_pending_update_at(&base_dir.join(PENDING_UPDATE_FILENAME));
+        }
         let outcome = match (&drained, mismatch) {
             (Err(e), _) => format!("the end of the stream could not be read: {e}"),
             (Ok(_), what) => format!(
@@ -4022,8 +4079,13 @@ fn apply_os_update_streaming_in<R: Read>(
                 expected.sha256,
             ),
         };
+        let tail = if rolls_back {
+            reject_unauthenticated_slot(&pending, base_dir)
+        } else {
+            String::new()
+        };
         return Err(OsUpdateError::UpdateFailed(format!(
-            "streamed OS bundle does not match the signed targets entry: {outcome}"
+            "streamed OS bundle does not match the signed targets entry: {outcome}{tail}"
         )));
     }
 
@@ -7711,6 +7773,15 @@ PRETTY_NAME="Avocado Linux 2024.1"
     /// A bundle with one artifact, "new os", written to slot b's `APP_b`, and
     /// the given activate actions. Slot a is reported running by `echo a`.
     fn streaming_slot_b_bundle(strategy: &str, activate: serde_json::Value) -> Vec<u8> {
+        streaming_slot_b_bundle_with_rollback(strategy, activate, serde_json::json!([]))
+    }
+
+    /// `streaming_slot_b_bundle` with the given rollback actions.
+    fn streaming_slot_b_bundle_with_rollback(
+        strategy: &str,
+        activate: serde_json::Value,
+        rollback: serde_json::Value,
+    ) -> Vec<u8> {
         let data: &[u8] = b"new os";
         let bundle = serde_json::json!({
             "format_version": 1,
@@ -7727,6 +7798,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
                     "slot_targets": { "b": { "partition": "APP_b" } },
                 }],
                 "activate": activate,
+                "rollback": rollback,
             },
         });
         build_streaming_bundle(&bundle, &[("images/first.img", data)])
@@ -7831,6 +7903,116 @@ PRETTY_NAME="Avocado Linux 2024.1"
         assert!(err.contains("sha256 differs"), "{err}");
         assert!(err.contains(&expected.sha256), "{err}");
         assert!(!canary.exists(), "the planted command ran");
+        assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
+    }
+
+    /// Streams `aos` with one extra byte against the expectation of `aos`.
+    fn stream_mismatch(sys: &FakeSys, base: &Path, aos: &[u8]) -> String {
+        let mut tampered = aos.to_vec();
+        tampered.push(0);
+        stream_bundle(sys, base, &tampered, &expectation_of(aos))
+            .unwrap_err()
+            .to_string()
+    }
+
+    fn recorded_outcome(base: &Path) -> crate::outcome::OutcomeRecord {
+        match crate::outcome::load(&crate::outcome::outcome_path(base)) {
+            crate::outcome::Loaded::Present(r) => r,
+            other => panic!("no outcome record: {other:?}"),
+        }
+    }
+
+    fn mismatch_marker_phase(base: &Path) -> Phase {
+        match load_pending_update_from(&base.join(PENDING_UPDATE_FILENAME)) {
+            PendingLoad::Present(p) => p.phase,
+            _ => panic!("marker missing"),
+        }
+    }
+
+    /// An activated marker on disk with these rollback actions, as a slot
+    /// that may boot leaves it, and the update it describes.
+    fn rejectable(base: &Path, rollback: serde_json::Value) -> PendingUpdate {
+        let pending: PendingUpdate = serde_json::from_value(serde_json::json!({
+            "os_build_id": "test-build-2",
+            "verify": null,
+            "rollback": rollback,
+            "previous_slot": "a",
+            "new_slot": "b",
+            "format_version": 2,
+            "phase": "activated",
+        }))
+        .unwrap();
+        write_pending_update_at(&pending, &pending_update_path_in(base)).unwrap();
+        pending
+    }
+
+    #[test]
+    fn stream_mismatch_sdboot_rolls_back_at_once_and_clears_the_marker() {
+        let base = TempDir::new().unwrap();
+        let rolled = base.path().join("rolled");
+        let pending = rejectable(base.path(), plant(&rolled));
+
+        let tail = reject_unauthenticated_slot(&pending, base.path());
+
+        assert!(tail.contains("rolled back"), "{tail}");
+        assert!(rolled.exists(), "the rollback action did not run");
+        assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
+        let rec = recorded_outcome(base.path());
+        assert_eq!(rec.outcome, crate::outcome::Outcome::RolledBack);
+        assert_eq!(rec.reason.as_deref(), Some("stream digest mismatch"));
+    }
+
+    #[test]
+    fn stream_mismatch_sdboot_failed_rollback_rejects_the_marker() {
+        let base = TempDir::new().unwrap();
+        let failing = serde_json::json!([{ "type": "command", "command": ["false"] }]);
+        let pending = rejectable(base.path(), failing);
+
+        let tail = reject_unauthenticated_slot(&pending, base.path());
+
+        assert!(tail.contains("the next boot will roll back"), "{tail}");
+        assert_eq!(mismatch_marker_phase(base.path()), Phase::Rejected);
+        assert_eq!(
+            recorded_outcome(base.path()).outcome,
+            crate::outcome::Outcome::RollbackFailed
+        );
+    }
+
+    #[test]
+    fn stream_mismatch_sdboot_without_rollback_actions_keeps_a_rejected_marker() {
+        let base = TempDir::new().unwrap();
+        let pending = rejectable(base.path(), serde_json::json!([]));
+
+        let tail = reject_unauthenticated_slot(&pending, base.path());
+
+        assert!(tail.contains("no rollback actions"), "{tail}");
+        assert_eq!(mismatch_marker_phase(base.path()), Phase::Rejected);
+        assert_eq!(
+            recorded_outcome(base.path()).outcome,
+            crate::outcome::Outcome::FailedNoRollback
+        );
+    }
+
+    #[test]
+    fn stream_mismatch_pointer_loader_removes_the_marker_and_runs_no_rollback() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let canary = base.path().join("canary");
+        let rolled = base.path().join("rolled");
+        let aos = streaming_slot_b_bundle_with_rollback("uboot-ab", plant(&canary), plant(&rolled));
+
+        let err = stream_mismatch(&sys, base.path(), &aos);
+
+        assert!(err.contains("length differs"), "{err}");
+        assert!(
+            !err.contains("rolled back") && !err.contains("next boot"),
+            "{err}"
+        );
+        assert!(
+            !rolled.exists(),
+            "a rollback action ran on a pointer loader"
+        );
+        assert!(!canary.exists(), "an activate action ran");
         assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
     }
 
