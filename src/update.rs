@@ -300,6 +300,7 @@ pub fn perform_update(
     // it will be streamed directly to partitions after runtime activation.
     let mut existing_images = existing_images;
     let mut os_bundle_skipped = false;
+    let mut stream_expectation: Option<crate::os_update::StreamExpectation> = None;
     let mut unused_images = std::collections::HashSet::new();
     let manifest_path = staging_dir.join("manifest.json");
     if manifest_path.exists() {
@@ -311,14 +312,28 @@ pub fn perform_update(
                         return Err(UpdateError::StagingFailed(why));
                     }
                     let bundle_filename = format!("{}.raw", os_bundle.image_id);
+                    let satisfied = crate::os_update::os_bundle_satisfied(os_bundle, base_dir);
 
                     if stream_os_to_partition {
                         // In streaming mode, skip downloading the .aos — we'll stream it later
                         existing_images.insert(bundle_filename.clone());
+
+                        // The streamed body is checked against the signed targets
+                        // entry, so refuse here, before a byte of it is fetched, when
+                        // there is none to check against. Not needed when the
+                        // running OS already satisfies the bundle: nothing is streamed.
+                        if !satisfied {
+                            stream_expectation = Some(streamed_bundle_expectation(
+                                &bundle_filename,
+                                &os_bundle.sha256,
+                                &inline_targets,
+                                &delegated_targets,
+                            )?);
+                        }
                     }
 
                     // Rootfs and initramfs both already running: nothing to fetch.
-                    if crate::os_update::os_bundle_satisfied(os_bundle, base_dir) {
+                    if satisfied {
                         if crate::os_update::is_direct_boot_host() {
                             println!("    Direct boot: the host manages the OS, skipping OS bundle download");
                         } else {
@@ -469,6 +484,7 @@ pub fn perform_update(
         auth_token,
         artifacts_url,
         stream_os_to_partition,
+        stream_expectation.as_ref(),
         verbose,
         os_bundle_skipped,
     );
@@ -565,6 +581,7 @@ fn finish_update(
     auth_token: Option<&str>,
     artifacts_url: Option<&str>,
     stream_os_to_partition: bool,
+    stream_expectation: Option<&crate::os_update::StreamExpectation>,
     verbose: bool,
     _os_bundle_skipped: bool,
 ) -> Result<UpdateOutcome, UpdateError> {
@@ -584,6 +601,14 @@ fn finish_update(
                 os_bundle.os_build_id.as_deref().unwrap_or("unknown")
             );
         } else if stream_os_to_partition {
+            // Fail closed: perform_update derives this before anything is fetched,
+            // and streaming without it would apply an unauthenticated bundle.
+            let expected = stream_expectation.ok_or_else(|| {
+                UpdateError::StagingFailed(
+                    "streaming the OS bundle needs its signed targets entry, and none was resolved"
+                        .to_string(),
+                )
+            })?;
             let bundle_filename = format!("{}.raw", os_bundle.image_id);
             let target_url = if let Some(art_url) = artifacts_url {
                 let art_url = art_url.trim_end_matches('/');
@@ -599,6 +624,7 @@ fn finish_update(
                 base_dir,
                 verbose,
                 Some(os_bundle),
+                expected,
             )
             .map_err(|e| UpdateError::StagingFailed(format!("Streaming OS update failed: {e}")))?;
             if applied {
@@ -649,6 +675,44 @@ fn finish_update(
 
         Ok(UpdateOutcome::Activated)
     }
+}
+
+/// The signed targets entry a streamed OS bundle is checked against: the entry
+/// for `bundle_filename` among the inline and delegated targets (the lists
+/// `download_target` iterates), whose sha256 must also agree with the one the
+/// manifest records for the bundle.
+fn streamed_bundle_expectation(
+    bundle_filename: &str,
+    manifest_sha256: &str,
+    inline_targets: &[(String, &tough::schema::Target)],
+    delegated_targets: &[(String, tough::schema::Target)],
+) -> Result<crate::os_update::StreamExpectation, UpdateError> {
+    let entry = inline_targets
+        .iter()
+        .map(|(name, target)| (name, *target))
+        .chain(
+            delegated_targets
+                .iter()
+                .map(|(name, target)| (name, target)),
+        )
+        .find_map(|(name, target)| (name == bundle_filename).then_some(target))
+        .ok_or_else(|| {
+            UpdateError::StagingFailed(format!(
+                "{bundle_filename} has no signed targets entry, so a streamed OS bundle \
+                 cannot be verified; refusing to stream it"
+            ))
+        })?;
+    let signed_sha256 = hex_encode(entry.hashes.sha256.as_ref());
+    if !signed_sha256.eq_ignore_ascii_case(manifest_sha256) {
+        return Err(UpdateError::StagingFailed(format!(
+            "{bundle_filename}: the signed targets entry says sha256 {signed_sha256} but the \
+             manifest says {manifest_sha256}; refusing to stream it"
+        )));
+    }
+    Ok(crate::os_update::StreamExpectation {
+        sha256: signed_sha256,
+        length: entry.length,
+    })
 }
 
 /// Download a single target file, verifying hash and length.
@@ -2175,6 +2239,15 @@ mod tests {
         /// Applied to the built files last, so the chain stays valid until a
         /// test deliberately breaks it.
         overrides: std::collections::HashMap<String, Vec<u8>>,
+        /// An OS bundle the manifest asks for: (image id, sha256 the manifest
+        /// records, signed targets entry as (sha256, length) when there is one).
+        os_bundle: Option<RepoOsBundle>,
+    }
+
+    struct RepoOsBundle {
+        image_id: String,
+        manifest_sha256: String,
+        signed: Option<(String, u64)>,
     }
 
     impl TestRepo {
@@ -2187,7 +2260,23 @@ mod tests {
                 snapshot: role(),
                 targets: role(),
                 overrides: std::collections::HashMap::new(),
+                os_bundle: None,
             }
+        }
+
+        /// Make the manifest ask for an OS bundle this host is not running.
+        fn with_os_bundle(
+            mut self,
+            image_id: &str,
+            manifest_sha256: &str,
+            signed: Option<(&str, u64)>,
+        ) -> Self {
+            self.os_bundle = Some(RepoOsBundle {
+                image_id: image_id.to_string(),
+                manifest_sha256: manifest_sha256.to_string(),
+                signed: signed.map(|(sha, len)| (sha.to_string(), len)),
+            });
+            self
         }
 
         fn runtime_id(&self) -> &str {
@@ -2243,24 +2332,43 @@ mod tests {
             let ckp = content_keypair();
             let uuid = self.delegation_uuid.as_str();
 
-            let manifest = serde_json::to_vec(&serde_json::json!({
+            let mut manifest = serde_json::json!({
                 "manifest_version": 2,
                 "id": self.runtime_id,
                 "built_at": "2026-01-01T00:00:00Z",
                 "runtime": { "name": "harness", "version": "1.0.0" },
                 "extensions": []
-            }))
-            .unwrap();
+            });
+            if let Some(bundle) = &self.os_bundle {
+                manifest["os_bundle"] = serde_json::json!({
+                    "image_id": bundle.image_id,
+                    "sha256": bundle.manifest_sha256,
+                    "os_build_id": "not-the-running-os",
+                });
+            }
+            let manifest = serde_json::to_vec(&manifest).unwrap();
 
-            let delegation = make_delegated_targets_json(
-                uuid,
-                &ckp,
-                &[(
-                    "manifest.json",
-                    &sha256_hex(&manifest),
-                    manifest.len() as u64,
-                )],
-            );
+            let manifest_sha256 = sha256_hex(&manifest);
+            let bundle_name = self
+                .os_bundle
+                .as_ref()
+                .map(|bundle| format!("{}.raw", bundle.image_id));
+            let mut delegated = vec![(
+                "manifest.json",
+                manifest_sha256.as_str(),
+                manifest.len() as u64,
+            )];
+            if let (
+                Some(name),
+                Some(RepoOsBundle {
+                    signed: Some((sha256, length)),
+                    ..
+                }),
+            ) = (bundle_name.as_deref(), &self.os_bundle)
+            {
+                delegated.push((name, sha256.as_str(), *length));
+            }
+            let delegation = make_delegated_targets_json(uuid, &ckp, &delegated);
             let targets = resign_role(
                 &make_targets_with_delegation(uuid, &ckp, &kp),
                 self.targets.0,
@@ -3044,5 +3152,108 @@ mod tests {
         // No delegations block → no delegation walking
         assert!(targets.signed.delegations.is_none());
         assert_eq!(targets.signed.targets.len(), 1);
+    }
+
+    // ---- Streamed OS bundle: the signed targets entry is its trust root ----
+
+    const STREAM_IMAGE_ID: &str = "8a73e347-0000-5000-8000-000000000001";
+
+    fn stream_update(repo: &TestRepo) -> (Result<UpdateOutcome, UpdateError>, Vec<String>) {
+        let (url, seen) = serve_repo(repo.files());
+        let tmp = harness_base();
+        let result = perform_update(&url, tmp.path(), None, None, true, false, 0);
+        let paths = seen.lock().unwrap().clone();
+        (result, paths)
+    }
+
+    fn staging_failure(result: Result<UpdateOutcome, UpdateError>) -> String {
+        match result {
+            Err(UpdateError::StagingFailed(msg)) => msg,
+            other => panic!("expected StagingFailed, got {other:?}"),
+        }
+    }
+
+    fn bundle_was_requested(paths: &[String]) -> bool {
+        paths.iter().any(|p| p.ends_with(".raw"))
+    }
+
+    #[test]
+    fn streaming_digest_a_missing_targets_entry_is_refused_before_the_bundle_is_fetched() {
+        let repo = TestRepo::new().with_os_bundle(STREAM_IMAGE_ID, &"ab".repeat(32), None);
+
+        let (result, paths) = stream_update(&repo);
+
+        let msg = staging_failure(result);
+        assert!(msg.contains(&format!("{STREAM_IMAGE_ID}.raw")), "{msg}");
+        assert!(msg.contains("no signed targets entry"), "{msg}");
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+    }
+
+    #[test]
+    fn streaming_digest_a_targets_entry_that_disagrees_with_the_manifest_is_refused() {
+        let signed = "cd".repeat(32);
+        let manifest = "ab".repeat(32);
+        let repo = TestRepo::new().with_os_bundle(STREAM_IMAGE_ID, &manifest, Some((&signed, 10)));
+
+        let (result, paths) = stream_update(&repo);
+
+        let msg = staging_failure(result);
+        assert!(msg.contains(&signed) && msg.contains(&manifest), "{msg}");
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+    }
+
+    #[test]
+    fn streaming_digest_a_consistent_targets_entry_lets_the_bundle_be_fetched() {
+        // The control for the two refusals above: with a signed entry that
+        // agrees with the manifest the update goes on to fetch the bundle (the
+        // harness serves none, so the fetch is where it stops). A file with the
+        // manifest's hash already in images/ stands in for the staging step
+        // that would otherwise stop the run first.
+        let body = b"not a real bundle";
+        let sha = sha256_hex(body);
+        let repo =
+            TestRepo::new().with_os_bundle(STREAM_IMAGE_ID, &sha, Some((&sha, body.len() as u64)));
+        let (url, seen) = serve_repo(repo.files());
+        let tmp = harness_base();
+        fs::create_dir_all(tmp.path().join(IMAGES_DIR_NAME)).unwrap();
+        fs::write(
+            tmp.path()
+                .join(IMAGES_DIR_NAME)
+                .join(format!("{STREAM_IMAGE_ID}.raw")),
+            body,
+        )
+        .unwrap();
+
+        let result = perform_update(&url, tmp.path(), None, None, true, false, 0);
+
+        let paths = seen.lock().unwrap().clone();
+        assert!(
+            matches!(result, Err(UpdateError::FetchFailed(..))),
+            "{result:?}"
+        );
+        assert!(bundle_was_requested(&paths), "not fetched: {paths:?}");
+    }
+
+    #[test]
+    fn streaming_digest_expectation_is_the_signed_length_and_sha256() {
+        let target: tough::schema::Target = serde_json::from_value(serde_json::json!({
+            "length": 4242,
+            "hashes": { "sha256": "AB".repeat(32).to_lowercase() },
+        }))
+        .unwrap();
+        let inline: Vec<(String, &tough::schema::Target)> = Vec::new();
+        let delegated = vec![("x.raw".to_string(), target)];
+
+        // The manifest's copy of the digest may differ in case.
+        let expectation =
+            streamed_bundle_expectation("x.raw", &"AB".repeat(32), &inline, &delegated).unwrap();
+
+        assert_eq!(
+            expectation,
+            crate::os_update::StreamExpectation {
+                sha256: "ab".repeat(32),
+                length: 4242,
+            }
+        );
     }
 }

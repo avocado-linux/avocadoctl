@@ -3098,6 +3098,55 @@ fn stream_to_device_at_offset(
     Ok(())
 }
 
+/// What the signed `targets` entry for a streamed `.aos` says the whole body
+/// is: its length and lowercase-hex sha256. The streamed bytes are checked
+/// against it before any slot action runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamExpectation {
+    pub sha256: String,
+    pub length: u64,
+}
+
+/// Length and sha256 of every byte taken from a [`DigestReader`]'s source.
+struct StreamDigest {
+    hasher: Sha256,
+    length: u64,
+}
+
+/// A reader that counts and hashes what passes through it. The tar archive
+/// consumes the reader, so the running totals live behind a shared handle the
+/// caller keeps.
+struct DigestReader<R> {
+    inner: R,
+    digest: std::rc::Rc<std::cell::RefCell<StreamDigest>>,
+}
+
+impl<R: Read> DigestReader<R> {
+    fn new(inner: R) -> (Self, std::rc::Rc<std::cell::RefCell<StreamDigest>>) {
+        let digest = std::rc::Rc::new(std::cell::RefCell::new(StreamDigest {
+            hasher: Sha256::new(),
+            length: 0,
+        }));
+        (
+            Self {
+                inner,
+                digest: digest.clone(),
+            },
+            digest,
+        )
+    }
+}
+
+impl<R: Read> Read for DigestReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let mut digest = self.digest.borrow_mut();
+        digest.hasher.update(&buf[..n]);
+        digest.length += n as u64;
+        Ok(n)
+    }
+}
+
 /// Apply an OS update by streaming an .aos bundle directly from a reader to partitions.
 ///
 /// Instead of downloading the full .aos to disk and extracting, this function processes
@@ -3115,8 +3164,9 @@ pub fn apply_os_update_streaming<R: Read>(
     base_dir: &Path,
     verbose: bool,
     target: Option<&crate::manifest::OsBundleRef>,
+    expected: &StreamExpectation,
 ) -> Result<bool, OsUpdateError> {
-    apply_os_update_streaming_in(&running_host(), reader, base_dir, verbose, target)
+    apply_os_update_streaming_in(&running_host(), reader, base_dir, verbose, target, expected)
 }
 
 fn apply_os_update_streaming_in<R: Read>(
@@ -3125,8 +3175,10 @@ fn apply_os_update_streaming_in<R: Read>(
     base_dir: &Path,
     _verbose: bool,
     target: Option<&crate::manifest::OsBundleRef>,
+    expected: &StreamExpectation,
 ) -> Result<bool, OsUpdateError> {
-    // Build streaming pipeline: reader → zstd decoder → tar archive
+    // Build streaming pipeline: reader → digest → zstd decoder → tar archive
+    let (reader, stream_digest) = DigestReader::new(reader);
     let decoder = zstd::stream::Decoder::new(BufReader::new(reader)).map_err(|e| {
         OsUpdateError::ExtractionFailed(format!("Failed to create zstd decoder: {e}"))
     })?;
@@ -3367,7 +3419,57 @@ fn apply_os_update_streaming_in<R: Read>(
         }
     }
 
-    // 7. Patch BLS entries if needed (sdboot-ab: fix rootfs PARTLABEL in boot partition)
+    // 7. Authenticate the whole body against the signed targets entry. The
+    // bundle.json that supplies the activate, rollback and commit actions is
+    // not signed on its own, so nothing that acts on it may run before the
+    // stream has been read to its end and matched. Everything the tar reader
+    // left unread is drained here (the end of the zstd frame, bytes appended
+    // after it); each of them passes through the DigestReader.
+    let drained = io::copy(&mut archive.into_inner().finish(), &mut io::sink());
+    let (actual_length, actual_sha256) = {
+        let digest = stream_digest.borrow();
+        (
+            digest.length,
+            format!("{:x}", digest.hasher.clone().finalize()),
+        )
+    };
+    let mismatch = if actual_length != expected.length {
+        Some("length")
+    } else if !actual_sha256.eq_ignore_ascii_case(&expected.sha256) {
+        Some("sha256")
+    } else {
+        None
+    };
+    // An unreadable tail is unauthenticated for the same reason a wrong one is.
+    if drained.is_err() || mismatch.is_some() {
+        // A pointer loader is activated by its activate actions, which have
+        // not run, so dropping the marker leaves nothing to undo. A sorting
+        // loader (sdboot-ab) is activated by the file write above: the marker
+        // stays for the next boot to verify and roll back.
+        let rolls_back = update.strategy == "sdboot-ab";
+        if !rolls_back {
+            let _ = clear_pending_update_at(&base_dir.join(PENDING_UPDATE_FILENAME));
+        }
+        let outcome = match (&drained, mismatch) {
+            (Err(e), _) => format!("the end of the stream could not be read: {e}"),
+            (Ok(_), what) => format!(
+                "{} differs: expected length {} sha256 {}, got length {actual_length} sha256 {actual_sha256}",
+                what.unwrap_or_default(),
+                expected.length,
+                expected.sha256,
+            ),
+        };
+        return Err(OsUpdateError::UpdateFailed(format!(
+            "streamed OS bundle does not match the signed targets entry: {outcome}{}",
+            if rolls_back {
+                "; the bundle was already written, the next boot will roll back"
+            } else {
+                ""
+            }
+        )));
+    }
+
+    // 8. Patch BLS entries if needed (sdboot-ab: fix rootfs PARTLABEL in boot partition)
     maybe_patch_bls_entries(update, &inactive_slot)?;
 
     // 9. Activate the new slot. The marker is already on disk (written before
@@ -4632,26 +4734,9 @@ PRETTY_NAME="Avocado Linux 2024.1"
                 "expected": "test-build-1"
             }
         });
-        let bundle_bytes = serde_json::to_vec_pretty(&bundle_json).unwrap();
 
         // Create tar.zst in memory
-        let mut tar_buf = Vec::new();
-        {
-            let encoder = zstd::stream::Encoder::new(&mut tar_buf, 3).unwrap();
-            let mut tar_builder = tar::Builder::new(encoder);
-
-            let mut header = tar::Header::new_gnu();
-            header.set_path("bundle.json").unwrap();
-            header.set_size(bundle_bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            tar_builder
-                .append(&header, bundle_bytes.as_slice())
-                .unwrap();
-
-            let encoder = tar_builder.into_inner().unwrap();
-            encoder.finish().unwrap();
-        }
+        let tar_buf = build_streaming_bundle(&bundle_json, &[]);
 
         // Streaming apply should succeed (early return: OS already up to date)
         // We use verify_os_release_from which checks a specific file, but the public
@@ -4659,8 +4744,9 @@ PRETTY_NAME="Avocado Linux 2024.1"
         // that if the system's /etc/os-release doesn't have the field, it won't match
         // and the function will try to proceed (and fail on slot detection since we have
         // no uboot). Let's test the parsing path at minimum.
+        let expected = expectation_of(&tar_buf);
         let reader = std::io::Cursor::new(tar_buf);
-        let result = apply_os_update_streaming(reader, tmp.path(), true, None);
+        let result = apply_os_update_streaming(reader, tmp.path(), true, None, &expected);
 
         // Either succeeds (OS already up to date) or fails on slot detection —
         // both are valid outcomes that prove the streaming pipeline works up to that point.
@@ -4692,9 +4778,10 @@ PRETTY_NAME="Avocado Linux 2024.1"
             encoder.finish().unwrap();
         }
 
+        let expected = expectation_of(&tar_buf);
         let reader = std::io::Cursor::new(tar_buf);
         let tmp = TempDir::new().unwrap();
-        let result = apply_os_update_streaming(reader, tmp.path(), false, None);
+        let result = apply_os_update_streaming(reader, tmp.path(), false, None, &expected);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
@@ -6846,15 +6933,25 @@ PRETTY_NAME="Avocado Linux 2024.1"
                 "activate": [],
             },
         });
+        let files: Vec<_> = artifacts
+            .iter()
+            .map(|(name, _, data)| (format!("images/{name}.img"), *data))
+            .collect();
+        let files: Vec<_> = files.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        build_streaming_bundle(&bundle, &files)
+    }
+
+    /// A tar.zst .aos: `bundle.json` first, then each (archive path, bytes).
+    fn build_streaming_bundle(bundle: &serde_json::Value, files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut tar = tar::Builder::new(zstd::stream::Encoder::new(&mut out, 3).unwrap());
         append_entry(
             &mut tar,
             "bundle.json",
-            &serde_json::to_vec(&bundle).unwrap(),
+            &serde_json::to_vec_pretty(bundle).unwrap(),
         );
-        for (name, _, data) in artifacts {
-            append_entry(&mut tar, &format!("images/{name}.img"), data);
+        for (path, data) in files {
+            append_entry(&mut tar, path, data);
         }
         tar.into_inner().unwrap().finish().unwrap();
         out
@@ -6883,6 +6980,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             &streamed_base,
             false,
             None,
+            &expectation_of(aos),
         ));
         for base in [&staged_base, &streamed_base] {
             assert!(
@@ -6964,6 +7062,237 @@ PRETTY_NAME="Avocado Linux 2024.1"
         assert_eq!(
             refused_before_any_write(&sys, &aos, &disk),
             [not_found, not_found]
+        );
+    }
+
+    // Whole-body authentication of a streamed bundle: the expectation comes
+    // from the signed targets entry, and nothing that acts on the bundle's
+    // contents (activation) may run before the body has been read to its end
+    // and matched.
+
+    /// The expectation a signed targets entry would carry for exactly `aos`.
+    fn expectation_of(aos: &[u8]) -> StreamExpectation {
+        StreamExpectation {
+            sha256: format!("{:x}", Sha256::digest(aos)),
+            length: aos.len() as u64,
+        }
+    }
+
+    /// A bundle with one artifact, "new os", written to slot b's `APP_b`, and
+    /// the given activate actions. Slot a is reported running by `echo a`.
+    fn streaming_slot_b_bundle(strategy: &str, activate: serde_json::Value) -> Vec<u8> {
+        let data: &[u8] = b"new os";
+        let bundle = serde_json::json!({
+            "format_version": 1,
+            "platform": "test-platform",
+            "architecture": "x86_64",
+            "os_build_id": "test-build-2",
+            "update": {
+                "strategy": strategy,
+                "slot_detection": { "type": "command", "command": ["echo", "a"] },
+                "artifacts": [{
+                    "name": "first",
+                    "file": "images/first.img",
+                    "sha256": format!("{:x}", Sha256::digest(data)),
+                    "slot_targets": { "b": { "partition": "APP_b" } },
+                }],
+                "activate": activate,
+            },
+        });
+        build_streaming_bundle(&bundle, &[("images/first.img", data)])
+    }
+
+    fn plant(file: &Path) -> serde_json::Value {
+        serde_json::json!([{ "type": "command", "command": ["touch", file] }])
+    }
+
+    fn stream_bundle(
+        sys: &FakeSys,
+        base: &Path,
+        stream: &[u8],
+        expected: &StreamExpectation,
+    ) -> Result<bool, OsUpdateError> {
+        apply_os_update_streaming_in(
+            &sys.host(),
+            io::Cursor::new(stream.to_vec()),
+            base,
+            false,
+            None,
+            expected,
+        )
+    }
+
+    fn booted_slot_a() -> FakeSys {
+        let sys = FakeSys::new(&[NVME]);
+        sys.boot_from("nvme0n1p1");
+        sys
+    }
+
+    #[test]
+    fn streaming_digest_matching_bundle_applies() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let aos = streaming_slot_b_bundle("uboot-ab", serde_json::json!([]));
+
+        let applied = stream_bundle(&sys, base.path(), &aos, &expectation_of(&aos)).unwrap();
+
+        assert!(applied);
+        assert_eq!(fs::read(sys.dev.join("nvme0n1p2")).unwrap(), b"new os");
+        assert!(base.path().join(PENDING_UPDATE_FILENAME).exists());
+    }
+
+    #[test]
+    fn streaming_digest_planted_command_runs_when_the_digest_matches() {
+        // The control for the refusal tests below: the planted command does
+        // run when the body is authentic, so its absence there is caused by
+        // the refusal and by nothing else.
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let canary = base.path().join("canary");
+        let aos = streaming_slot_b_bundle("uboot-ab", plant(&canary));
+
+        assert!(stream_bundle(&sys, base.path(), &aos, &expectation_of(&aos)).unwrap());
+
+        assert!(canary.exists());
+    }
+
+    #[test]
+    fn streaming_digest_a_byte_appended_is_refused_and_the_planted_command_does_not_run() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let canary = base.path().join("canary");
+        let aos = streaming_slot_b_bundle("uboot-ab", plant(&canary));
+        let mut tampered = aos.clone();
+        tampered.push(0);
+
+        let err = stream_bundle(&sys, base.path(), &tampered, &expectation_of(&aos))
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("length differs"), "{err}");
+        assert!(
+            err.contains(&aos.len().to_string()) && err.contains(&tampered.len().to_string()),
+            "error names expected and actual length: {err}"
+        );
+        assert!(!canary.exists(), "the planted command ran");
+        assert!(
+            !base.path().join(PENDING_UPDATE_FILENAME).exists(),
+            "marker left after a refused bundle"
+        );
+    }
+
+    #[test]
+    fn streaming_digest_a_wrong_digest_of_the_right_length_is_refused() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let canary = base.path().join("canary");
+        let aos = streaming_slot_b_bundle("uboot-ab", plant(&canary));
+        let expected = StreamExpectation {
+            sha256: "0".repeat(64),
+            length: aos.len() as u64,
+        };
+
+        let err = stream_bundle(&sys, base.path(), &aos, &expected)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("sha256 differs"), "{err}");
+        assert!(err.contains(&expected.sha256), "{err}");
+        assert!(!canary.exists(), "the planted command ran");
+        assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
+    }
+
+    #[test]
+    fn streaming_digest_a_refused_sdboot_bundle_keeps_the_marker_for_rollback() {
+        // On a sorting loader the file write is already the activation, so the
+        // marker stays and the next boot rolls back.
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let canary = base.path().join("canary");
+        let aos = streaming_slot_b_bundle("sdboot-ab", plant(&canary));
+        let mut tampered = aos.clone();
+        tampered.push(0);
+
+        let err = stream_bundle(&sys, base.path(), &tampered, &expectation_of(&aos))
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("next boot will roll back"), "{err}");
+        assert!(!canary.exists(), "the planted command ran");
+        assert!(base.path().join(PENDING_UPDATE_FILENAME).exists());
+    }
+
+    #[test]
+    fn streaming_digest_bytes_after_the_compressed_frame_are_detected() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let aos = streaming_slot_b_bundle("uboot-ab", serde_json::json!([]));
+        let mut padded = aos.clone();
+        padded.extend_from_slice(&[0u8; 1 << 20]);
+
+        let err = stream_bundle(&sys, base.path(), &padded, &expectation_of(&aos))
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("length differs"), "{err}");
+        assert!(err.contains(&padded.len().to_string()), "{err}");
+    }
+
+    /// Counts the bytes taken from the inner reader.
+    struct CountingReader<R> {
+        inner: R,
+        count: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.count.set(self.count.get() + n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn streaming_digest_is_not_checked_when_the_running_os_already_satisfies_the_bundle() {
+        // verify_os_release reads the host's own /etc/os-release, so the
+        // bundle asks for the value that file already holds.
+        let os_release = fs::read_to_string("/etc/os-release").unwrap();
+        let (field, expected) = os_release
+            .lines()
+            .find_map(|l| l.split_once('=').map(|(k, _)| k))
+            .and_then(|k| parse_os_release_field(&os_release, k).map(|v| (k, v)))
+            .expect("/etc/os-release has a field");
+        let bundle = serde_json::json!({
+            "format_version": 1,
+            "platform": "test-platform",
+            "architecture": "x86_64",
+            "os_build_id": "test-build-2",
+            "verify": { "type": "os-release", "field": field, "expected": expected },
+        });
+        let aos = build_streaming_bundle(&bundle, &[]);
+        let mut padded = aos.clone();
+        padded.extend_from_slice(&[0u8; 1 << 20]);
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reader = CountingReader {
+            inner: io::Cursor::new(padded.clone()),
+            count: count.clone(),
+        };
+        let base = TempDir::new().unwrap();
+        // An expectation nothing can satisfy: the early return must not look.
+        let never = StreamExpectation {
+            sha256: "0".repeat(64),
+            length: 1,
+        };
+
+        let applied =
+            apply_os_update_streaming_in(&running_host(), reader, base.path(), false, None, &never);
+
+        assert!(matches!(applied, Ok(false)), "{applied:?}");
+        assert!(
+            count.get() < padded.len(),
+            "read {} of {} bytes: the stream was drained",
+            count.get(),
+            padded.len()
         );
     }
 }
