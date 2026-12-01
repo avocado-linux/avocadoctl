@@ -358,7 +358,47 @@ pub fn apply_os_update(
     verbose: bool,
     target: Option<&crate::manifest::OsBundleRef>,
 ) -> Result<bool, OsUpdateError> {
-    apply_os_update_in(&running_host(), aos_path, base_dir, verbose, target)
+    apply_os_update_with(
+        aos_path,
+        base_dir,
+        verbose,
+        target,
+        &ApplyOptions::default(),
+    )
+}
+
+/// Knobs for an OS update that the caller takes from the configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyOptions {
+    /// Read every written slot back and compare it with the artifact digest
+    /// before the slot is activated. Costs one extra read of every artifact.
+    pub verify_written: bool,
+}
+
+impl Default for ApplyOptions {
+    fn default() -> Self {
+        Self {
+            verify_written: true,
+        }
+    }
+}
+
+/// [`apply_os_update`] with explicit [`ApplyOptions`].
+pub fn apply_os_update_with(
+    aos_path: &Path,
+    base_dir: &Path,
+    verbose: bool,
+    target: Option<&crate::manifest::OsBundleRef>,
+    options: &ApplyOptions,
+) -> Result<bool, OsUpdateError> {
+    apply_os_update_in(
+        &running_host(),
+        aos_path,
+        base_dir,
+        verbose,
+        target,
+        options,
+    )
 }
 
 fn apply_os_update_in(
@@ -367,6 +407,7 @@ fn apply_os_update_in(
     base_dir: &Path,
     _verbose: bool,
     target: Option<&crate::manifest::OsBundleRef>,
+    options: &ApplyOptions,
 ) -> Result<bool, OsUpdateError> {
     ensure_not_in_trial(base_dir)?;
     let staging_dir = base_dir.join(OS_UPDATE_STAGING_DIR);
@@ -482,7 +523,13 @@ fn apply_os_update_in(
                     partition_path.display(),
                     target.partition
                 );
-                write_to_partition(&source_path, &partition_path, &artifact.name)?;
+                write_to_partition(
+                    &source_path,
+                    &partition_path,
+                    &artifact.name,
+                    &artifact.sha256,
+                    options,
+                )?;
             }
             WriteTarget::Offset {
                 device,
@@ -492,7 +539,14 @@ fn apply_os_update_in(
                     "    Writing {} -> {}@{} (partition: {})",
                     artifact.name, device, byte_offset, target.partition
                 );
-                write_to_device_at_offset(&source_path, &device, byte_offset, &artifact.name)?;
+                write_to_device_at_offset(
+                    &source_path,
+                    &device,
+                    byte_offset,
+                    &artifact.name,
+                    &artifact.sha256,
+                    options,
+                )?;
             }
             WriteTarget::EmmcBoot(dev) => {
                 println!(
@@ -1812,10 +1866,113 @@ fn verify_sha256(path: &Path, expected: &str, artifact_name: &str) -> Result<(),
     Ok(())
 }
 
+/// `BLKFLSBUF` is `_IO(0x12, 97)` on x86, arm, aarch64 and riscv; the libc
+/// crate does not define it.
+const BLKFLSBUF: libc::Ioctl = 0x1261;
+
+/// Drop the block device's cached pages so a following read reaches the
+/// medium. `ENOTTY` (not a block device) and `EINVAL` (a device that does not
+/// take the request) mean there is nothing to flush and are not errors.
+fn flush_device_cache(file: &fs::File) -> io::Result<()> {
+    // SAFETY: BLKFLSBUF takes no argument and the fd is open for the call.
+    if unsafe { libc::ioctl(file.as_raw_fd(), BLKFLSBUF, 0) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOTTY) | Some(libc::EINVAL) => Ok(()),
+        _ => Err(err),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: flip one byte of what `verify_read_back` sees.
+    static READ_BACK_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: how many times `verify_read_back` ran.
+    static READ_BACK_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Read `len` bytes at `offset` of `path` and compare their sha256 with
+/// `expected_sha256`. A short file is a failure, not a partial pass.
+fn verify_read_back(
+    path: &Path,
+    offset: u64,
+    len: u64,
+    expected_sha256: &str,
+    artifact: &str,
+) -> Result<(), OsUpdateError> {
+    #[cfg(test)]
+    READ_BACK_CALLS.with(|c| c.set(c.get() + 1));
+
+    let fail = |detail: String| {
+        OsUpdateError::ArtifactWriteFailed(format!(
+            "read-back of {artifact} from {} failed: {detail}",
+            path.display()
+        ))
+    };
+    let file = fs::File::open(path).map_err(|e| fail(format!("cannot open: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut pos: u64 = 0;
+    while pos < len {
+        let want = (len - pos).min(buf.len() as u64) as usize;
+        let n = match file.read_at(&mut buf[..want], offset + pos) {
+            Ok(0) => {
+                return Err(fail(format!(
+                    "the medium holds {pos} bytes where {len} were written"
+                )))
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(fail(format!("cannot read: {e}"))),
+        };
+        #[cfg(test)]
+        if pos == 0 && READ_BACK_FLIP.with(|f| f.get()) {
+            buf[0] ^= 0xFF;
+        }
+        hasher.update(&buf[..n]);
+        pos += n as u64;
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(fail(format!(
+            "does not match what was written: expected sha256 {expected_sha256}, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+/// After a slot write: flush the device cache so the read reaches the medium,
+/// then read the written bytes back. A failed flush is only reported, since the
+/// read-back is what decides; with `verify_written` off nothing runs.
+fn flush_and_read_back(
+    file: &fs::File,
+    path: &Path,
+    offset: u64,
+    len: u64,
+    expected_sha256: &str,
+    artifact: &str,
+    options: &ApplyOptions,
+) -> Result<(), OsUpdateError> {
+    if !options.verify_written {
+        return Ok(());
+    }
+    if let Err(e) = flush_device_cache(file) {
+        eprintln!(
+            "note: flushing the device cache of {} failed: {e}",
+            path.display()
+        );
+    }
+    verify_read_back(path, offset, len, expected_sha256, artifact)
+}
+
 fn write_to_partition(
     source: &Path,
     partition: &Path,
     artifact_name: &str,
+    expected_sha256: &str,
+    options: &ApplyOptions,
 ) -> Result<(), OsUpdateError> {
     let src = fs::File::open(source).map_err(|e| {
         OsUpdateError::ArtifactWriteFailed(format!(
@@ -1835,24 +1992,29 @@ fn write_to_partition(
     let mut reader = BufReader::with_capacity(4 * 1024 * 1024, src);
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, dest);
 
-    io::copy(&mut reader, &mut writer).map_err(|e| {
+    let written = io::copy(&mut reader, &mut writer).map_err(|e| {
         OsUpdateError::ArtifactWriteFailed(format!(
             "Failed to write {artifact_name} to {}: {e}",
             partition.display()
         ))
     })?;
 
-    writer
-        .into_inner()
-        .map_err(|e| {
-            OsUpdateError::ArtifactWriteFailed(format!("Failed to flush {artifact_name}: {e}"))
-        })?
-        .sync_all()
-        .map_err(|e| {
-            OsUpdateError::ArtifactWriteFailed(format!("Failed to sync {artifact_name}: {e}"))
-        })?;
+    let dest = writer.into_inner().map_err(|e| {
+        OsUpdateError::ArtifactWriteFailed(format!("Failed to flush {artifact_name}: {e}"))
+    })?;
+    dest.sync_all().map_err(|e| {
+        OsUpdateError::ArtifactWriteFailed(format!("Failed to sync {artifact_name}: {e}"))
+    })?;
 
-    Ok(())
+    flush_and_read_back(
+        &dest,
+        partition,
+        0,
+        written,
+        expected_sha256,
+        artifact_name,
+        options,
+    )
 }
 
 fn resolve_partition_offset(
@@ -1917,6 +2079,8 @@ fn write_to_device_at_offset(
     devpath: &str,
     byte_offset: u64,
     artifact_name: &str,
+    expected_sha256: &str,
+    options: &ApplyOptions,
 ) -> Result<(), OsUpdateError> {
     let src = fs::File::open(source).map_err(|e| {
         OsUpdateError::ArtifactWriteFailed(format!(
@@ -1941,23 +2105,28 @@ fn write_to_device_at_offset(
     let mut reader = BufReader::with_capacity(4 * 1024 * 1024, src);
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, &mut dest);
 
-    io::copy(&mut reader, &mut writer).map_err(|e| {
+    let written = io::copy(&mut reader, &mut writer).map_err(|e| {
         OsUpdateError::ArtifactWriteFailed(format!(
             "Failed to write {artifact_name} to {devpath}@{byte_offset}: {e}"
         ))
     })?;
 
-    writer
-        .into_inner()
-        .map_err(|e| {
-            OsUpdateError::ArtifactWriteFailed(format!("Failed to flush {artifact_name}: {e}"))
-        })?
-        .sync_all()
-        .map_err(|e| {
-            OsUpdateError::ArtifactWriteFailed(format!("Failed to sync {artifact_name}: {e}"))
-        })?;
+    let dest = writer.into_inner().map_err(|e| {
+        OsUpdateError::ArtifactWriteFailed(format!("Failed to flush {artifact_name}: {e}"))
+    })?;
+    dest.sync_all().map_err(|e| {
+        OsUpdateError::ArtifactWriteFailed(format!("Failed to sync {artifact_name}: {e}"))
+    })?;
 
-    Ok(())
+    flush_and_read_back(
+        dest,
+        Path::new(devpath),
+        byte_offset,
+        written,
+        expected_sha256,
+        artifact_name,
+        options,
+    )
 }
 
 fn write_mbr_partition_table(
@@ -3284,6 +3453,7 @@ fn stream_to_partition(
     partition: &Path,
     expected_sha256: &str,
     artifact_name: &str,
+    options: &ApplyOptions,
 ) -> Result<(), OsUpdateError> {
     let dest = fs::OpenOptions::new()
         .write(true)
@@ -3305,16 +3475,13 @@ fn stream_to_partition(
         ))
     })?;
 
-    let (buf_writer, actual_hash, _bytes) = hashing_writer.finalize();
-    buf_writer
-        .into_inner()
-        .map_err(|e| {
-            OsUpdateError::ArtifactWriteFailed(format!("Failed to flush {artifact_name}: {e}"))
-        })?
-        .sync_all()
-        .map_err(|e| {
-            OsUpdateError::ArtifactWriteFailed(format!("Failed to sync {artifact_name}: {e}"))
-        })?;
+    let (buf_writer, actual_hash, written) = hashing_writer.finalize();
+    let dest = buf_writer.into_inner().map_err(|e| {
+        OsUpdateError::ArtifactWriteFailed(format!("Failed to flush {artifact_name}: {e}"))
+    })?;
+    dest.sync_all().map_err(|e| {
+        OsUpdateError::ArtifactWriteFailed(format!("Failed to sync {artifact_name}: {e}"))
+    })?;
 
     if actual_hash != expected_sha256 {
         return Err(OsUpdateError::Sha256Mismatch {
@@ -3324,7 +3491,17 @@ fn stream_to_partition(
         });
     }
 
-    Ok(())
+    // Read back exactly the bytes streamed: the declared artifact size is not
+    // authenticated and plays no part.
+    flush_and_read_back(
+        &dest,
+        partition,
+        0,
+        written,
+        expected_sha256,
+        artifact_name,
+        options,
+    )
 }
 
 /// Stream data from a reader directly to a device at a byte offset (MBR), verifying SHA256 inline.
@@ -3334,6 +3511,7 @@ fn stream_to_device_at_offset(
     byte_offset: u64,
     expected_sha256: &str,
     artifact_name: &str,
+    options: &ApplyOptions,
 ) -> Result<(), OsUpdateError> {
     let mut dest = fs::OpenOptions::new()
         .write(true)
@@ -3359,16 +3537,13 @@ fn stream_to_device_at_offset(
         ))
     })?;
 
-    let (buf_writer, actual_hash, _bytes) = hashing_writer.finalize();
-    buf_writer
-        .into_inner()
-        .map_err(|e| {
-            OsUpdateError::ArtifactWriteFailed(format!("Failed to flush {artifact_name}: {e}"))
-        })?
-        .sync_all()
-        .map_err(|e| {
-            OsUpdateError::ArtifactWriteFailed(format!("Failed to sync {artifact_name}: {e}"))
-        })?;
+    let (buf_writer, actual_hash, written) = hashing_writer.finalize();
+    let dest = buf_writer.into_inner().map_err(|e| {
+        OsUpdateError::ArtifactWriteFailed(format!("Failed to flush {artifact_name}: {e}"))
+    })?;
+    dest.sync_all().map_err(|e| {
+        OsUpdateError::ArtifactWriteFailed(format!("Failed to sync {artifact_name}: {e}"))
+    })?;
 
     if actual_hash != expected_sha256 {
         return Err(OsUpdateError::Sha256Mismatch {
@@ -3378,7 +3553,17 @@ fn stream_to_device_at_offset(
         });
     }
 
-    Ok(())
+    // Read back exactly the bytes streamed: the declared artifact size is not
+    // authenticated and plays no part.
+    flush_and_read_back(
+        dest,
+        Path::new(devpath),
+        byte_offset,
+        written,
+        expected_sha256,
+        artifact_name,
+        options,
+    )
 }
 
 /// What the signed `targets` entry for a streamed `.aos` says the whole body
@@ -3453,7 +3638,34 @@ pub fn apply_os_update_streaming<R: Read>(
     target: Option<&crate::manifest::OsBundleRef>,
     expected: &StreamExpectation,
 ) -> Result<bool, OsUpdateError> {
-    apply_os_update_streaming_in(&running_host(), reader, base_dir, verbose, target, expected)
+    apply_os_update_streaming_with(
+        reader,
+        base_dir,
+        verbose,
+        target,
+        expected,
+        &ApplyOptions::default(),
+    )
+}
+
+/// [`apply_os_update_streaming`] with explicit [`ApplyOptions`].
+pub fn apply_os_update_streaming_with<R: Read>(
+    reader: R,
+    base_dir: &Path,
+    verbose: bool,
+    target: Option<&crate::manifest::OsBundleRef>,
+    expected: &StreamExpectation,
+    options: &ApplyOptions,
+) -> Result<bool, OsUpdateError> {
+    apply_os_update_streaming_in(
+        &running_host(),
+        reader,
+        base_dir,
+        verbose,
+        target,
+        expected,
+        options,
+    )
 }
 
 fn apply_os_update_streaming_in<R: Read>(
@@ -3463,6 +3675,7 @@ fn apply_os_update_streaming_in<R: Read>(
     _verbose: bool,
     target: Option<&crate::manifest::OsBundleRef>,
     expected: &StreamExpectation,
+    options: &ApplyOptions,
 ) -> Result<bool, OsUpdateError> {
     // Refuse before reading a byte, during a health trial too.
     ensure_not_in_trial(base_dir)?;
@@ -3670,7 +3883,13 @@ fn apply_os_update_streaming_in<R: Read>(
 
         match write_target {
             WriteTarget::Partition(partition_path) => {
-                stream_to_partition(&mut entry, partition_path, &artifact.sha256, &artifact.name)?;
+                stream_to_partition(
+                    &mut entry,
+                    partition_path,
+                    &artifact.sha256,
+                    &artifact.name,
+                    options,
+                )?;
             }
             WriteTarget::Offset {
                 device,
@@ -3682,6 +3901,7 @@ fn apply_os_update_streaming_in<R: Read>(
                     *byte_offset,
                     &artifact.sha256,
                     &artifact.name,
+                    options,
                 )?;
             }
             WriteTarget::EmmcBoot(dev) => {
@@ -7368,6 +7588,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             &staged_base,
             false,
             None,
+            &ApplyOptions::default(),
         ));
         let streamed_base = tmp.path().join("streamed");
         fs::create_dir(&streamed_base).unwrap();
@@ -7378,6 +7599,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             false,
             None,
             &expectation_of(aos),
+            &ApplyOptions::default(),
         ));
         for base in [&staged_base, &streamed_base] {
             assert!(
@@ -7527,6 +7749,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             false,
             None,
             expected,
+            &ApplyOptions::default(),
         )
     }
 
@@ -7707,6 +7930,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             false,
             None,
             &expectation_of(&aos),
+            &ApplyOptions::default(),
         );
 
         assert!(applied.is_err(), "{applied:?}");
@@ -7767,8 +7991,15 @@ PRETTY_NAME="Avocado Linux 2024.1"
             bundle_json_sha256: Some(first_entry_sha256(&aos)),
         };
 
-        let applied =
-            apply_os_update_streaming_in(&running_host(), reader, base.path(), false, None, &never);
+        let applied = apply_os_update_streaming_in(
+            &running_host(),
+            reader,
+            base.path(),
+            false,
+            None,
+            &never,
+            &ApplyOptions::default(),
+        );
 
         assert!(matches!(applied, Ok(false)), "{applied:?}");
         assert!(
@@ -8191,7 +8422,14 @@ PRETTY_NAME="Avocado Linux 2024.1"
         let aos_path = tmp.path().join("update.aos");
         fs::write(&aos_path, aos).unwrap();
         let staged_base = TempDir::new().unwrap();
-        let staged = apply_os_update_in(&sys.host(), &aos_path, staged_base.path(), false, None);
+        let staged = apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            staged_base.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        );
         let streamed_base = TempDir::new().unwrap();
         let streamed = apply_os_update_streaming_in(
             &sys.host(),
@@ -8200,6 +8438,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             false,
             None,
             &expectation_of(aos),
+            &ApplyOptions::default(),
         );
         [(staged_base, staged), (streamed_base, streamed)]
     }
@@ -8297,7 +8536,14 @@ PRETTY_NAME="Avocado Linux 2024.1"
         let aos = make(staged_base.path(), &staged_copy);
         let aos_path = tmp.path().join("update.aos");
         fs::write(&aos_path, &aos).unwrap();
-        let staged = apply_os_update_in(&sys.host(), &aos_path, staged_base.path(), false, None);
+        let staged = apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            staged_base.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        );
 
         let streamed_base = TempDir::new().unwrap();
         let streamed_copy = tmp.path().join("streamed-copy.json");
@@ -8309,6 +8555,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             false,
             None,
             &expectation_of(&aos),
+            &ApplyOptions::default(),
         );
         [
             (staged_base, staged_copy, staged),
@@ -8396,7 +8643,15 @@ PRETTY_NAME="Avocado Linux 2024.1"
         let aos_path = base.path().join("update.aos");
         fs::write(&aos_path, &aos).unwrap();
         let work = TempDir::new().unwrap();
-        apply_os_update_in(&sys.host(), &aos_path, work.path(), false, None).unwrap();
+        apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            work.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
         write_pending_update_phase(work.path(), Phase::Writing);
         let marker = work.path().join(PENDING_UPDATE_FILENAME);
 
@@ -8444,7 +8699,15 @@ PRETTY_NAME="Avocado Linux 2024.1"
         fs::write(&aos_path, &aos).unwrap();
 
         let base = TempDir::new().unwrap();
-        apply_os_update_in(&sys.host(), &aos_path, base.path(), false, None).unwrap();
+        apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            base.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
         enter_trial(base.path()).unwrap();
         let marker = base.path().join(PENDING_UPDATE_FILENAME);
         let before = fs::read(&marker).unwrap();
@@ -8456,6 +8719,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             base.path(),
             false,
             None,
+            &ApplyOptions::default(),
         ));
         assert!(staged.contains("health trial"), "{staged}");
         assert!(!base.path().join(OS_UPDATE_STAGING_DIR).exists());
@@ -8467,6 +8731,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             false,
             None,
             &expectation_of(&aos),
+            &ApplyOptions::default(),
         ));
         assert!(streamed.contains("health trial"), "{streamed}");
 
@@ -8482,11 +8747,27 @@ PRETTY_NAME="Avocado Linux 2024.1"
         fs::write(&aos_path, &aos).unwrap();
 
         let base = TempDir::new().unwrap();
-        apply_os_update_in(&sys.host(), &aos_path, base.path(), false, None).unwrap();
+        apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            base.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
         enter_trial(base.path()).unwrap();
         clear_pending_update_at(&base.path().join(PENDING_UPDATE_FILENAME)).unwrap();
 
-        assert!(apply_os_update_in(&sys.host(), &aos_path, base.path(), false, None).unwrap());
+        assert!(apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            base.path(),
+            false,
+            None,
+            &ApplyOptions::default()
+        )
+        .unwrap());
         clear_pending_update_at(&base.path().join(PENDING_UPDATE_FILENAME)).unwrap();
         assert!(apply_os_update_streaming_in(
             &sys.host(),
@@ -8495,6 +8776,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             false,
             None,
             &expectation_of(&aos),
+            &ApplyOptions::default(),
         )
         .unwrap());
     }
@@ -8504,5 +8786,305 @@ PRETTY_NAME="Avocado Linux 2024.1"
         let base = TempDir::new().unwrap();
         fs::write(base.path().join(PENDING_UPDATE_FILENAME), b"{ not json").unwrap();
         assert!(ensure_not_in_trial(base.path()).is_ok());
+    }
+
+    // --- Read-back of every written slot ---
+
+    fn read_back_sha(data: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(data))
+    }
+
+    fn read_back_reset_hooks() {
+        READ_BACK_FLIP.with(|f| f.set(false));
+        READ_BACK_CALLS.with(|c| c.set(0));
+    }
+
+    fn read_back_calls() -> u32 {
+        READ_BACK_CALLS.with(|c| c.get())
+    }
+
+    fn read_back_err(r: Result<(), OsUpdateError>) -> String {
+        match r {
+            Err(e) => e.to_string(),
+            Ok(()) => panic!("expected a read-back error, got Ok"),
+        }
+    }
+
+    #[test]
+    fn read_back_passes_for_the_expected_bytes_at_the_offset() {
+        let tmp = TempDir::new().unwrap();
+        let dev = tmp.path().join("dev");
+        let mut content = vec![0xAAu8; 100];
+        content.extend_from_slice(b"payload");
+        content.extend_from_slice(&[0xBBu8; 50]);
+        fs::write(&dev, &content).unwrap();
+        read_back_reset_hooks();
+        verify_read_back(&dev, 100, 7, &read_back_sha(b"payload"), "boot").unwrap();
+    }
+
+    #[test]
+    fn read_back_fails_naming_the_artifact_when_one_byte_differs() {
+        let tmp = TempDir::new().unwrap();
+        let dev = tmp.path().join("dev");
+        fs::write(&dev, b"payXoad").unwrap();
+        read_back_reset_hooks();
+        let msg = read_back_err(verify_read_back(
+            &dev,
+            0,
+            7,
+            &read_back_sha(b"payload"),
+            "rootfs-image",
+        ));
+        assert!(msg.contains("rootfs-image"), "{msg}");
+        assert!(msg.contains("read-back"), "{msg}");
+    }
+
+    #[test]
+    fn read_back_fails_when_the_file_is_shorter_than_len() {
+        let tmp = TempDir::new().unwrap();
+        let dev = tmp.path().join("dev");
+        fs::write(&dev, b"pay").unwrap();
+        read_back_reset_hooks();
+        let msg = read_back_err(verify_read_back(
+            &dev,
+            0,
+            7,
+            &read_back_sha(b"payload"),
+            "boot",
+        ));
+        assert!(msg.contains("read-back"), "{msg}");
+        assert!(msg.contains("boot"), "{msg}");
+    }
+
+    #[test]
+    fn read_back_flush_device_cache_on_a_regular_file_succeeds() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("regular");
+        fs::write(&path, b"x").unwrap();
+        let f = fs::File::open(&path).unwrap();
+        flush_device_cache(&f).unwrap();
+    }
+
+    fn read_back_options(verify_written: bool) -> ApplyOptions {
+        ApplyOptions { verify_written }
+    }
+
+    #[test]
+    fn read_back_apply_options_default_verifies() {
+        assert!(ApplyOptions::default().verify_written);
+    }
+
+    /// A destination file of `len` zero bytes, standing in for a partition.
+    fn read_back_target(len: usize) -> (TempDir, PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let dev = tmp.path().join("dev");
+        fs::write(&dev, vec![0u8; len]).unwrap();
+        (tmp, dev)
+    }
+
+    const READ_BACK_DATA: &[u8] = b"new os image bytes";
+
+    fn read_back_source(tmp: &TempDir) -> PathBuf {
+        let src = tmp.path().join("src.img");
+        fs::write(&src, READ_BACK_DATA).unwrap();
+        src
+    }
+
+    #[test]
+    fn read_back_staged_partition_write_passes_on_a_healthy_target() {
+        let (tmp, dev) = read_back_target(64);
+        let src = read_back_source(&tmp);
+        read_back_reset_hooks();
+        write_to_partition(
+            &src,
+            &dev,
+            "rootfs",
+            &read_back_sha(READ_BACK_DATA),
+            &read_back_options(true),
+        )
+        .unwrap();
+        assert_eq!(read_back_calls(), 1);
+        assert_eq!(
+            &fs::read(&dev).unwrap()[..READ_BACK_DATA.len()],
+            READ_BACK_DATA
+        );
+    }
+
+    #[test]
+    fn read_back_staged_partition_write_rejects_a_flipped_byte() {
+        let (tmp, dev) = read_back_target(64);
+        let src = read_back_source(&tmp);
+        read_back_reset_hooks();
+        READ_BACK_FLIP.with(|f| f.set(true));
+        let msg = read_back_err(write_to_partition(
+            &src,
+            &dev,
+            "rootfs",
+            &read_back_sha(READ_BACK_DATA),
+            &read_back_options(true),
+        ));
+        assert!(msg.contains("read-back"), "{msg}");
+        assert!(msg.contains("rootfs"), "{msg}");
+    }
+
+    #[test]
+    fn read_back_staged_offset_write_passes_on_a_healthy_target() {
+        let (tmp, dev) = read_back_target(256);
+        let src = read_back_source(&tmp);
+        read_back_reset_hooks();
+        write_to_device_at_offset(
+            &src,
+            dev.to_str().unwrap(),
+            100,
+            "boot",
+            &read_back_sha(READ_BACK_DATA),
+            &read_back_options(true),
+        )
+        .unwrap();
+        assert_eq!(read_back_calls(), 1);
+        let written = fs::read(&dev).unwrap();
+        assert_eq!(&written[100..100 + READ_BACK_DATA.len()], READ_BACK_DATA);
+    }
+
+    #[test]
+    fn read_back_staged_offset_write_rejects_a_flipped_byte() {
+        let (tmp, dev) = read_back_target(256);
+        let src = read_back_source(&tmp);
+        read_back_reset_hooks();
+        READ_BACK_FLIP.with(|f| f.set(true));
+        let msg = read_back_err(write_to_device_at_offset(
+            &src,
+            dev.to_str().unwrap(),
+            100,
+            "boot",
+            &read_back_sha(READ_BACK_DATA),
+            &read_back_options(true),
+        ));
+        assert!(msg.contains("read-back"), "{msg}");
+        assert!(msg.contains("boot"), "{msg}");
+    }
+
+    #[test]
+    fn read_back_streamed_partition_write_passes_on_a_healthy_target() {
+        let (_tmp, dev) = read_back_target(64);
+        read_back_reset_hooks();
+        stream_to_partition(
+            &mut io::Cursor::new(READ_BACK_DATA),
+            &dev,
+            &read_back_sha(READ_BACK_DATA),
+            "rootfs",
+            &read_back_options(true),
+        )
+        .unwrap();
+        assert_eq!(read_back_calls(), 1);
+    }
+
+    #[test]
+    fn read_back_streamed_partition_write_rejects_a_flipped_byte() {
+        let (_tmp, dev) = read_back_target(64);
+        read_back_reset_hooks();
+        READ_BACK_FLIP.with(|f| f.set(true));
+        let msg = read_back_err(stream_to_partition(
+            &mut io::Cursor::new(READ_BACK_DATA),
+            &dev,
+            &read_back_sha(READ_BACK_DATA),
+            "rootfs",
+            &read_back_options(true),
+        ));
+        assert!(msg.contains("read-back"), "{msg}");
+    }
+
+    #[test]
+    fn read_back_streamed_offset_write_passes_on_a_healthy_target() {
+        let (_tmp, dev) = read_back_target(256);
+        read_back_reset_hooks();
+        stream_to_device_at_offset(
+            &mut io::Cursor::new(READ_BACK_DATA),
+            dev.to_str().unwrap(),
+            100,
+            &read_back_sha(READ_BACK_DATA),
+            "boot",
+            &read_back_options(true),
+        )
+        .unwrap();
+        assert_eq!(read_back_calls(), 1);
+    }
+
+    #[test]
+    fn read_back_streamed_offset_write_rejects_a_flipped_byte() {
+        let (_tmp, dev) = read_back_target(256);
+        read_back_reset_hooks();
+        READ_BACK_FLIP.with(|f| f.set(true));
+        let msg = read_back_err(stream_to_device_at_offset(
+            &mut io::Cursor::new(READ_BACK_DATA),
+            dev.to_str().unwrap(),
+            100,
+            &read_back_sha(READ_BACK_DATA),
+            "boot",
+            &read_back_options(true),
+        ));
+        assert!(msg.contains("read-back"), "{msg}");
+    }
+
+    #[test]
+    fn read_back_is_skipped_for_every_writer_when_verify_written_is_false() {
+        let (tmp, dev) = read_back_target(256);
+        let src = read_back_source(&tmp);
+        let sha = read_back_sha(READ_BACK_DATA);
+        let off = read_back_options(false);
+        let devpath = dev.to_str().unwrap();
+        read_back_reset_hooks();
+        READ_BACK_FLIP.with(|f| f.set(true));
+        write_to_partition(&src, &dev, "a", &sha, &off).unwrap();
+        write_to_device_at_offset(&src, devpath, 100, "b", &sha, &off).unwrap();
+        stream_to_partition(&mut io::Cursor::new(READ_BACK_DATA), &dev, &sha, "c", &off).unwrap();
+        stream_to_device_at_offset(
+            &mut io::Cursor::new(READ_BACK_DATA),
+            devpath,
+            100,
+            &sha,
+            "d",
+            &off,
+        )
+        .unwrap();
+        assert_eq!(read_back_calls(), 0);
+    }
+
+    #[test]
+    fn read_back_streamed_apply_reads_back_the_bytes_written_not_the_declared_size() {
+        let sys = booted_slot_a();
+        let data: &[u8] = b"new os";
+        let bundle = serde_json::json!({
+            "format_version": 1,
+            "platform": "test-platform",
+            "architecture": "x86_64",
+            "os_build_id": "test-build-2",
+            "update": {
+                "strategy": "uboot-ab",
+                "slot_detection": { "type": "command", "command": ["echo", "a"] },
+                "artifacts": [{
+                    "name": "first",
+                    "file": "images/first.img",
+                    "sha256": read_back_sha(data),
+                    "size": 3,
+                    "slot_targets": { "b": { "partition": "APP_b" } },
+                }],
+                "activate": [],
+            },
+        });
+        let aos = build_streaming_bundle(&bundle, &[("images/first.img", data)]);
+        let base = TempDir::new().unwrap();
+        read_back_reset_hooks();
+        let applied = apply_os_update_streaming_in(
+            &sys.host(),
+            io::Cursor::new(aos.clone()),
+            base.path(),
+            false,
+            None,
+            &expectation_of(&aos),
+            &ApplyOptions::default(),
+        );
+        assert!(applied.unwrap());
+        assert_eq!(read_back_calls(), 1);
     }
 }
