@@ -21,10 +21,13 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   `warn` (log and continue). The versions an update accepted are kept in
   `metadata/trusted-versions.json` under `runtimes_dir`
   (`/var/lib/avocado/metadata/trusted-versions.json` by default); an unreadable
-  store is reported and rewritten, and never blocks an update. Under
+  store is reported and rewritten, and never blocks an update. The store keeps
+  the highest version seen for each role, so an older repository accepted under
+  `versions = "warn"` does not lower it; delete the file to reset it. Under
   `enforce-timestamp` the expiry check is skipped, with a warning, when the
   system clock reads earlier than the last recorded update or the root
-  metadata's modification time, so a wrong clock cannot block every update.
+  metadata's modification time, because expiry cannot be judged against a clock
+  known to be wrong. An expired repository passes while the clock is wrong.
 
 ### Changed
 
@@ -40,8 +43,9 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   must now match the hash and length the timestamp records for it, and the
   targets metadata must match the hash and length the snapshot records for it.
   Delegation entries in the snapshot now need a length as well as a hash.
-- **A signature threshold counts distinct keys.** A key listed more than once,
-  or the same signature repeated, counts once toward a role's threshold.
+- **A signature threshold counts distinct key ids.** Signatures from the same
+  key id, repeated, count once toward a role's threshold. Key ids are taken as
+  the metadata lists them; they are not recomputed from the public keys.
 - **A streamed OS bundle is authenticated before it is activated.** Streaming
   an OS bundle to a partition now verifies it before activation, and, when the
   manifest records `bundle_json_sha256`, verifies the bundle's `bundle.json`

@@ -3202,7 +3202,11 @@ fn apply_os_update_streaming_in<R: Read>(
         )
     })?;
 
-    // Build streaming pipeline: reader → digest → zstd decoder → tar archive
+    // Build streaming pipeline: reader → digest → zstd decoder → tar archive.
+    // The source is capped one byte past the signed length: a longer body is
+    // refused by the length check below, and an endless one cannot hold the
+    // update lock open.
+    let reader = reader.take(expected.length.saturating_add(1));
     let (reader, stream_digest) = DigestReader::new(reader);
     let decoder = zstd::stream::Decoder::new(BufReader::new(reader)).map_err(|e| {
         OsUpdateError::ExtractionFailed(format!("Failed to create zstd decoder: {e}"))
@@ -3233,10 +3237,17 @@ fn apply_os_update_streaming_in<R: Read>(
         )));
     }
 
+    // bundle.json is a small manifest. Reading it is capped because the tar
+    // header's size is not authenticated yet; a larger file cannot match the
+    // signed digest and is refused below.
+    const MAX_BUNDLE_JSON_BYTES: u64 = 16 * 1024 * 1024;
     let mut bundle_bytes = Vec::new();
-    first_entry.read_to_end(&mut bundle_bytes).map_err(|e| {
-        OsUpdateError::ExtractionFailed(format!("Failed to read bundle.json from stream: {e}"))
-    })?;
+    (&mut first_entry)
+        .take(MAX_BUNDLE_JSON_BYTES)
+        .read_to_end(&mut bundle_bytes)
+        .map_err(|e| {
+            OsUpdateError::ExtractionFailed(format!("Failed to read bundle.json from stream: {e}"))
+        })?;
 
     // bundle.json supplies the partitions written and the commands run as root,
     // and the whole-body check below only completes after the writes, so it is
@@ -3463,11 +3474,13 @@ fn apply_os_update_streaming_in<R: Read>(
     }
 
     // 7. Authenticate the whole body against the signed targets entry. The
-    // bundle.json that supplies the activate, rollback and commit actions is
-    // not signed on its own, so nothing that acts on it may run before the
-    // stream has been read to its end and matched. Everything the tar reader
-    // left unread is drained here (the end of the zstd frame, bytes appended
-    // after it); each of them passes through the DigestReader.
+    // activate, rollback and commit actions run as root, so the boot entries
+    // are not patched and the slot is not activated until the stream has been
+    // read to its end and matched. The partitions and the pending marker are
+    // already written by now; the bundle.json digest checked at the start is
+    // what protects those writes. Everything the tar reader left unread is
+    // drained here (the end of the zstd frame, bytes appended after it); each
+    // of them passes through the DigestReader.
     let drained = io::copy(&mut archive.into_inner().finish(), &mut io::sink());
     let (actual_length, actual_sha256) = {
         let digest = stream_digest.borrow();
@@ -7326,8 +7339,41 @@ PRETTY_NAME="Avocado Linux 2024.1"
             .unwrap_err()
             .to_string();
 
+        // The source is capped one byte past the signed length, so an over-long
+        // body is refused as soon as it is seen to be longer, not after reading
+        // the whole padding.
         assert!(err.contains("length differs"), "{err}");
-        assert!(err.contains(&padded.len().to_string()), "{err}");
+        assert!(err.contains(&(aos.len() + 1).to_string()), "{err}");
+        assert!(!err.contains(&padded.len().to_string()), "{err}");
+    }
+
+    #[test]
+    fn streaming_digest_an_endless_body_is_cut_off_at_the_signed_length() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let aos = streaming_slot_b_bundle("uboot-ab", serde_json::json!([]));
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reader = CountingReader {
+            inner: io::Cursor::new(aos.clone()).chain(io::repeat(0u8)),
+            count: count.clone(),
+        };
+
+        let applied = apply_os_update_streaming_in(
+            &sys.host(),
+            reader,
+            base.path(),
+            false,
+            None,
+            &expectation_of(&aos),
+        );
+
+        assert!(applied.is_err(), "{applied:?}");
+        assert!(
+            count.get() <= aos.len() + 1 + (1 << 16),
+            "read {} bytes of an endless body (signed length {})",
+            count.get(),
+            aos.len()
+        );
     }
 
     /// Counts the bytes taken from the inner reader.
@@ -7375,7 +7421,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
         // so it has to be the real one.
         let never = StreamExpectation {
             sha256: "0".repeat(64),
-            length: 1,
+            length: aos.len() as u64,
             bundle_json_sha256: Some(first_entry_sha256(&aos)),
         };
 
