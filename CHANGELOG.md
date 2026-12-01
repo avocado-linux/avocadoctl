@@ -47,9 +47,10 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   key id, repeated, count once toward a role's threshold. Key ids are taken as
   the metadata lists them; they are not recomputed from the public keys.
 - **A streamed OS bundle is authenticated before it is activated.** Streaming
-  an OS bundle to a partition now verifies it before activation, and, when the
-  manifest records `bundle_json_sha256`, verifies the bundle's `bundle.json`
-  digest before any partition write.
+  an OS bundle to a partition now verifies the bundle's `bundle.json` against
+  the manifest's signed `bundle_json_sha256` before any partition write, refuses
+  to stream when the manifest does not record it, and verifies the whole body
+  against the signed targets entry before activation.
 
 ### Fixed
 
