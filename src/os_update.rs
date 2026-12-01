@@ -368,6 +368,7 @@ fn apply_os_update_in(
     _verbose: bool,
     target: Option<&crate::manifest::OsBundleRef>,
 ) -> Result<bool, OsUpdateError> {
+    ensure_not_in_trial(base_dir)?;
     let staging_dir = base_dir.join(OS_UPDATE_STAGING_DIR);
 
     // Clean up any previous staging
@@ -463,6 +464,7 @@ fn apply_os_update_in(
     write_pending_update(&pending, base_dir)?;
 
     // Write each artifact to the inactive slot's partition
+    let mut promoted = false;
     for (artifact, write_target) in update.artifacts.iter().zip(targets) {
         let target = slot_target(artifact, &inactive_slot)?;
 
@@ -470,6 +472,7 @@ fn apply_os_update_in(
 
         // Verify SHA256 of source file
         verify_sha256(&source_path, &artifact.sha256, &artifact.name)?;
+        promote_before_boot_write(base_dir, &write_target, &mut promoted)?;
 
         match write_target {
             WriteTarget::Partition(partition_path) => {
@@ -514,6 +517,12 @@ fn apply_os_update_in(
                 );
             }
         }
+    }
+
+    // No write activated the boot, so the activate actions (and the BLS patch
+    // before them) are what can: the marker says so before either runs.
+    if !promoted {
+        promote_marker_phase(base_dir, Phase::Activated)?;
     }
 
     // Patch BLS entries if needed (sdboot-ab: fix rootfs PARTLABEL in boot partition)
@@ -651,6 +660,77 @@ pub fn enter_trial(base_dir: &Path) -> Result<(), OsUpdateError> {
     pending.phase = Phase::Trial;
     pending.runtime_id = None;
     write_pending_update_at(&pending, &path)
+}
+
+/// Move the marker to `phase`, keeping everything else.
+fn promote_marker_phase(base_dir: &Path, phase: Phase) -> Result<(), OsUpdateError> {
+    #[cfg(test)]
+    if FAIL_MARKER_PROMOTION.with(|f| f.get()) {
+        return Err(OsUpdateError::UpdateFailed(
+            "injected pending-update marker failure".to_string(),
+        ));
+    }
+    let path = pending_update_path_in(base_dir);
+    let mut pending = match load_pending_update_from(&path) {
+        PendingLoad::Present(p) => p,
+        PendingLoad::Missing => {
+            return Err(OsUpdateError::UpdateFailed(format!(
+                "no pending-update marker at {}",
+                path.display()
+            )))
+        }
+        PendingLoad::Unreadable(reason) => return Err(OsUpdateError::UpdateFailed(reason)),
+    };
+    pending.phase = phase;
+    write_pending_update_at(&pending, &path)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes `promote_marker_phase` fail, to prove a failed rewrite stops the
+    /// update before anything can change what boots.
+    static FAIL_MARKER_PROMOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether writing to `target` can change what the next boot runs. Only a file
+/// in the boot filesystem can: a sorting loader picks the highest-versioned
+/// entry, so the file write is itself the activation. Raw partitions, offsets
+/// and eMMC boot partitions are selected by the activate actions.
+fn activates_boot(target: &WriteTarget) -> bool {
+    matches!(target, WriteTarget::FsFile { .. })
+}
+
+/// Move the marker to `Activated` before the first write that can change what
+/// boots, so a boot that follows an interrupted write reads a marker that says
+/// the new slot may already be live.
+fn promote_before_boot_write(
+    base_dir: &Path,
+    target: &WriteTarget,
+    promoted: &mut bool,
+) -> Result<(), OsUpdateError> {
+    if !*promoted && activates_boot(target) {
+        promote_marker_phase(base_dir, Phase::Activated)?;
+        *promoted = true;
+    }
+    Ok(())
+}
+
+/// Refuse an OS update while the marker is in the health trial: the running OS
+/// has not yet earned its commit, and a second update would overwrite the slot
+/// a rollback needs.
+fn ensure_not_in_trial(base_dir: &Path) -> Result<(), OsUpdateError> {
+    match load_pending_update_from(&pending_update_path_in(base_dir)) {
+        PendingLoad::Present(p) if p.phase == Phase::Trial => Err(OsUpdateError::UpdateFailed(
+            "the running OS is in its health trial; wait for it to commit or roll back \
+             before applying another OS update"
+                .to_string(),
+        )),
+        PendingLoad::Unreadable(reason) => {
+            eprintln!("    Warning: {reason}; not treating it as a health trial");
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Remove the pending-update marker at a specific path (for testing).
@@ -3384,6 +3464,9 @@ fn apply_os_update_streaming_in<R: Read>(
     target: Option<&crate::manifest::OsBundleRef>,
     expected: &StreamExpectation,
 ) -> Result<bool, OsUpdateError> {
+    // Refuse before reading a byte, during a health trial too.
+    ensure_not_in_trial(base_dir)?;
+
     // Refuse before reading a byte: without the signed digest nothing in the
     // bundle's bundle.json can be trusted, whatever the rest of the stream says.
     let expected_bundle_json = expected.bundle_json_sha256.as_deref().ok_or_else(|| {
@@ -3542,6 +3625,7 @@ fn apply_os_update_streaming_in<R: Read>(
     let mut seen = std::collections::HashSet::new();
     // Boot entry writes held back until the whole body is authenticated.
     let mut deferred: Vec<(SpoolFile, &str, &str, &str)> = Vec::new();
+    let mut promoted = false;
 
     // 5. Process remaining tar entries — stream each artifact to its partition
     for entry_result in entries {
@@ -3581,6 +3665,8 @@ fn apply_os_update_streaming_in<R: Read>(
             "    Streaming {} -> partition {}",
             artifact.name, target.partition
         );
+        // No promotion here: a boot entry is spooled now and written only
+        // after the whole-body check, where the marker is promoted first.
 
         match write_target {
             WriteTarget::Partition(partition_path) => {
@@ -3722,9 +3808,20 @@ fn apply_os_update_streaming_in<R: Read>(
     }
 
     // The body is authentic: write the held-back boot entries. Doing it last
-    // makes sdboot-ab activate after the check like the pointer loaders.
+    // makes sdboot-ab activate after the check like the pointer loaders. The
+    // boot entry write is the activation there, so the marker says so first.
     for (spool, label, rel_path, name) in &deferred {
+        if !promoted {
+            promote_marker_phase(base_dir, Phase::Activated)?;
+            promoted = true;
+        }
         write_to_fs_file(&spool.0, label, rel_path, name)?;
+    }
+
+    // The stream is authenticated; no write activated the boot, so the marker
+    // says so before the BLS patch and the activate actions.
+    if !promoted {
+        promote_marker_phase(base_dir, Phase::Activated)?;
     }
 
     // 8. Patch BLS entries if needed (sdboot-ab: fix rootfs PARTLABEL in boot partition)
@@ -8135,5 +8232,277 @@ PRETTY_NAME="Avocado Linux 2024.1"
                 read_pending_update_from(&base.path().join(PENDING_UPDATE_FILENAME)).unwrap();
             assert_eq!(pending.health, Some(health_ok()));
         }
+    }
+
+    // --- Apply guard: marker phases and the health-trial refusal ---
+
+    /// A one-artifact bundle for slot b (`APP_b`) on a pointer loader whose
+    /// activate actions are `activate`. `sha` overrides the artifact digest.
+    fn guard_bundle(activate: serde_json::Value, sha: Option<&str>) -> Vec<u8> {
+        let data: &[u8] = b"new os";
+        let bundle = serde_json::json!({
+            "format_version": 1,
+            "platform": "test-platform",
+            "architecture": "x86_64",
+            "os_build_id": "test-build-2",
+            "update": {
+                "strategy": "uboot-ab",
+                "slot_detection": { "type": "command", "command": ["echo", "a"] },
+                "artifacts": [{
+                    "name": "first",
+                    "file": "images/first.img",
+                    "sha256": sha.map(str::to_string)
+                        .unwrap_or_else(|| format!("{:x}", Sha256::digest(data))),
+                    "slot_targets": { "b": { "partition": "APP_b" } },
+                }],
+                "activate": activate,
+            },
+        });
+        build_streaming_bundle(&bundle, &[("images/first.img", data)])
+    }
+
+    /// An activate action that copies the marker aside, so a test sees the
+    /// marker exactly as the first activate action does.
+    fn copy_marker_to(base: &Path, copy: &Path) -> serde_json::Value {
+        serde_json::json!([{
+            "type": "command",
+            "command": [
+                "cp",
+                base.join(PENDING_UPDATE_FILENAME).to_str().unwrap(),
+                copy.to_str().unwrap(),
+            ],
+        }])
+    }
+
+    fn guard_err(r: Result<impl std::fmt::Debug, OsUpdateError>) -> String {
+        match r {
+            Err(e) => e.to_string(),
+            Ok(v) => panic!("expected an error, got Ok({v:?})"),
+        }
+    }
+
+    fn marker_phase(path: &Path) -> Phase {
+        read_pending_update_from(path).unwrap().phase
+    }
+
+    /// Apply `make(base, copy)` through the staged and the streamed path, each
+    /// with a fresh base directory; returns (base, copy, result) per path.
+    fn apply_guarded(
+        sys: &FakeSys,
+        tmp: &TempDir,
+        make: impl Fn(&Path, &Path) -> Vec<u8>,
+    ) -> [(TempDir, PathBuf, Result<bool, OsUpdateError>); 2] {
+        let staged_base = TempDir::new().unwrap();
+        let staged_copy = tmp.path().join("staged-copy.json");
+        let aos = make(staged_base.path(), &staged_copy);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+        let staged = apply_os_update_in(&sys.host(), &aos_path, staged_base.path(), false, None);
+
+        let streamed_base = TempDir::new().unwrap();
+        let streamed_copy = tmp.path().join("streamed-copy.json");
+        let aos = make(streamed_base.path(), &streamed_copy);
+        let streamed = apply_os_update_streaming_in(
+            &sys.host(),
+            io::Cursor::new(aos.clone()),
+            streamed_base.path(),
+            false,
+            None,
+            &expectation_of(&aos),
+        );
+        [
+            (staged_base, staged_copy, staged),
+            (streamed_base, streamed_copy, streamed),
+        ]
+    }
+
+    #[test]
+    fn apply_guard_phase_only_a_file_write_activates_the_boot() {
+        let fs_file = WriteTarget::FsFile {
+            label: "ESP".into(),
+            rel_path: "EFI/Linux/x.efi".into(),
+        };
+        assert!(activates_boot(&fs_file));
+        for other in [
+            WriteTarget::Partition(PathBuf::from("/dev/x")),
+            WriteTarget::Offset {
+                device: "/dev/x".into(),
+                byte_offset: 0,
+            },
+            WriteTarget::EmmcBoot(PathBuf::from("/dev/mmcblk0boot0")),
+            WriteTarget::NotOnThisMedium("no such disk".into()),
+        ] {
+            assert!(!activates_boot(&other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn apply_guard_phase_marker_is_activated_when_the_first_activate_action_runs() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        for (base, copy, result) in apply_guarded(&sys, &tmp, |base, copy| {
+            guard_bundle(copy_marker_to(base, copy), None)
+        }) {
+            assert!(result.unwrap());
+            assert_eq!(marker_phase(&copy), Phase::Activated);
+            assert_eq!(
+                marker_phase(&base.path().join(PENDING_UPDATE_FILENAME)),
+                Phase::Activated
+            );
+        }
+    }
+
+    #[test]
+    fn apply_guard_phase_marker_stays_writing_when_an_artifact_write_fails_first() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        for (base, copy, result) in apply_guarded(&sys, &tmp, |base, copy| {
+            guard_bundle(copy_marker_to(base, copy), Some(&"0".repeat(64)))
+        }) {
+            assert!(result.is_err());
+            assert!(!copy.exists(), "an activate action ran");
+            assert_eq!(
+                marker_phase(&base.path().join(PENDING_UPDATE_FILENAME)),
+                Phase::Writing
+            );
+        }
+    }
+
+    #[test]
+    fn apply_guard_phase_a_failed_marker_rewrite_fails_before_the_first_activate_action() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        FAIL_MARKER_PROMOTION.with(|f| f.set(true));
+        let applied = apply_guarded(&sys, &tmp, |base, copy| {
+            guard_bundle(copy_marker_to(base, copy), None)
+        });
+        FAIL_MARKER_PROMOTION.with(|f| f.set(false));
+        for (base, copy, result) in applied {
+            let err = guard_err(result);
+            assert!(err.contains("marker"), "{err}");
+            assert!(!copy.exists(), "an activate action ran");
+            assert_eq!(
+                marker_phase(&base.path().join(PENDING_UPDATE_FILENAME)),
+                Phase::Writing
+            );
+        }
+    }
+
+    #[test]
+    fn apply_guard_phase_the_marker_is_promoted_once_before_the_first_boot_write() {
+        let base = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let sys = booted_slot_a();
+        let aos_path = base.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+        let work = TempDir::new().unwrap();
+        apply_os_update_in(&sys.host(), &aos_path, work.path(), false, None).unwrap();
+        write_pending_update_phase(work.path(), Phase::Writing);
+        let marker = work.path().join(PENDING_UPDATE_FILENAME);
+
+        let part = WriteTarget::Partition(PathBuf::from("/dev/x"));
+        let file = WriteTarget::FsFile {
+            label: "ESP".into(),
+            rel_path: "x.efi".into(),
+        };
+        let mut promoted = false;
+        promote_before_boot_write(work.path(), &part, &mut promoted).unwrap();
+        assert!(!promoted);
+        assert_eq!(marker_phase(&marker), Phase::Writing);
+        promote_before_boot_write(work.path(), &file, &mut promoted).unwrap();
+        assert!(promoted);
+        assert_eq!(marker_phase(&marker), Phase::Activated);
+
+        // Already promoted: a later file write rewrites nothing.
+        write_pending_update_phase(work.path(), Phase::Writing);
+        promote_before_boot_write(work.path(), &file, &mut promoted).unwrap();
+        assert_eq!(marker_phase(&marker), Phase::Writing);
+    }
+
+    fn write_pending_update_phase(base: &Path, phase: Phase) {
+        let path = base.join(PENDING_UPDATE_FILENAME);
+        let mut pending = read_pending_update_from(&path).unwrap();
+        pending.phase = phase;
+        write_pending_update_at(&pending, &path).unwrap();
+    }
+
+    /// A reader that fails the test when read.
+    struct PanicReader;
+
+    impl Read for PanicReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("the stream was read during a health trial");
+        }
+    }
+
+    #[test]
+    fn apply_guard_trial_an_update_is_refused_while_the_marker_is_in_the_trial() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+
+        let base = TempDir::new().unwrap();
+        apply_os_update_in(&sys.host(), &aos_path, base.path(), false, None).unwrap();
+        enter_trial(base.path()).unwrap();
+        let marker = base.path().join(PENDING_UPDATE_FILENAME);
+        let before = fs::read(&marker).unwrap();
+        assert_eq!(marker_phase(&marker), Phase::Trial);
+
+        let staged = guard_err(apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            base.path(),
+            false,
+            None,
+        ));
+        assert!(staged.contains("health trial"), "{staged}");
+        assert!(!base.path().join(OS_UPDATE_STAGING_DIR).exists());
+
+        let streamed = guard_err(apply_os_update_streaming_in(
+            &sys.host(),
+            PanicReader,
+            base.path(),
+            false,
+            None,
+            &expectation_of(&aos),
+        ));
+        assert!(streamed.contains("health trial"), "{streamed}");
+
+        assert_eq!(fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn apply_guard_trial_an_update_proceeds_once_the_marker_is_gone() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+
+        let base = TempDir::new().unwrap();
+        apply_os_update_in(&sys.host(), &aos_path, base.path(), false, None).unwrap();
+        enter_trial(base.path()).unwrap();
+        clear_pending_update_at(&base.path().join(PENDING_UPDATE_FILENAME)).unwrap();
+
+        assert!(apply_os_update_in(&sys.host(), &aos_path, base.path(), false, None).unwrap());
+        clear_pending_update_at(&base.path().join(PENDING_UPDATE_FILENAME)).unwrap();
+        assert!(apply_os_update_streaming_in(
+            &sys.host(),
+            io::Cursor::new(aos.clone()),
+            base.path(),
+            false,
+            None,
+            &expectation_of(&aos),
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn apply_guard_trial_an_unreadable_marker_does_not_block_an_update() {
+        let base = TempDir::new().unwrap();
+        fs::write(base.path().join(PENDING_UPDATE_FILENAME), b"{ not json").unwrap();
+        assert!(ensure_not_in_trial(base.path()).is_ok());
     }
 }
