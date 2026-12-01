@@ -2046,6 +2046,353 @@ mod tests {
         json
     }
 
+    // ---- Repository harness ----
+
+    /// Serves `files` (keyed by request path without the leading slash) from a
+    /// background thread that accepts connections in a loop. A path the map does
+    /// not hold gets a 404. Returns the base URL and every requested path, in
+    /// arrival order, each with its leading slash.
+    fn serve_repo(
+        files: std::collections::HashMap<String, Vec<u8>>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { continue };
+                let mut req = [0u8; 4096];
+                let n = sock.read(&mut req).unwrap_or(0);
+                let head = String::from_utf8_lossy(&req[..n]).into_owned();
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                record.lock().unwrap().push(path.clone());
+                let (status, body) = match files.get(path.trim_start_matches('/')) {
+                    Some(body) => ("200 OK", body.as_slice()),
+                    None => ("404 Not Found", b"not found".as_slice()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(body);
+            }
+        });
+        (url, seen)
+    }
+
+    /// Signed `timestamp.json` whose `snapshot.json` entry carries the length,
+    /// sha256 and version (read from the snapshot itself) of `snapshot_bytes`.
+    fn make_timestamp_json(snapshot_bytes: &[u8], version: u64, expires: &str) -> String {
+        let snapshot_version = serde_json::from_slice::<serde_json::Value>(snapshot_bytes).unwrap()
+            ["signed"]["version"]
+            .clone();
+        let payload = serde_json::json!({
+            "_type": "timestamp",
+            "expires": expires,
+            "spec_version": "1.0.0",
+            "meta": {
+                "snapshot.json": {
+                    "hashes": { "sha256": sha256_hex(snapshot_bytes) },
+                    "length": snapshot_bytes.len() as u64,
+                    "version": snapshot_version
+                }
+            },
+            "version": version
+        });
+        let (json, _) = sign_json(&payload, &test_keypair());
+        json
+    }
+
+    /// Re-sign `json` with `version` and `expires` set on its signed payload.
+    fn resign_role(json: &str, version: u64, expires: &str) -> String {
+        let mut envelope: serde_json::Value = serde_json::from_str(json).unwrap();
+        envelope["signed"]["version"] = version.into();
+        envelope["signed"]["expires"] = expires.into();
+        sign_json(&envelope["signed"], &test_keypair()).0
+    }
+
+    /// A complete, internally consistent TUF repository for one minimal runtime
+    /// (no extensions, no OS bundle), as the path-to-bytes map `serve_repo`
+    /// takes. Signed by `test_keypair`, the key `make_test_root_json` trusts.
+    /// Mutators change one thing after the fact, so a test can break exactly one
+    /// property of an otherwise valid repository.
+    struct TestRepo {
+        runtime_id: String,
+        delegation_uuid: String,
+        /// (version, expires) for timestamp, snapshot and targets.
+        timestamp: (u64, String),
+        snapshot: (u64, String),
+        targets: (u64, String),
+        /// Applied to the built files last, so the chain stays valid until a
+        /// test deliberately breaks it.
+        overrides: std::collections::HashMap<String, Vec<u8>>,
+    }
+
+    impl TestRepo {
+        fn new() -> Self {
+            let role = || (1u64, "2030-01-01T00:00:00Z".to_string());
+            Self {
+                runtime_id: "2f0f6a1e-6e2a-4c0e-9b86-1d8a3c5e7a10".to_string(),
+                delegation_uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                timestamp: role(),
+                snapshot: role(),
+                targets: role(),
+                overrides: std::collections::HashMap::new(),
+            }
+        }
+
+        fn runtime_id(&self) -> &str {
+            &self.runtime_id
+        }
+
+        fn delegation_uuid(&self) -> &str {
+            &self.delegation_uuid
+        }
+
+        fn role_mut(&mut self, role: &str) -> &mut (u64, String) {
+            match role {
+                "timestamp" => &mut self.timestamp,
+                "snapshot" => &mut self.snapshot,
+                "targets" => &mut self.targets,
+                other => panic!("unknown role {other}"),
+            }
+        }
+
+        fn set_role_version(&mut self, role: &str, version: u64) {
+            self.role_mut(role).0 = version;
+        }
+
+        fn set_role_expires(&mut self, role: &str, expires: &str) {
+            self.role_mut(role).1 = expires.to_string();
+        }
+
+        /// Replace the served bytes of `path` with `f` applied to the built ones.
+        fn tamper(&mut self, path: &str, f: impl FnOnce(Vec<u8>) -> Vec<u8>) {
+            let built = self.built_files();
+            let current = self
+                .overrides
+                .remove(path)
+                .unwrap_or_else(|| built[path].clone());
+            self.overrides.insert(path.to_string(), f(current));
+        }
+
+        /// Serve `other`'s copy of `path` in place of this repository's.
+        fn swap_with(&mut self, path: &str, other: &TestRepo) {
+            self.overrides
+                .insert(path.to_string(), other.files()[path].clone());
+        }
+
+        /// The repository as served: built files with the overrides applied.
+        fn files(&self) -> std::collections::HashMap<String, Vec<u8>> {
+            let mut files = self.built_files();
+            files.extend(self.overrides.clone());
+            files
+        }
+
+        fn built_files(&self) -> std::collections::HashMap<String, Vec<u8>> {
+            let kp = test_keypair();
+            let ckp = content_keypair();
+            let uuid = self.delegation_uuid.as_str();
+
+            let manifest = serde_json::to_vec(&serde_json::json!({
+                "manifest_version": 2,
+                "id": self.runtime_id,
+                "built_at": "2026-01-01T00:00:00Z",
+                "runtime": { "name": "harness", "version": "1.0.0" },
+                "extensions": []
+            }))
+            .unwrap();
+
+            let delegation = make_delegated_targets_json(
+                uuid,
+                &ckp,
+                &[(
+                    "manifest.json",
+                    &sha256_hex(&manifest),
+                    manifest.len() as u64,
+                )],
+            );
+            let targets = resign_role(
+                &make_targets_with_delegation(uuid, &ckp, &kp),
+                self.targets.0,
+                &self.targets.1,
+            );
+            let mut snapshot: serde_json::Value = serde_json::from_str(
+                &make_snapshot_with_delegation(&targets, &delegation, uuid, &kp),
+            )
+            .unwrap();
+            snapshot["signed"]["meta"]["targets.json"]["version"] = self.targets.0.into();
+            let snapshot = resign_role(
+                &serde_json::to_string(&snapshot).unwrap(),
+                self.snapshot.0,
+                &self.snapshot.1,
+            );
+            let timestamp =
+                make_timestamp_json(snapshot.as_bytes(), self.timestamp.0, &self.timestamp.1);
+
+            std::collections::HashMap::from([
+                (
+                    "metadata/timestamp.json".to_string(),
+                    timestamp.into_bytes(),
+                ),
+                ("metadata/snapshot.json".to_string(), snapshot.into_bytes()),
+                ("metadata/targets.json".to_string(), targets.into_bytes()),
+                (
+                    format!("metadata/delegations/runtime-{uuid}.json"),
+                    delegation.into_bytes(),
+                ),
+                ("targets/manifest.json".to_string(), manifest),
+            ])
+        }
+    }
+
+    // ---- Repository harness tests ----
+
+    fn harness_base() -> tempfile::TempDir {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (root_json, _) = make_test_root_json();
+        fs::create_dir_all(tmp.path().join("metadata")).unwrap();
+        fs::write(tmp.path().join("metadata").join("root.json"), root_json).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn repo_harness_default_repo_updates_and_stages_the_runtime() {
+        let repo = TestRepo::new();
+        let (url, _seen) = serve_repo(repo.files());
+        let tmp = harness_base();
+
+        let outcome = perform_update(&url, tmp.path(), None, None, false, false, 0);
+
+        assert_eq!(outcome.unwrap(), UpdateOutcome::Activated);
+        assert!(tmp.path().join("runtimes").join(repo.runtime_id()).is_dir());
+        let active = RuntimeManifest::load_active(tmp.path()).unwrap();
+        assert_eq!(active.id, repo.runtime_id());
+    }
+
+    #[test]
+    fn repo_harness_missing_path_is_a_404_naming_the_path() {
+        let mut files = TestRepo::new().files();
+        files.remove("targets/manifest.json");
+        let (url, seen) = serve_repo(files);
+        let tmp = harness_base();
+
+        let err = perform_update(&url, tmp.path(), None, None, false, false, 0).unwrap_err();
+
+        match err {
+            UpdateError::FetchFailed(failed_url, reason) => {
+                assert!(
+                    failed_url.ends_with("/targets/manifest.json"),
+                    "{failed_url}"
+                );
+                assert!(reason.contains("404"), "{reason}");
+            }
+            other => panic!("expected FetchFailed, got {other:?}"),
+        }
+        assert_eq!(
+            seen.lock().unwrap().last().map(String::as_str),
+            Some("/targets/manifest.json")
+        );
+    }
+
+    #[test]
+    fn repo_harness_records_every_requested_path_in_order() {
+        let repo = TestRepo::new();
+        let (url, seen) = serve_repo(repo.files());
+        let tmp = harness_base();
+
+        perform_update(&url, tmp.path(), None, None, false, false, 0).unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/metadata/timestamp.json".to_string(),
+                "/metadata/snapshot.json".to_string(),
+                "/metadata/targets.json".to_string(),
+                format!(
+                    "/metadata/delegations/runtime-{}.json",
+                    repo.delegation_uuid()
+                ),
+                "/targets/manifest.json".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn repo_harness_tamper_and_swap_change_only_the_named_file() {
+        let pristine = TestRepo::new().files();
+        let mut other = TestRepo::new();
+        other.set_role_version("snapshot", 7);
+
+        let mut repo = TestRepo::new();
+        repo.tamper("metadata/targets.json", |mut b| {
+            b.extend_from_slice(b" ");
+            b
+        });
+        repo.swap_with("metadata/snapshot.json", &other);
+
+        let files = repo.files();
+        assert_eq!(
+            files["metadata/timestamp.json"],
+            pristine["metadata/timestamp.json"]
+        );
+        assert_ne!(
+            files["metadata/targets.json"],
+            pristine["metadata/targets.json"]
+        );
+        assert_eq!(files["metadata/targets.json"].last(), Some(&b' '));
+        assert_eq!(
+            files["metadata/snapshot.json"],
+            other.files()["metadata/snapshot.json"]
+        );
+        assert_ne!(
+            files["metadata/snapshot.json"],
+            pristine["metadata/snapshot.json"]
+        );
+    }
+
+    #[test]
+    fn repo_harness_sets_each_roles_version_and_expires() {
+        let mut repo = TestRepo::new();
+        for (role, version, expires) in [
+            ("timestamp", 11, "2031-01-01T00:00:00Z"),
+            ("snapshot", 12, "2032-01-01T00:00:00Z"),
+            ("targets", 13, "2033-01-01T00:00:00Z"),
+        ] {
+            repo.set_role_version(role, version);
+            repo.set_role_expires(role, expires);
+        }
+
+        let files = repo.files();
+        let signed = |p: &str| -> serde_json::Value {
+            serde_json::from_slice::<serde_json::Value>(&files[p]).unwrap()["signed"].clone()
+        };
+        let ts = signed("metadata/timestamp.json");
+        let sn = signed("metadata/snapshot.json");
+        let tg = signed("metadata/targets.json");
+        assert_eq!(ts["version"], 11);
+        assert_eq!(ts["expires"], "2031-01-01T00:00:00Z");
+        assert_eq!(sn["version"], 12);
+        assert_eq!(sn["expires"], "2032-01-01T00:00:00Z");
+        assert_eq!(tg["version"], 13);
+        assert_eq!(tg["expires"], "2033-01-01T00:00:00Z");
+        // The parent entries track the child versions.
+        assert_eq!(ts["meta"]["snapshot.json"]["version"], 12);
+        assert_eq!(sn["meta"]["targets.json"]["version"], 13);
+        // And a repo with these versions still updates.
+        let (url, _) = serve_repo(files);
+        let tmp = harness_base();
+        assert!(perform_update(&url, tmp.path(), None, None, false, false, 0).is_ok());
+    }
+
     #[test]
     fn test_verify_delegation_hash_ok() {
         let kp = test_keypair();
