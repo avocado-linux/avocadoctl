@@ -10,6 +10,7 @@ pub mod os_update;
 pub mod outcome;
 mod output;
 pub mod overrides;
+mod reboot;
 pub mod service;
 pub mod staging;
 pub mod trusted_versions;
