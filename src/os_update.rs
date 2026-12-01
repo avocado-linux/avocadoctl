@@ -84,6 +84,9 @@ pub struct UpdateConfig {
     /// eventually demotes an entry that has been working for months.
     #[serde(default)]
     pub commit: Option<Vec<SlotAction>>,
+    /// Gate the new OS must pass before `commit` runs.
+    #[serde(default)]
+    pub health: Option<HealthConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -239,6 +242,49 @@ pub struct HealthConfig {
     pub deadline_seconds: u32,
 }
 
+/// Bounds on a bundle's health gate. Refused at apply time so a bundle that
+/// could never pass (or never fail) is not written.
+pub fn validate_health(health: &HealthConfig) -> Result<(), OsUpdateError> {
+    let bad = |msg: String| {
+        Err(OsUpdateError::UpdateFailed(format!(
+            "invalid update.health: {msg}"
+        )))
+    };
+    if !(30..=3600).contains(&health.deadline_seconds) {
+        return bad(format!(
+            "deadline_seconds must be between 30 and 3600, got {}",
+            health.deadline_seconds
+        ));
+    }
+    if health.settle_seconds >= health.deadline_seconds {
+        return bad(format!(
+            "settle_seconds ({}) must be below deadline_seconds ({})",
+            health.settle_seconds, health.deadline_seconds
+        ));
+    }
+    if health.units.is_empty()
+        && health.commands.is_empty()
+        && health.network == HealthNetwork::None
+    {
+        return bad("no condition: declare units, commands or a network check".to_string());
+    }
+    for (i, unit) in health.units.iter().enumerate() {
+        if unit.is_empty() || unit.chars().any(|c| c.is_whitespace() || c == '/') {
+            return bad(format!(
+                "units[{i}] {unit:?} must be a non-empty unit name without whitespace or '/'"
+            ));
+        }
+    }
+    for (i, cmd) in health.commands.iter().enumerate() {
+        if cmd.first().is_none_or(|prog| prog.is_empty()) {
+            return bad(format!(
+                "commands[{i}] must be a non-empty argument vector with a non-empty program"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn default_format_version() -> u32 {
     1
 }
@@ -376,6 +422,12 @@ fn apply_os_update_in(
         .as_ref()
         .ok_or_else(|| OsUpdateError::UpdateFailed("Bundle has no update section".to_string()))?;
 
+    // Refuse a bad health gate before anything is written: once the marker
+    // exists the next boot acts on it.
+    if let Some(health) = &update.health {
+        validate_health(health)?;
+    }
+
     // Detect current slot
     let current_slot = detect_current_slot(&update.slot_detection)?;
     let inactive_slot = determine_inactive_slot(&current_slot, &update.strategy)?;
@@ -405,7 +457,7 @@ fn apply_os_update_in(
         runtime_id: None,
         format_version: 2,
         phase: Phase::Writing,
-        health: None,
+        health: update.health.clone(),
         previous_runtime_id: None,
     };
     write_pending_update(&pending, base_dir)?;
@@ -3413,6 +3465,12 @@ fn apply_os_update_streaming_in<R: Read>(
         .as_ref()
         .ok_or_else(|| OsUpdateError::UpdateFailed("Bundle has no update section".to_string()))?;
 
+    // Refuse a bad health gate before anything is written: once the marker
+    // exists the next boot acts on it.
+    if let Some(health) = &update.health {
+        validate_health(health)?;
+    }
+
     // 3. Detect current/inactive slot
     let current_slot = detect_current_slot(&update.slot_detection)?;
     let inactive_slot = determine_inactive_slot(&current_slot, &update.strategy)?;
@@ -3438,7 +3496,7 @@ fn apply_os_update_streaming_in<R: Read>(
         runtime_id: None,
         format_version: 2,
         phase: Phase::Writing,
-        health: None,
+        health: update.health.clone(),
         previous_runtime_id: None,
     };
     write_pending_update(&pending, base_dir)?;
@@ -7830,6 +7888,196 @@ PRETTY_NAME="Avocado Linux 2024.1"
                 _ => panic!("{bad:?} must load as Unreadable"),
             }
             assert!(read_pending_update_from(&path).is_none());
+        }
+    }
+
+    // Health gate declared by the bundle.
+
+    fn golden_health_input() -> serde_json::Value {
+        serde_json::json!({
+            "units": ["avocadoctl.service"],
+            "commands": [["/usr/bin/true"]],
+            "network": "default-route",
+        })
+    }
+
+    fn health_ok() -> HealthConfig {
+        serde_json::from_value(golden_health_input()).unwrap()
+    }
+
+    fn update_json_with(extra: (&str, serde_json::Value)) -> String {
+        let mut update = serde_json::json!({
+            "strategy": "uboot-ab",
+            "slot_detection": { "type": "command", "command": ["echo", "a"] },
+            "artifacts": [],
+            "activate": [],
+        });
+        update[extra.0] = extra.1;
+        serde_json::json!({
+            "format_version": 1,
+            "platform": "p",
+            "architecture": "x86_64",
+            "os_build_id": "b",
+            "update": update,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn health_config_golden_object_parses_with_defaults() {
+        let bundle: OsBundle =
+            serde_json::from_str(&update_json_with(("health", golden_health_input()))).unwrap();
+        let health = bundle.update.unwrap().health.unwrap();
+        assert_eq!(health.units, vec!["avocadoctl.service".to_string()]);
+        assert_eq!(health.commands, vec![vec!["/usr/bin/true".to_string()]]);
+        assert_eq!(health.network, HealthNetwork::DefaultRoute);
+        assert_eq!(health.settle_seconds, 10);
+        assert_eq!(health.deadline_seconds, 300);
+    }
+
+    #[test]
+    fn health_config_unknown_key_under_update_still_parses() {
+        let bundle: OsBundle = serde_json::from_str(&update_json_with((
+            "from_the_future",
+            serde_json::json!({}),
+        )))
+        .unwrap();
+        assert!(bundle.update.unwrap().health.is_none());
+    }
+
+    fn health_err(h: &HealthConfig) -> String {
+        match validate_health(h) {
+            Err(OsUpdateError::UpdateFailed(m)) => m,
+            other => panic!("expected UpdateFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn health_config_deadline_bounds() {
+        for bad in [29, 3601] {
+            let mut h = health_ok();
+            h.deadline_seconds = bad;
+            h.settle_seconds = 10;
+            assert!(health_err(&h).contains("deadline_seconds"), "{bad}");
+        }
+        for good in [30, 3600] {
+            let mut h = health_ok();
+            h.deadline_seconds = good;
+            assert!(validate_health(&h).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn health_config_settle_must_be_below_deadline() {
+        let mut h = health_ok();
+        h.settle_seconds = h.deadline_seconds;
+        assert!(health_err(&h).contains("settle_seconds"));
+        h.settle_seconds = h.deadline_seconds - 1;
+        assert!(validate_health(&h).is_ok());
+    }
+
+    #[test]
+    fn health_config_needs_a_condition() {
+        let h = HealthConfig {
+            units: vec![],
+            commands: vec![],
+            network: HealthNetwork::None,
+            settle_seconds: 10,
+            deadline_seconds: 300,
+        };
+        assert!(health_err(&h).contains("no condition"));
+    }
+
+    #[test]
+    fn health_config_names_the_bad_unit() {
+        for bad in ["", "a b.service", "a/b.service"] {
+            let mut h = health_ok();
+            h.units = vec!["fine.service".to_string(), bad.to_string()];
+            let err = health_err(&h);
+            assert!(err.contains("units[1]"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn health_config_names_the_bad_command() {
+        let mut h = health_ok();
+        h.commands = vec![vec![]];
+        assert!(health_err(&h).contains("commands[0]"));
+        h.commands = vec![vec![String::new(), "x".to_string()]];
+        assert!(health_err(&h).contains("commands[0]"));
+        h.commands = vec![vec!["ok".to_string()], vec![]];
+        assert!(health_err(&h).contains("commands[1]"));
+    }
+
+    fn health_bundle(health: serde_json::Value) -> Vec<u8> {
+        let data: &[u8] = b"new os";
+        let bundle = serde_json::json!({
+            "format_version": 1,
+            "platform": "test-platform",
+            "architecture": "x86_64",
+            "os_build_id": "test-build-2",
+            "update": {
+                "strategy": "uboot-ab",
+                "slot_detection": { "type": "command", "command": ["echo", "a"] },
+                "artifacts": [{
+                    "name": "first",
+                    "file": "images/first.img",
+                    "sha256": format!("{:x}", Sha256::digest(data)),
+                    "slot_targets": { "b": { "partition": "APP_b" } },
+                }],
+                "activate": [],
+                "health": health,
+            },
+        });
+        build_streaming_bundle(&bundle, &[("images/first.img", data)])
+    }
+
+    /// Apply through both paths in turn, each with a fresh base directory.
+    fn apply_both(sys: &FakeSys, aos: &[u8]) -> [(TempDir, Result<bool, OsUpdateError>); 2] {
+        let tmp = TempDir::new().unwrap();
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, aos).unwrap();
+        let staged_base = TempDir::new().unwrap();
+        let staged = apply_os_update_in(&sys.host(), &aos_path, staged_base.path(), false, None);
+        let streamed_base = TempDir::new().unwrap();
+        let streamed = apply_os_update_streaming_in(
+            &sys.host(),
+            io::Cursor::new(aos.to_vec()),
+            streamed_base.path(),
+            false,
+            None,
+            &expectation_of(aos),
+        );
+        [(staged_base, staged), (streamed_base, streamed)]
+    }
+
+    #[test]
+    fn health_config_invalid_health_is_refused_before_any_write() {
+        let sys = booted_slot_a();
+        let mut bad = golden_health_input();
+        bad["deadline_seconds"] = serde_json::json!(5);
+        let aos = health_bundle(bad);
+        for (base, result) in apply_both(&sys, &aos) {
+            match result {
+                Err(OsUpdateError::UpdateFailed(m)) => {
+                    assert!(m.contains("deadline_seconds"), "{m}")
+                }
+                other => panic!("expected UpdateFailed, got {other:?}"),
+            }
+            assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
+        }
+        assert_eq!(fs::read(sys.dev.join("nvme0n1p2")).unwrap(), b"");
+    }
+
+    #[test]
+    fn health_config_valid_health_is_carried_in_the_marker_of_both_paths() {
+        let sys = booted_slot_a();
+        let aos = health_bundle(golden_health_input());
+        for (base, result) in apply_both(&sys, &aos) {
+            result.unwrap();
+            let pending =
+                read_pending_update_from(&base.path().join(PENDING_UPDATE_FILENAME)).unwrap();
+            assert_eq!(pending.health, Some(health_ok()));
         }
     }
 }
