@@ -71,6 +71,7 @@ fn main() {
         .subcommand(commands::hitl::create_command())
         .subcommand(commands::root_authority::create_command())
         .subcommand(commands::runtime::create_command())
+        .subcommand(commands::update::create_command())
         .subcommand(commands::var_key::create_command())
         .subcommand(
             Command::new("status").about("Show overall system status including extensions"),
@@ -182,6 +183,13 @@ fn main() {
         .get_one::<String>("socket")
         .cloned()
         .unwrap_or_else(|| config.socket_address().to_string());
+
+    // `update` reads a local record file, so it never needs the daemon and
+    // runs the same way in both modes.
+    if let Some(("update", update_matches)) = matches.subcommand() {
+        commands::update::handle_command(update_matches, &config, &output);
+        return;
+    }
 
     // In test mode, skip the varlink daemon and call service functions directly.
     // This allows existing integration tests (which use AVOCADO_TEST_MODE=1 with mock
