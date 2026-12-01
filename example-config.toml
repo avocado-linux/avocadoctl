@@ -51,9 +51,17 @@ expiry = "warn"
 
 # Handling of a metadata version lower than the one last trusted. The versions
 # an update accepted are stored in <runtimes_dir>/metadata/trusted-versions.json
-# (/var/lib/avocado/metadata/trusted-versions.json by default).
+# (/var/lib/avocado/metadata/trusted-versions.json by default). The store is
+# tied to the root.json it was recorded under: a changed root resets the
+# baseline.
 # Valid values: enforce, warn
-#   enforce - refuse a version lower than the stored one
+#   enforce - refuse a version lower than the stored one. Needs a repository
+#             whose metadata versions never decrease, across deployments as
+#             well as within one: a producer that signs each deployment's
+#             metadata from version 1 again, or numbers timestamp refreshes
+#             with a counter that a new deployment restarts, gets a legitimate
+#             deployment refused whenever the device has already seen a higher
+#             number.
 #   warn    - log it and continue
 # Default: warn
 versions = "warn"

@@ -23,11 +23,19 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   (`/var/lib/avocado/metadata/trusted-versions.json` by default); an unreadable
   store is reported and rewritten, and never blocks an update. The store keeps
   the highest version seen for each role, so an older repository accepted under
-  `versions = "warn"` does not lower it; delete the file to reset it. Under
-  `enforce-timestamp` the expiry check is skipped, with a warning, when the
-  system clock reads earlier than the last recorded update or the root
-  metadata's modification time, because expiry cannot be judged against a clock
-  known to be wrong. An expired repository passes while the clock is wrong.
+  `versions = "warn"` does not lower it; delete the file to reset it. The store
+  also records the sha256 of the `root.json` it was accepted under, and a
+  different root (avocado-conn rewrites it on a claim) starts a new baseline.
+  `enforce` needs a repository whose metadata versions never decrease, across
+  deployments as well as within one. A producer that signs each deployment's
+  metadata from version 1 again, or numbers timestamp refreshes with a counter
+  that a new deployment restarts, makes `enforce` refuse a legitimate
+  deployment whenever the device has already seen a higher number; `warn` only
+  logs it. Under `enforce-timestamp` the expiry check is skipped, with a
+  warning, when the system clock reads earlier than the last recorded update or
+  the root metadata's modification time, because expiry cannot be judged
+  against a clock known to be wrong. An expired repository passes while the
+  clock is wrong.
 
 ### Changed
 
@@ -43,9 +51,11 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   must now match the hash and length the timestamp records for it, and the
   targets metadata must match the hash and length the snapshot records for it.
   Delegation entries in the snapshot now need a length as well as a hash.
-- **A signature threshold counts distinct key ids.** Signatures from the same
-  key id, repeated, count once toward a role's threshold. Key ids are taken as
-  the metadata lists them; they are not recomputed from the public keys.
+- **A signature threshold counts distinct public keys.** Signatures from the
+  same public key, repeated, count once toward a role's threshold, including
+  when the metadata lists that key under more than one key id. A key id is the
+  hash of the whole key object, so one public key with an extra field gets a
+  second valid id; the count is over the public keys, not the ids.
 - **A streamed OS bundle is authenticated before it is activated.** Streaming
   an OS bundle to a partition now verifies the bundle's `bundle.json` against
   the manifest's signed `bundle_json_sha256` before any partition write, refuses
