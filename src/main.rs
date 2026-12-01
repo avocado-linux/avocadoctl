@@ -11,6 +11,7 @@ mod output;
 pub mod overrides;
 pub mod service;
 pub mod staging;
+pub mod trusted_versions;
 pub mod update;
 mod varlink;
 mod varlink_client;
