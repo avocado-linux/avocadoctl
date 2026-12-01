@@ -5,7 +5,9 @@
 
 use crate::commands::image_adaptor::SystemdError;
 use crate::os_update::{PendingLoad, PendingUpdate, Phase};
-use crate::outcome::{Outcome, OutcomeRecord};
+use crate::outcome::{
+    rollback_failed_reason, Outcome, OutcomeRecord, NO_CONDITIONS, STREAM_DIGEST_MISMATCH,
+};
 use std::path::Path;
 use std::process::Command;
 
@@ -26,7 +28,6 @@ pub enum GateState {
 }
 
 const GATE_UNAVAILABLE: &str = "gate unavailable";
-const NO_CONDITIONS: &str = "no conditions";
 
 /// Map the exit status of `systemctl is-enabled --quiet`. `None` means the
 /// command could not run.
@@ -85,23 +86,17 @@ pub(crate) trait BootHost {
     /// carries no rollback actions.
     fn rollback(&self, marker: &PendingUpdate) -> Result<bool, String>;
     fn promote_runtime(&self, marker: &PendingUpdate);
-    fn enter_trial(&self, base_dir: &Path);
+    fn enter_trial(&self, base_dir: &Path) -> Result<(), String>;
     fn record(&self, base_dir: &Path, record: OutcomeRecord);
-    fn clear_marker(&self, base_dir: &Path);
+    fn clear_marker(&self, base_dir: &Path) -> Result<(), String>;
     fn reboot(&self) -> Result<(), SystemdError>;
+    fn warn(&self, message: &str);
 }
 
-const STREAM_DIGEST_MISMATCH: &str = "stream digest mismatch";
 const IDENTITY_MISMATCH: &str = "booted OS does not match the pending update";
 const INTERRUPTED: &str = "update interrupted before it was activated";
-
-fn record_for(marker: &PendingUpdate, outcome: Outcome) -> OutcomeRecord {
-    let mut record = OutcomeRecord::new(outcome);
-    record.os_build_id = Some(marker.os_build_id.clone());
-    record.previous_slot = Some(marker.previous_slot.clone());
-    record.new_slot = marker.new_slot.clone();
-    record
-}
+/// Note on a commit made because the marker could not be moved into the trial.
+const TRIAL_UNAVAILABLE: &str = "trial unavailable";
 
 /// Carry out `action`. Returns `Ok(true)` when a rollback moved the boot
 /// target and the machine was sent to reboot, so the caller must not go on to
@@ -120,37 +115,76 @@ pub(crate) fn execute(
         BootAction::KeepTrial => Ok(false),
         BootAction::EnterTrial => {
             host.promote_runtime(marker);
-            host.enter_trial(base_dir);
+            if let Err(e) = host.enter_trial(base_dir) {
+                // A marker left in neither the trial nor committed waits for
+                // a gate that will never act on it, so commit as the
+                // gate-unavailable path does. The runtime is already promoted.
+                host.warn(&format!(
+                    "could not enter the health trial ({e}); committing without the health gate"
+                ));
+                commit_and_clear(marker, base_dir, host, Some(TRIAL_UNAVAILABLE), false);
+            }
             Ok(false)
         }
         BootAction::CommitAndClear { note } => {
-            let committed = host.commit(marker);
-            host.promote_runtime(marker);
-            let mut record = match &committed {
-                Ok(()) => record_for(marker, Outcome::Verified),
-                Err(e) => {
-                    let mut r = record_for(marker, Outcome::CommitFailed);
-                    r.reason = Some(e.clone());
-                    r
-                }
-            };
-            record.note = note.map(str::to_string);
-            host.record(base_dir, record);
-            host.clear_marker(base_dir);
+            if note == Some(GATE_UNAVAILABLE) {
+                host.warn("health gate unavailable; committing without the health gate");
+            }
+            commit_and_clear(marker, base_dir, host, note, true);
             Ok(false)
         }
         BootAction::Interrupted => {
-            let mut record = record_for(marker, Outcome::Interrupted);
+            let mut record = OutcomeRecord::for_marker(marker, Outcome::Interrupted);
             record.reason = Some(INTERRUPTED.to_string());
             host.record(base_dir, record);
-            host.clear_marker(base_dir);
+            let _ = host.clear_marker(base_dir);
             Ok(false)
         }
         BootAction::Rollback => roll_back(marker, base_dir, host, IDENTITY_MISMATCH),
-        BootAction::RejectedRollback => roll_back(marker, base_dir, host, STREAM_DIGEST_MISMATCH),
+        // The cause the refusing apply knew; a marker an older build rejected
+        // carries none, and every one of those was a digest mismatch.
+        BootAction::RejectedRollback => roll_back(
+            marker,
+            base_dir,
+            host,
+            marker
+                .reject_reason
+                .as_deref()
+                .unwrap_or(STREAM_DIGEST_MISMATCH),
+        ),
     }
 }
 
+/// Commit, promote the runtime when asked, record and clear. A failed clear is
+/// reported by the host; nothing reboots on this path.
+fn commit_and_clear(
+    marker: &PendingUpdate,
+    base_dir: &Path,
+    host: &impl BootHost,
+    note: Option<&'static str>,
+    promote: bool,
+) {
+    let committed = host.commit(marker);
+    if promote {
+        host.promote_runtime(marker);
+    }
+    let mut record = match &committed {
+        Ok(()) => OutcomeRecord::for_marker(marker, Outcome::Verified),
+        Err(e) => {
+            let mut r = OutcomeRecord::for_marker(marker, Outcome::CommitFailed);
+            r.reason = Some(e.clone());
+            r
+        }
+    };
+    record.note = note.map(str::to_string);
+    host.record(base_dir, record);
+    let _ = host.clear_marker(base_dir);
+}
+
+/// Roll back, record, clear, and reboot when the target moved. A marker that
+/// cannot be removed stops the reboot for every action, a rejected marker on
+/// the rejected slot included: the next boot would find it, roll back and
+/// reboot again, so the device stays up on this slot and logs instead.
 fn roll_back(
     marker: &PendingUpdate,
     base_dir: &Path,
@@ -158,11 +192,14 @@ fn roll_back(
     reason: &str,
 ) -> Result<bool, SystemdError> {
     let (mut record, moved) = match host.rollback(marker) {
-        Ok(true) => (record_for(marker, Outcome::RolledBack), true),
-        Ok(false) => (record_for(marker, Outcome::FailedNoRollback), false),
+        Ok(true) => (OutcomeRecord::for_marker(marker, Outcome::RolledBack), true),
+        Ok(false) => (
+            OutcomeRecord::for_marker(marker, Outcome::FailedNoRollback),
+            false,
+        ),
         Err(e) => {
-            let mut r = record_for(marker, Outcome::RollbackFailed);
-            r.reason = Some(e);
+            let mut r = OutcomeRecord::for_marker(marker, Outcome::RollbackFailed);
+            r.reason = Some(rollback_failed_reason(reason, &e));
             (r, false)
         }
     };
@@ -170,7 +207,14 @@ fn roll_back(
         record.reason = Some(reason.to_string());
     }
     host.record(base_dir, record);
-    host.clear_marker(base_dir);
+    if let Err(e) = host.clear_marker(base_dir) {
+        host.warn(&format!(
+            "the pending-update marker could not be removed ({e}); not rebooting, because \
+             every later boot would find it and roll back again. The device stays up on \
+             this slot until the marker is removed"
+        ));
+        return Ok(false);
+    }
     if moved {
         host.reboot()?;
     }
@@ -228,7 +272,7 @@ mod tests {
             ""
         };
         serde_json::from_str(&format!(
-            r#"{{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"{phase}"{health_json}}}"#
+            r#"{{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","update_id":"u-1","phase":"{phase}"{health_json}}}"#
         ))
         .unwrap()
     }
@@ -375,6 +419,9 @@ mod tests {
         commit_error: Option<&'static str>,
         rollback: Option<Result<bool, &'static str>>,
         reboot_error: bool,
+        enter_trial_error: Option<&'static str>,
+        clear_error: Option<&'static str>,
+        warnings: RefCell<Vec<String>>,
     }
 
     impl FakeHost {
@@ -398,15 +445,18 @@ mod tests {
         fn promote_runtime(&self, _marker: &PendingUpdate) {
             self.log("promote");
         }
-        fn enter_trial(&self, _base_dir: &Path) {
+        fn enter_trial(&self, _base_dir: &Path) -> Result<(), String> {
             self.log("enter_trial");
+            self.enter_trial_error
+                .map_or(Ok(()), |e| Err(e.to_string()))
         }
         fn record(&self, _base_dir: &Path, record: OutcomeRecord) {
             self.log("record");
             self.records.borrow_mut().push(record);
         }
-        fn clear_marker(&self, _base_dir: &Path) {
+        fn clear_marker(&self, _base_dir: &Path) -> Result<(), String> {
             self.log("clear");
+            self.clear_error.map_or(Ok(()), |e| Err(e.to_string()))
         }
         fn reboot(&self) -> Result<(), SystemdError> {
             self.log("reboot");
@@ -417,15 +467,21 @@ mod tests {
             }
             Ok(())
         }
+        fn warn(&self, message: &str) {
+            self.warnings.borrow_mut().push(message.to_string());
+        }
     }
 
     fn run(action: BootAction, host: &FakeHost) -> Result<bool, SystemdError> {
-        execute(
-            action,
-            &marker("activated", false),
-            Path::new("/base"),
-            host,
-        )
+        execute_on(action, &marker("activated", false), host)
+    }
+
+    fn execute_on(
+        action: BootAction,
+        marker: &PendingUpdate,
+        host: &FakeHost,
+    ) -> Result<bool, SystemdError> {
+        execute(action, marker, Path::new("/base"), host)
     }
 
     #[test]
@@ -516,7 +572,99 @@ mod tests {
         assert_eq!(host.calls(), ["rollback", "record", "clear"]);
         let rec = host.records.borrow()[0].clone();
         assert_eq!(rec.outcome, Outcome::RollbackFailed);
-        assert_eq!(rec.reason.as_deref(), Some("slot write failed"));
+        assert_eq!(
+            rec.reason.as_deref(),
+            Some("booted OS does not match the pending update; rollback failed: slot write failed")
+        );
+    }
+
+    #[test]
+    fn boot_exec_rollback_with_a_marker_that_cannot_be_cleared_records_and_does_not_reboot() {
+        let host = FakeHost {
+            clear_error: Some("read-only file system"),
+            ..Default::default()
+        };
+        let moved = run(BootAction::Rollback, &host).unwrap();
+        assert!(!moved);
+        assert_eq!(host.calls(), ["rollback", "record", "clear"]);
+        assert_eq!(host.records.borrow()[0].outcome, Outcome::RolledBack);
+        assert!(host.warnings.borrow()[0].contains("not rebooting"));
+    }
+
+    #[test]
+    fn boot_exec_enter_trial_failure_commits_once_with_the_trial_unavailable_note() {
+        let host = FakeHost {
+            enter_trial_error: Some("no space left on device"),
+            ..Default::default()
+        };
+        assert!(!run(BootAction::EnterTrial, &host).unwrap());
+        assert_eq!(
+            host.calls(),
+            ["promote", "enter_trial", "commit", "record", "clear"]
+        );
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::Verified);
+        assert_eq!(rec.note.as_deref(), Some("trial unavailable"));
+        assert!(host.warnings.borrow()[0].contains("no space left on device"));
+    }
+
+    #[test]
+    fn boot_exec_gate_unavailable_commit_logs_a_warning_and_a_plain_commit_does_not() {
+        let host = FakeHost::default();
+        run(commit(Some("gate unavailable")), &host).unwrap();
+        assert_eq!(host.warnings.borrow().len(), 1);
+        assert!(host.warnings.borrow()[0].contains("gate unavailable"));
+        let plain = FakeHost::default();
+        run(commit(None), &plain).unwrap();
+        assert!(plain.warnings.borrow().is_empty());
+    }
+
+    #[test]
+    fn boot_exec_rollback_error_reason_keeps_the_cause_and_the_error() {
+        let host = FakeHost {
+            rollback: Some(Err("slot write failed")),
+            ..Default::default()
+        };
+        run(BootAction::Rollback, &host).unwrap();
+        let reason = host.records.borrow()[0].reason.clone().unwrap();
+        assert!(
+            reason.contains(IDENTITY_MISMATCH) && reason.contains("slot write failed"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn boot_exec_pass_on_the_real_root_with_the_gate_unavailable_commits_with_the_note() {
+        let host = FakeHost::default();
+        let pass = boot_pass(
+            PendingLoad::Present(marker("activated", true)),
+            Path::new("/b"),
+            || true,
+            || GateState::Unavailable,
+            false,
+            &host,
+        );
+        assert!(matches!(pass, Ok(BootPass::Executed { moved: false })));
+        assert_eq!(host.calls(), ["commit", "promote", "record", "clear"]);
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::Verified);
+        assert_eq!(rec.note.as_deref(), Some("gate unavailable"));
+    }
+
+    #[test]
+    fn boot_exec_pass_on_the_real_root_with_the_gate_enabled_enters_the_trial() {
+        let host = FakeHost::default();
+        let pass = boot_pass(
+            PendingLoad::Present(marker("activated", true)),
+            Path::new("/b"),
+            || true,
+            || GateState::Enabled,
+            false,
+            &host,
+        );
+        assert!(matches!(pass, Ok(BootPass::Executed { moved: false })));
+        assert_eq!(host.calls(), ["promote", "enter_trial"]);
+        assert!(host.records.borrow().is_empty());
     }
 
     #[test]
@@ -547,6 +695,71 @@ mod tests {
         let rec = host.records.borrow()[0].clone();
         assert_eq!(rec.outcome, Outcome::RolledBack);
         assert_eq!(rec.reason.as_deref(), Some("stream digest mismatch"));
+    }
+
+    /// One boot pass over a marker that can never be removed. For a rejected
+    /// marker the identity check plays no part: the device may be on the
+    /// rejected slot (the loader came back to it) or on the previous one.
+    fn stuck_marker_pass(action: BootAction, phase: &str) -> FakeHost {
+        let host = FakeHost {
+            clear_error: Some("read-only file system"),
+            ..Default::default()
+        };
+        execute_on(action, &marker(phase, false), &host).unwrap();
+        host
+    }
+
+    #[test]
+    fn boot_exec_rejected_rollback_with_a_marker_that_cannot_be_removed_stays_up_and_logs() {
+        let host = stuck_marker_pass(BootAction::RejectedRollback, "rejected");
+        assert_eq!(host.calls(), ["rollback", "record", "clear"]);
+        let warning = host.warnings.borrow()[0].clone();
+        assert!(
+            warning.contains("could not be removed") && warning.contains("not rebooting"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn boot_exec_rejected_marker_that_cannot_be_removed_never_reboots_across_ten_boots() {
+        // Both passes of ten boots (initrd and real root), each seeing the
+        // same stuck rejected marker and a rollback that reports it moved.
+        let reboots: usize = (0..20)
+            .map(|_| stuck_marker_pass(BootAction::RejectedRollback, "rejected"))
+            .map(|host| host.calls().iter().filter(|c| *c == "reboot").count())
+            .sum();
+        assert_eq!(reboots, 0);
+    }
+
+    #[test]
+    fn boot_exec_activated_mismatch_with_a_marker_that_cannot_be_removed_does_not_reboot() {
+        let host = stuck_marker_pass(BootAction::Rollback, "activated");
+        assert_eq!(host.calls(), ["rollback", "record", "clear"]);
+    }
+
+    #[test]
+    fn boot_exec_rejected_rollback_with_a_removable_marker_still_reboots() {
+        let host = FakeHost::default();
+        execute_on(
+            BootAction::RejectedRollback,
+            &marker("rejected", false),
+            &host,
+        )
+        .unwrap();
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    #[test]
+    fn boot_exec_rejected_rollback_records_the_reason_the_marker_carries() {
+        let host = FakeHost::default();
+        let mut m = marker("rejected", false);
+        m.reject_reason = Some("stream refused after an activating write: EIO".to_string());
+        execute_on(BootAction::RejectedRollback, &m, &host).unwrap();
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(
+            rec.reason.as_deref(),
+            Some("stream refused after an activating write: EIO")
+        );
     }
 
     #[test]

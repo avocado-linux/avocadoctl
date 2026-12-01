@@ -242,6 +242,42 @@ pub struct HealthConfig {
     pub deadline_seconds: u32,
 }
 
+/// Most health commands one bundle may declare; stone enforces the same bound.
+pub const MAX_HEALTH_COMMANDS: usize = 16;
+/// Most health units one bundle may declare; stone enforces the same bound.
+pub const MAX_HEALTH_UNITS: usize = 16;
+/// Least time between the settle delay and the deadline, one command limit,
+/// so the first check can run. stone enforces the same bound.
+pub const MIN_HEALTH_WINDOW_SECONDS: u32 = 30;
+
+/// Longest unit name systemd accepts.
+const MAX_UNIT_NAME_BYTES: usize = 255;
+
+/// The unit-name rule stone applies too: letters, digits and `: - _ . @ \`
+/// (the backslash for systemd-escaped names), at most 255 characters, a prefix
+/// before any `@`, and an `@` followed by an instance. `getty@.service` and `getty@` name the template, whose state
+/// systemctl cannot report, so the condition could never hold.
+fn check_unit_name(unit: &str) -> Result<(), &'static str> {
+    let charset_ok = !unit.is_empty()
+        && unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '@' | '\\'));
+    if !charset_ok {
+        return Err("must be a non-empty unit name of letters, digits and : - _ . @ \\");
+    }
+    // systemd's UNIT_NAME_MAX is 256 bytes with the terminating NUL.
+    if unit.len() > MAX_UNIT_NAME_BYTES {
+        return Err("is longer than 255 characters, which systemd refuses");
+    }
+    if unit.starts_with('@') {
+        return Err("has no unit prefix before '@'");
+    }
+    if unit.ends_with('@') || unit.contains("@.") {
+        return Err("is a template unit without an instance");
+    }
+    Ok(())
+}
+
 /// Bounds on a bundle's health gate. Refused at apply time so a bundle that
 /// could never pass (or never fail) is not written.
 pub fn validate_health(health: &HealthConfig) -> Result<(), OsUpdateError> {
@@ -256,10 +292,17 @@ pub fn validate_health(health: &HealthConfig) -> Result<(), OsUpdateError> {
             health.deadline_seconds
         ));
     }
-    if health.settle_seconds >= health.deadline_seconds {
+    // Both durations count from the gate start, so the first check after the
+    // settle delay needs a window as long as one command limit.
+    if health
+        .deadline_seconds
+        .saturating_sub(health.settle_seconds)
+        < MIN_HEALTH_WINDOW_SECONDS
+    {
         return bad(format!(
-            "settle_seconds ({}) must be below deadline_seconds ({})",
-            health.settle_seconds, health.deadline_seconds
+            "deadline_seconds ({}) must be at least {MIN_HEALTH_WINDOW_SECONDS} more than \
+             settle_seconds ({})",
+            health.deadline_seconds, health.settle_seconds
         ));
     }
     if health.units.is_empty()
@@ -268,12 +311,25 @@ pub fn validate_health(health: &HealthConfig) -> Result<(), OsUpdateError> {
     {
         return bad("no condition: declare units, commands or a network check".to_string());
     }
+    // Units are probed one after another inside one check, like commands.
+    if health.units.len() > MAX_HEALTH_UNITS {
+        return bad(format!(
+            "units has {} entries, at most {MAX_HEALTH_UNITS} are allowed",
+            health.units.len()
+        ));
+    }
     for (i, unit) in health.units.iter().enumerate() {
-        if unit.is_empty() || unit.chars().any(|c| c.is_whitespace() || c == '/') {
-            return bad(format!(
-                "units[{i}] {unit:?} must be a non-empty unit name without whitespace or '/'"
-            ));
+        if let Err(why) = check_unit_name(unit) {
+            return bad(format!("units[{i}] {unit:?} {why}"));
         }
+    }
+    // Commands run one after another inside one check; a short list keeps a
+    // check well inside the deadline.
+    if health.commands.len() > MAX_HEALTH_COMMANDS {
+        return bad(format!(
+            "commands has {} entries, at most {MAX_HEALTH_COMMANDS} are allowed",
+            health.commands.len()
+        ));
     }
     for (i, cmd) in health.commands.iter().enumerate() {
         if cmd.first().is_none_or(|prog| prog.is_empty()) {
@@ -340,6 +396,19 @@ pub struct PendingUpdate {
     /// Runtime active before this update, for restoring it on rollback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_runtime_id: Option<String>,
+    /// Unique to the apply that wrote this marker, copied into every outcome
+    /// recorded for it, so a record is never mistaken for one of an earlier
+    /// update of the same build and slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_id: Option<String>,
+    /// Why the marker was moved to `Rejected`, recorded by the next boot's
+    /// rollback in place of the generic stream-digest reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_reason: Option<String>,
+    /// The runtime the boot pass promoted when it entered the trial. A
+    /// rollback restores the previous runtime only while this one is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_runtime_id: Option<String>,
 }
 
 // --- Public API ---
@@ -409,7 +478,9 @@ fn apply_os_update_in(
     target: Option<&crate::manifest::OsBundleRef>,
     options: &ApplyOptions,
 ) -> Result<bool, OsUpdateError> {
-    ensure_not_in_trial(base_dir)?;
+    #[cfg(test)]
+    LAST_APPLY_OPTIONS.with(|o| o.set(Some(*options)));
+    let start_phase = ensure_not_in_trial(base_dir)?;
     let staging_dir = base_dir.join(OS_UPDATE_STAGING_DIR);
 
     // Clean up any previous staging
@@ -498,14 +569,19 @@ fn apply_os_update_in(
         layout: bundle.layout.clone(),
         runtime_id: None,
         format_version: 2,
-        phase: Phase::Writing,
+        phase: start_phase,
         health: update.health.clone(),
         previous_runtime_id: None,
+        update_id: Some(uuid::Uuid::new_v4().to_string()),
+        reject_reason: None,
+        promoted_runtime_id: None,
     };
     write_pending_update(&pending, base_dir)?;
 
     // Write each artifact to the inactive slot's partition
-    let mut promoted = false;
+    // Over a marker an earlier apply already activated, there is no write left
+    // that could newly activate: the marker starts and stays activated.
+    let mut promoted = start_phase == Phase::Activated;
     for (artifact, write_target) in update.artifacts.iter().zip(targets) {
         let target = slot_target(artifact, &inactive_slot)?;
 
@@ -718,12 +794,24 @@ pub fn enter_trial(base_dir: &Path) -> Result<(), OsUpdateError> {
         PendingLoad::Unreadable(reason) => return Err(OsUpdateError::UpdateFailed(reason)),
     };
     pending.phase = Phase::Trial;
-    pending.runtime_id = None;
+    // Kept under another name: a rollback restores the previous runtime only
+    // while this one is still the active runtime.
+    pending.promoted_runtime_id = pending.runtime_id.take();
     write_pending_update_at(&pending, &path)
 }
 
 /// Move the marker to `phase`, keeping everything else.
 fn promote_marker_phase(base_dir: &Path, phase: Phase) -> Result<(), OsUpdateError> {
+    rewrite_marker_phase(base_dir, phase, None)
+}
+
+/// Move the marker to `phase`; a `reject_reason` given here is kept in the
+/// marker for the boot that rolls a rejected update back.
+fn rewrite_marker_phase(
+    base_dir: &Path,
+    phase: Phase,
+    reject_reason: Option<&str>,
+) -> Result<(), OsUpdateError> {
     #[cfg(test)]
     if FAIL_MARKER_PROMOTION.with(|f| f.get()) {
         return Err(OsUpdateError::UpdateFailed(
@@ -742,6 +830,9 @@ fn promote_marker_phase(base_dir: &Path, phase: Phase) -> Result<(), OsUpdateErr
         PendingLoad::Unreadable(reason) => return Err(OsUpdateError::UpdateFailed(reason)),
     };
     pending.phase = phase;
+    if let Some(reason) = reject_reason {
+        pending.reject_reason = Some(reason.to_string());
+    }
     write_pending_update_at(&pending, &path)
 }
 
@@ -750,6 +841,25 @@ thread_local! {
     /// Makes `promote_marker_phase` fail, to prove a failed rewrite stops the
     /// update before anything can change what boots.
     static FAIL_MARKER_PROMOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes `clear_pending_update_at` fail, to prove a marker that cannot be
+    /// removed is never left in a phase the next boot would commit.
+    static FAIL_MARKER_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A directory that stands in for the mounted filesystem of every `file:`
+    /// target, so a boot-file write can succeed without a real mount.
+    static FS_FILE_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// A marker whose phase every `file:` write records as it starts, so a
+    /// test can see what the marker said at the moment a boot entry landed.
+    static OBSERVED_MARKER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static PHASES_AT_FS_WRITE: std::cell::RefCell<Vec<Option<Phase>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The options the last OS apply on this thread was given, so a caller's
+    /// test can prove its configuration reached the apply.
+    static LAST_APPLY_OPTIONS: std::cell::Cell<Option<ApplyOptions>> = const { std::cell::Cell::new(None) };
+}
+
+/// The options the last OS apply on this thread received, if any.
+#[cfg(test)]
+pub(crate) fn last_apply_options() -> Option<ApplyOptions> {
+    LAST_APPLY_OPTIONS.with(|o| o.get())
 }
 
 /// Whether writing to `target` can change what the next boot runs. Only a file
@@ -778,7 +888,11 @@ fn promote_before_boot_write(
 /// Refuse an OS update while the marker is in the health trial: the running OS
 /// has not yet earned its commit, and a second update would overwrite the slot
 /// a rollback needs.
-fn ensure_not_in_trial(base_dir: &Path) -> Result<(), OsUpdateError> {
+///
+/// Returns the phase the new marker starts in: `Activated` when an earlier
+/// apply already left the marker activated (its slot may be the one that boots
+/// next, so an interrupted write must still roll back), `Writing` otherwise.
+pub(crate) fn ensure_not_in_trial(base_dir: &Path) -> Result<Phase, OsUpdateError> {
     match load_pending_update_from(&pending_update_path_in(base_dir)) {
         PendingLoad::Present(p) if p.phase == Phase::Trial => Err(OsUpdateError::UpdateFailed(
             "the running OS is in its health trial; wait for it to commit or roll back \
@@ -794,14 +908,23 @@ fn ensure_not_in_trial(base_dir: &Path) -> Result<(), OsUpdateError> {
         )),
         PendingLoad::Unreadable(reason) => {
             eprintln!("    Warning: {reason}; not treating it as a health trial");
-            Ok(())
+            Ok(Phase::Writing)
         }
-        _ => Ok(()),
+        // A legacy marker with no phase reads as activated, so it starts the
+        // new marker activated too rather than blocking the update.
+        PendingLoad::Present(p) if p.phase.effective() == Phase::Activated => Ok(Phase::Activated),
+        _ => Ok(Phase::Writing),
     }
 }
 
 /// Remove the pending-update marker at a specific path (for testing).
 pub fn clear_pending_update_at(path: &Path) -> Result<(), OsUpdateError> {
+    #[cfg(test)]
+    if FAIL_MARKER_CLEAR.with(|f| f.get()) {
+        return Err(OsUpdateError::UpdateFailed(
+            "injected pending-update marker removal failure".to_string(),
+        ));
+    }
     if path.exists() {
         fs::remove_file(path).map_err(|e| {
             OsUpdateError::UpdateFailed(format!("Failed to clear pending-update marker: {e}"))
@@ -914,57 +1037,108 @@ pub fn rollback_os_update(pending: &PendingUpdate, verbose: bool) -> Result<bool
     moved
 }
 
-/// The reason recorded when the streamed body does not match the signed entry.
-const STREAM_DIGEST_MISMATCH: &str = "stream digest mismatch";
-
-/// Undo a sorting-loader slot whose body failed whole-stream authentication.
-/// Runs the manifest rollback actions, then clears the marker and records
-/// `rolled_back`; when that cannot be done the marker is promoted to `Rejected`
-/// so the next boot rolls back, and the failure is recorded. Returns the
-/// sentence to append to the refusal error.
-fn reject_unauthenticated_slot(pending: &PendingUpdate, base_dir: &Path) -> String {
-    use crate::outcome::{record_best_effort, Outcome, OutcomeRecord};
+/// Undo a slot that may boot although its stream was refused: the whole-stream
+/// digest did not match, or an error came after an activating write. Runs the
+/// manifest rollback actions, records `rolled_back` with `cause`, then clears
+/// the marker; when the rollback cannot be done, or the marker cannot be
+/// removed, the marker is promoted to `Rejected` so the next boot rolls back
+/// and never commits. Returns the sentence to append to the refusal error.
+fn reject_unauthenticated_slot(pending: &PendingUpdate, base_dir: &Path, cause: &str) -> String {
+    use crate::outcome::{record_best_effort, rollback_failed_reason, Outcome, OutcomeRecord};
     let record = |outcome: Outcome, reason: String| {
-        let mut r = OutcomeRecord::new(outcome);
+        let mut r = OutcomeRecord::for_marker(pending, outcome);
         r.reason = Some(reason);
-        r.os_build_id = Some(pending.os_build_id.clone());
-        r.previous_slot = Some(pending.previous_slot.clone());
-        r.new_slot = pending.new_slot.clone();
         record_best_effort(base_dir, &r);
     };
-    let reject = || {
-        if let Err(e) = promote_marker_phase(base_dir, Phase::Rejected) {
-            eprintln!("warning: could not mark the pending update rejected: {e}");
-        }
+    // A marker left activated could be committed by the next boot; say so in
+    // the refusal rather than only in a log line.
+    let reject = || match rewrite_marker_phase(base_dir, Phase::Rejected, Some(cause)) {
+        Ok(()) => String::new(),
+        Err(e) => format!("; marking the pending update rejected also failed ({e})"),
     };
     match run_rollback_actions(pending, false) {
         Ok(true) => {
-            let _ = clear_pending_update_at(&pending_update_path_in(base_dir));
-            record(Outcome::RolledBack, STREAM_DIGEST_MISMATCH.to_string());
-            "; the bundle was already written and the update was rolled back".to_string()
+            record(Outcome::RolledBack, cause.to_string());
+            match clear_pending_update_at(&pending_update_path_in(base_dir)) {
+                Ok(()) => {
+                    "; the bundle was already written and the update was rolled back".to_string()
+                }
+                Err(e) => format!(
+                    "; the bundle was already written and the update was rolled back, but the \
+                     pending-update marker could not be removed ({e}), so it is kept as \
+                     rejected{}",
+                    reject()
+                ),
+            }
         }
         Ok(false) => {
-            reject();
-            record(
-                Outcome::FailedNoRollback,
-                STREAM_DIGEST_MISMATCH.to_string(),
-            );
-            "; the bundle was already written and the update has no rollback actions, so the \
-             pending-update marker is kept as rejected for the next boot"
-                .to_string()
+            record(Outcome::FailedNoRollback, cause.to_string());
+            format!(
+                "; the bundle was already written and the update has no rollback actions, so the \
+                 pending-update marker is kept as rejected for the next boot{}",
+                reject()
+            )
         }
         Err(e) => {
-            reject();
             record(
                 Outcome::RollbackFailed,
-                format!("{STREAM_DIGEST_MISMATCH}: {e}"),
+                rollback_failed_reason(cause, &e.to_string()),
             );
             format!(
                 "; the bundle was already written and rolling it back failed ({e}); \
-                 the next boot will roll back"
+                 the next boot will roll back{}",
+                reject()
             )
         }
     }
+}
+
+/// After a rollback that moved the boot target, make the runtime that was
+/// active before the update active again, when the marker records it, it is
+/// still on disk, and the runtime this update promoted is still the active one. The merge on the previous OS falls back by build ID too, but
+/// that fallback is skipped when either build ID is missing. Best effort: the
+/// caller logs an error and goes on with the rollback. Returns the id restored.
+pub(crate) fn restore_previous_runtime(
+    marker: &PendingUpdate,
+    base_dir: &Path,
+) -> Result<Option<String>, String> {
+    let Some(id) = marker.previous_runtime_id.as_deref() else {
+        return Ok(None);
+    };
+    // Only undo what this update did: if another runtime was activated since
+    // (a runtime-only update), it stays.
+    let Some(promoted) = marker
+        .promoted_runtime_id
+        .as_deref()
+        .or(marker.runtime_id.as_deref())
+    else {
+        return Ok(None);
+    };
+    let active = fs::read_link(base_dir.join(crate::manifest::ACTIVE_LINK_NAME))
+        .ok()
+        .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()));
+    if active.as_deref() == Some(id) {
+        // Nothing to restore: the update never got as far as promoting.
+        return Ok(None);
+    }
+    if active.as_deref() != Some(promoted) {
+        eprintln!(
+            "    Not restoring runtime {id}: the active runtime is {}, not {promoted}, \
+             the runtime this update staged",
+            active.as_deref().unwrap_or("none")
+        );
+        return Ok(None);
+    }
+    if !base_dir
+        .join(crate::manifest::RUNTIMES_DIR_NAME)
+        .join(id)
+        .is_dir()
+    {
+        return Ok(None);
+    }
+    crate::staging::activate_runtime(id, base_dir)
+        .map(|()| Some(id.to_string()))
+        .map_err(|e| format!("could not restore the previous runtime {id}: {e}"))
 }
 
 pub(crate) fn run_rollback_actions(
@@ -1545,6 +1719,18 @@ fn write_to_fs_file(
     rel_path: &str,
     artifact_name: &str,
 ) -> Result<(), OsUpdateError> {
+    #[cfg(test)]
+    if let Some(marker) = OBSERVED_MARKER.with(|m| m.borrow().clone()) {
+        let phase = match load_pending_update_from(&marker) {
+            PendingLoad::Present(p) => Some(p.phase),
+            _ => None,
+        };
+        PHASES_AT_FS_WRITE.with(|p| p.borrow_mut().push(phase));
+    }
+    #[cfg(test)]
+    if let Some(root) = FS_FILE_ROOT.with(|r| r.borrow().clone()) {
+        return write_data_into_mount(&root, rel_path, source, label, artifact_name);
+    }
     with_mounted_partition(label, |mount_point| {
         write_data_into_mount(mount_point, rel_path, source, label, artifact_name)
     })
@@ -3743,8 +3929,10 @@ fn apply_os_update_streaming_in<R: Read>(
     expected: &StreamExpectation,
     options: &ApplyOptions,
 ) -> Result<bool, OsUpdateError> {
+    #[cfg(test)]
+    LAST_APPLY_OPTIONS.with(|o| o.set(Some(*options)));
     // Refuse before reading a byte, during a health trial too.
-    ensure_not_in_trial(base_dir)?;
+    let start_phase = ensure_not_in_trial(base_dir)?;
 
     // Refuse before reading a byte: without the signed digest nothing in the
     // bundle's bundle.json can be trusted, whatever the rest of the stream says.
@@ -3887,9 +4075,12 @@ fn apply_os_update_streaming_in<R: Read>(
         layout: bundle.layout.clone(),
         runtime_id: None,
         format_version: 2,
-        phase: Phase::Writing,
+        phase: start_phase,
         health: update.health.clone(),
         previous_runtime_id: None,
+        update_id: Some(uuid::Uuid::new_v4().to_string()),
+        reject_reason: None,
+        promoted_runtime_id: None,
     };
     write_pending_update(&pending, base_dir)?;
 
@@ -3901,11 +4092,155 @@ fn apply_os_update_streaming_in<R: Read>(
         .map(|(a, t)| (a.file.as_str(), (a, t)))
         .collect();
 
+    // An apply over a marker an earlier apply already activated starts out
+    // activated: the slot being overwritten may be the one that boots next.
+    let mut promoted = pending.phase == Phase::Activated;
+
+    let streamed = stream_artifacts(
+        entries,
+        &artifact_map,
+        &update.artifacts,
+        &inactive_slot,
+        base_dir,
+        options,
+    );
+    let deferred = match streamed {
+        Ok(deferred) => deferred,
+        // Over a marker an earlier apply activated, the overwritten slot may
+        // be the one that boots next: undo it now instead of leaving the next
+        // boot to verify it. Boot entries of this apply are not written yet.
+        Err(e) if promoted => {
+            let tail = reject_unauthenticated_slot(
+                &pending,
+                base_dir,
+                &format!("stream refused after an activating write: {e}"),
+            );
+            return Err(OsUpdateError::UpdateFailed(format!("{e}{tail}")));
+        }
+        Err(e) => return Err(e),
+    };
+
+    // 7. Authenticate the whole body against the signed targets entry. The
+    // activate, rollback and commit actions run as root, so the boot entries
+    // are not patched and the slot is not activated until the stream has been
+    // read to its end and matched. The partitions and the pending marker are
+    // already written by now; the bundle.json digest checked at the start is
+    // what protects those writes. Everything the tar reader left unread is
+    // drained here (the end of the zstd frame, bytes appended after it); each
+    // of them passes through the DigestReader.
+    let drained = io::copy(&mut archive.into_inner().finish(), &mut io::sink());
+    let (actual_length, actual_sha256) = {
+        let digest = stream_digest.borrow();
+        (
+            digest.length,
+            format!("{:x}", digest.hasher.clone().finalize()),
+        )
+    };
+    let mismatch = if actual_length != expected.length {
+        Some("length")
+    } else if !actual_sha256.eq_ignore_ascii_case(&expected.sha256) {
+        Some("sha256")
+    } else {
+        None
+    };
+    // An unreadable tail is unauthenticated for the same reason a wrong one is.
+    if drained.is_err() || mismatch.is_some() {
+        // Decided by what was done, not by the strategy name: without an
+        // activating write the activate actions have not run, so dropping the
+        // marker leaves nothing to undo. Once a boot file was written (or an
+        // earlier apply left the marker activated) the unauthenticated slot can
+        // boot, so it is rolled back here rather than left to boot once more:
+        // the rollback actions run in-process, never the activate or commit
+        // actions.
+        let rolls_back = promoted;
+        if !rolls_back {
+            let _ = clear_pending_update_at(&base_dir.join(PENDING_UPDATE_FILENAME));
+        }
+        let outcome = match (&drained, mismatch) {
+            (Err(e), _) => format!("the end of the stream could not be read: {e}"),
+            (Ok(_), what) => format!(
+                "{} differs: expected length {} sha256 {}, got length {actual_length} sha256 {actual_sha256}",
+                what.unwrap_or_default(),
+                expected.length,
+                expected.sha256,
+            ),
+        };
+        let tail = if rolls_back {
+            reject_unauthenticated_slot(&pending, base_dir, crate::outcome::STREAM_DIGEST_MISMATCH)
+        } else {
+            String::new()
+        };
+        return Err(OsUpdateError::UpdateFailed(format!(
+            "streamed OS bundle does not match the signed targets entry: {outcome}{tail}"
+        )));
+    }
+
+    // The body is authentic: write the held-back boot entries. Doing it last
+    // makes sdboot-ab activate after the check like the pointer loaders. The
+    // boot entry write is the activation there, so the marker says so first,
+    // and a write that fails after that is rolled back at once.
+    for (spool, label, rel_path, name) in &deferred {
+        if !promoted {
+            promote_marker_phase(base_dir, Phase::Activated)?;
+            promoted = true;
+        }
+        if let Err(e) = write_to_fs_file(&spool.0, label, rel_path, name) {
+            let tail = reject_unauthenticated_slot(
+                &pending,
+                base_dir,
+                &format!("boot entry write failed after activation: {e}"),
+            );
+            return Err(OsUpdateError::UpdateFailed(format!("{e}{tail}")));
+        }
+    }
+
+    // The stream is authenticated; no write activated the boot, so the marker
+    // says so before the BLS patch and the activate actions.
+    if !promoted {
+        promote_marker_phase(base_dir, Phase::Activated)?;
+    }
+
+    // 8. Patch BLS entries if needed (sdboot-ab: fix rootfs PARTLABEL in boot partition)
+    maybe_patch_bls_entries(update, &inactive_slot)?;
+
+    // 9. Activate the new slot. The marker is already on disk (written before
+    // the stream loop above).
+    println!("    Activating slot: {inactive_slot}");
+    activate_slot(
+        update,
+        &current_slot,
+        &inactive_slot,
+        bundle.layout.as_ref(),
+        &base_dir.join(PENDING_UPDATE_FILENAME),
+    )?;
+
+    println!(
+        "  OS update streamed to partitions (build_id: {}). Reboot required.",
+        bundle.os_build_id
+    );
+
+    Ok(true)
+}
+
+/// A boot entry spooled during the stream and written only once the whole
+/// body is authenticated: the spool file, the partition label, the path in
+/// it, and the artifact name.
+type DeferredWrite<'b> = (SpoolFile, &'b str, &'b str, &'b str);
+
+/// Stream every remaining archive entry to its target and check that every
+/// artifact arrived. Boot entries (`file:` targets) are only spooled and
+/// verified here; they come back to be written after the whole-body check.
+fn stream_artifacts<'a, 'b, R: Read + 'a>(
+    entries: impl Iterator<Item = io::Result<tar::Entry<'a, R>>>,
+    artifact_map: &HashMap<&'b str, (&'b Artifact, &'b WriteTarget)>,
+    artifacts: &[Artifact],
+    inactive_slot: &str,
+    base_dir: &Path,
+    options: &ApplyOptions,
+) -> Result<Vec<DeferredWrite<'b>>, OsUpdateError> {
     let mut seen = std::collections::HashSet::new();
     // Boot entry writes held back until the whole body is authenticated.
-    let mut deferred: Vec<(SpoolFile, &str, &str, &str)> = Vec::new();
-    let mut promoted = false;
-
+    let mut deferred: Vec<DeferredWrite<'b>> = Vec::new();
     // 5. Process remaining tar entries — stream each artifact to its partition
     for entry_result in entries {
         let mut entry = entry_result.map_err(|e| {
@@ -3938,7 +4273,7 @@ fn apply_os_update_streaming_in<R: Read>(
             )));
         }
 
-        let target = slot_target(artifact, &inactive_slot)?;
+        let target = slot_target(artifact, inactive_slot)?;
 
         println!(
             "    Streaming {} -> partition {}",
@@ -4039,7 +4374,7 @@ fn apply_os_update_streaming_in<R: Read>(
     }
 
     // 6. Verify all expected artifacts were seen
-    for artifact in &update.artifacts {
+    for artifact in artifacts {
         if !seen.contains(artifact.file.as_str()) {
             return Err(OsUpdateError::UpdateFailed(format!(
                 "Artifact '{}' ({}) missing from bundle archive",
@@ -4047,98 +4382,7 @@ fn apply_os_update_streaming_in<R: Read>(
             )));
         }
     }
-
-    // 7. Authenticate the whole body against the signed targets entry. The
-    // activate, rollback and commit actions run as root, so the boot entries
-    // are not patched and the slot is not activated until the stream has been
-    // read to its end and matched. The partitions and the pending marker are
-    // already written by now; the bundle.json digest checked at the start is
-    // what protects those writes. Everything the tar reader left unread is
-    // drained here (the end of the zstd frame, bytes appended after it); each
-    // of them passes through the DigestReader.
-    let drained = io::copy(&mut archive.into_inner().finish(), &mut io::sink());
-    let (actual_length, actual_sha256) = {
-        let digest = stream_digest.borrow();
-        (
-            digest.length,
-            format!("{:x}", digest.hasher.clone().finalize()),
-        )
-    };
-    let mismatch = if actual_length != expected.length {
-        Some("length")
-    } else if !actual_sha256.eq_ignore_ascii_case(&expected.sha256) {
-        Some("sha256")
-    } else {
-        None
-    };
-    // An unreadable tail is unauthenticated for the same reason a wrong one is.
-    if drained.is_err() || mismatch.is_some() {
-        // Boot entries are written only after this check, so nothing has
-        // activated the new slot unless the marker was promoted: dropping the
-        // marker then leaves nothing to undo. Once something activating ran,
-        // the unauthenticated slot is rolled back here rather than left to
-        // boot once more: the rollback actions run in-process, never the
-        // activate or commit actions.
-        let rolls_back = promoted;
-        if !rolls_back {
-            let _ = clear_pending_update_at(&base_dir.join(PENDING_UPDATE_FILENAME));
-        }
-        let outcome = match (&drained, mismatch) {
-            (Err(e), _) => format!("the end of the stream could not be read: {e}"),
-            (Ok(_), what) => format!(
-                "{} differs: expected length {} sha256 {}, got length {actual_length} sha256 {actual_sha256}",
-                what.unwrap_or_default(),
-                expected.length,
-                expected.sha256,
-            ),
-        };
-        let tail = if rolls_back {
-            reject_unauthenticated_slot(&pending, base_dir)
-        } else {
-            String::new()
-        };
-        return Err(OsUpdateError::UpdateFailed(format!(
-            "streamed OS bundle does not match the signed targets entry: {outcome}{tail}"
-        )));
-    }
-
-    // The body is authentic: write the held-back boot entries. Doing it last
-    // makes sdboot-ab activate after the check like the pointer loaders. The
-    // boot entry write is the activation there, so the marker says so first.
-    for (spool, label, rel_path, name) in &deferred {
-        if !promoted {
-            promote_marker_phase(base_dir, Phase::Activated)?;
-            promoted = true;
-        }
-        write_to_fs_file(&spool.0, label, rel_path, name)?;
-    }
-
-    // The stream is authenticated; no write activated the boot, so the marker
-    // says so before the BLS patch and the activate actions.
-    if !promoted {
-        promote_marker_phase(base_dir, Phase::Activated)?;
-    }
-
-    // 8. Patch BLS entries if needed (sdboot-ab: fix rootfs PARTLABEL in boot partition)
-    maybe_patch_bls_entries(update, &inactive_slot)?;
-
-    // 9. Activate the new slot. The marker is already on disk (written before
-    // the stream loop above).
-    println!("    Activating slot: {inactive_slot}");
-    activate_slot(
-        update,
-        &current_slot,
-        &inactive_slot,
-        bundle.layout.as_ref(),
-        &base_dir.join(PENDING_UPDATE_FILENAME),
-    )?;
-
-    println!(
-        "  OS update streamed to partitions (build_id: {}). Reboot required.",
-        bundle.os_build_id
-    );
-
-    Ok(true)
+    Ok(deferred)
 }
 
 /// Whether the running system already satisfies a manifest's OS bundle, so it
@@ -4982,6 +5226,9 @@ PRETTY_NAME="Avocado Linux 2024.1"
             phase: Phase::Activated,
             health: None,
             previous_runtime_id: None,
+            update_id: None,
+            reject_reason: None,
+            promoted_runtime_id: None,
         };
         assert!(commit_os_update(&pending, false).is_ok());
 
@@ -5017,6 +5264,9 @@ PRETTY_NAME="Avocado Linux 2024.1"
             phase: Phase::Activated,
             health: None,
             previous_runtime_id: None,
+            update_id: None,
+            reject_reason: None,
+            promoted_runtime_id: None,
         };
         let path = tmp.path().join("pending.json");
         write_pending_update_at(&pending, &path).unwrap();
@@ -5061,6 +5311,9 @@ PRETTY_NAME="Avocado Linux 2024.1"
             phase: Phase::Activated,
             health: None,
             previous_runtime_id: None,
+            update_id: None,
+            reject_reason: None,
+            promoted_runtime_id: None,
         };
 
         write_pending_update(&pending, tmp.path()).unwrap();
@@ -5101,7 +5354,80 @@ PRETTY_NAME="Avocado Linux 2024.1"
             phase: Phase::Activated,
             health: None,
             previous_runtime_id: None,
+            update_id: None,
+            reject_reason: None,
+            promoted_runtime_id: None,
         }
+    }
+
+    /// A base dir holding runtimes r1 and r2 with r2 active.
+    fn two_runtimes() -> TempDir {
+        let base = TempDir::new().unwrap();
+        for id in ["r1", "r2"] {
+            fs::create_dir_all(base.path().join("runtimes").join(id)).unwrap();
+        }
+        std::os::unix::fs::symlink("runtimes/r2", base.path().join("active")).unwrap();
+        base
+    }
+
+    fn active_target(base: &Path) -> PathBuf {
+        fs::read_link(base.join("active")).unwrap()
+    }
+
+    /// A trial marker whose update promoted r2 and left r1 behind.
+    fn marker_with_previous(previous: Option<&str>) -> PendingUpdate {
+        let mut m: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        m.previous_runtime_id = previous.map(str::to_string);
+        m.promoted_runtime_id = Some("r2".to_string());
+        m
+    }
+
+    #[test]
+    fn restore_previous_runtime_leaves_a_runtime_activated_after_the_update() {
+        // A runtime-only update activated r3 after this update promoted r2:
+        // rolling the OS back must not revert it.
+        let base = two_runtimes();
+        fs::create_dir_all(base.path().join("runtimes").join("r3")).unwrap();
+        fs::remove_file(base.path().join("active")).unwrap();
+        std::os::unix::fs::symlink("runtimes/r3", base.path().join("active")).unwrap();
+        let restored = restore_previous_runtime(&marker_with_previous(Some("r1")), base.path());
+        assert_eq!(restored, Ok(None));
+        assert_eq!(active_target(base.path()), Path::new("runtimes/r3"));
+    }
+
+    #[test]
+    fn restore_previous_runtime_does_nothing_when_the_update_promoted_no_runtime() {
+        let base = two_runtimes();
+        let mut m = marker_with_previous(Some("r1"));
+        m.promoted_runtime_id = None;
+        assert_eq!(restore_previous_runtime(&m, base.path()), Ok(None));
+        assert_eq!(active_target(base.path()), Path::new("runtimes/r2"));
+    }
+
+    #[test]
+    fn restore_previous_runtime_activates_the_recorded_runtime() {
+        let base = two_runtimes();
+        let restored = restore_previous_runtime(&marker_with_previous(Some("r1")), base.path());
+        assert_eq!(restored, Ok(Some("r1".to_string())));
+        assert_eq!(active_target(base.path()), Path::new("runtimes/r1"));
+    }
+
+    #[test]
+    fn restore_previous_runtime_leaves_the_active_runtime_when_the_recorded_one_is_gone() {
+        let base = two_runtimes();
+        let restored = restore_previous_runtime(&marker_with_previous(Some("r0")), base.path());
+        assert_eq!(restored, Ok(None));
+        assert_eq!(active_target(base.path()), Path::new("runtimes/r2"));
+    }
+
+    #[test]
+    fn restore_previous_runtime_does_nothing_for_a_marker_that_records_none() {
+        let base = two_runtimes();
+        assert_eq!(
+            restore_previous_runtime(&marker_with_previous(None), base.path()),
+            Ok(None)
+        );
+        assert_eq!(active_target(base.path()), Path::new("runtimes/r2"));
     }
 
     #[test]
@@ -5117,6 +5443,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             PendingLoad::Present(after) => {
                 assert_eq!(after.phase, Phase::Trial);
                 assert_eq!(after.runtime_id, None);
+                assert_eq!(after.promoted_runtime_id.as_deref(), Some("rt-1"));
                 assert_eq!(after.os_build_id, "build-123");
             }
             other => panic!("expected a readable marker, got {other:?}"),
@@ -7954,12 +8281,72 @@ PRETTY_NAME="Avocado Linux 2024.1"
     }
 
     /// Streams `aos` with one extra byte against the expectation of `aos`.
+    /// `file:` targets are written into a scratch directory.
     fn stream_mismatch(sys: &FakeSys, base: &Path, aos: &[u8]) -> String {
         let mut tampered = aos.to_vec();
         tampered.push(0);
-        stream_bundle(sys, base, &tampered, &expectation_of(aos))
-            .unwrap_err()
-            .to_string()
+        with_fs_root(|_| {
+            stream_bundle(sys, base, &tampered, &expectation_of(aos))
+                .unwrap_err()
+                .to_string()
+        })
+    }
+
+    /// Run `f` with every `file:` target written under a fresh directory,
+    /// which `f` receives.
+    fn with_fs_root<T>(f: impl FnOnce(&Path) -> T) -> T {
+        let root = TempDir::new().unwrap();
+        FS_FILE_ROOT.with(|r| *r.borrow_mut() = Some(root.path().to_path_buf()));
+        let out = f(root.path());
+        FS_FILE_ROOT.with(|r| *r.borrow_mut() = None);
+        out
+    }
+
+    /// A slot-b bundle whose entries stream in the order given: (name, slot-b
+    /// target, data, sha256 the bundle declares; `None` for the true one).
+    fn ordered_bundle(
+        strategy: &str,
+        artifacts: &[(&str, &str, &[u8], Option<&str>)],
+        rollback: serde_json::Value,
+    ) -> Vec<u8> {
+        let entries: Vec<_> = artifacts
+            .iter()
+            .map(|(name, target, data, sha)| {
+                serde_json::json!({
+                    "name": name,
+                    "file": format!("images/{name}.img"),
+                    "sha256": sha.map_or_else(|| format!("{:x}", Sha256::digest(data)), str::to_string),
+                    "slot_targets": { "b": { "partition": target } },
+                })
+            })
+            .collect();
+        let bundle = serde_json::json!({
+            "format_version": 1,
+            "platform": "test-platform",
+            "architecture": "x86_64",
+            "os_build_id": "test-build-2",
+            "update": {
+                "strategy": strategy,
+                "slot_detection": { "type": "command", "command": ["echo", "a"] },
+                "artifacts": entries,
+                "activate": [],
+                "rollback": rollback,
+            },
+        });
+        let files: Vec<_> = artifacts
+            .iter()
+            .map(|(name, _, data, _)| (format!("images/{name}.img"), *data))
+            .collect();
+        let files: Vec<_> = files.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        build_streaming_bundle(&bundle, &files)
+    }
+
+    const BOOT_FILE: &str = "file:APP_b:/EFI/Linux/avocado-b.efi";
+
+    /// One boot file written to slot b's boot filesystem: the write that
+    /// activates a sorting loader.
+    fn boot_file_bundle(strategy: &str, rollback: serde_json::Value) -> Vec<u8> {
+        ordered_bundle(strategy, &[("boot", BOOT_FILE, b"uki", None)], rollback)
     }
 
     fn recorded_outcome(base: &Path) -> crate::outcome::OutcomeRecord {
@@ -7976,32 +8363,19 @@ PRETTY_NAME="Avocado Linux 2024.1"
         }
     }
 
-    /// An activated marker on disk with these rollback actions, as a slot
-    /// that may boot leaves it, and the update it describes.
-    fn rejectable(base: &Path, rollback: serde_json::Value) -> PendingUpdate {
-        let pending: PendingUpdate = serde_json::from_value(serde_json::json!({
-            "os_build_id": "test-build-2",
-            "verify": null,
-            "rollback": rollback,
-            "previous_slot": "a",
-            "new_slot": "b",
-            "format_version": 2,
-            "phase": "activated",
-        }))
-        .unwrap();
-        write_pending_update_at(&pending, &pending_update_path_in(base)).unwrap();
-        pending
-    }
-
     #[test]
-    fn stream_mismatch_sdboot_rolls_back_at_once_and_clears_the_marker() {
+    fn stream_mismatch_over_an_activated_marker_rolls_back_at_once_and_clears_it() {
+        let sys = booted_slot_a();
         let base = TempDir::new().unwrap();
+        // Boot entries now wait for the whole-body check, so the in-process
+        // rollback is for the slot an earlier apply already activated.
+        plant_activated_marker(base.path());
         let rolled = base.path().join("rolled");
-        let pending = rejectable(base.path(), plant(&rolled));
+        let aos = boot_file_bundle("sdboot-ab", plant(&rolled));
 
-        let tail = reject_unauthenticated_slot(&pending, base.path());
+        let err = stream_mismatch(&sys, base.path(), &aos);
 
-        assert!(tail.contains("rolled back"), "{tail}");
+        assert!(err.contains("rolled back"), "{err}");
         assert!(rolled.exists(), "the rollback action did not run");
         assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
         let rec = recorded_outcome(base.path());
@@ -8010,33 +8384,279 @@ PRETTY_NAME="Avocado Linux 2024.1"
     }
 
     #[test]
-    fn stream_mismatch_sdboot_failed_rollback_rejects_the_marker() {
+    fn stream_mismatch_over_an_activated_marker_with_a_failed_rollback_rejects_it() {
+        let sys = booted_slot_a();
         let base = TempDir::new().unwrap();
+        // Boot entries now wait for the whole-body check, so the in-process
+        // rollback is for the slot an earlier apply already activated.
+        plant_activated_marker(base.path());
         let failing = serde_json::json!([{ "type": "command", "command": ["false"] }]);
-        let pending = rejectable(base.path(), failing);
+        let aos = boot_file_bundle("sdboot-ab", failing);
 
-        let tail = reject_unauthenticated_slot(&pending, base.path());
+        let err = stream_mismatch(&sys, base.path(), &aos);
 
-        assert!(tail.contains("the next boot will roll back"), "{tail}");
+        assert!(err.contains("the next boot will roll back"), "{err}");
         assert_eq!(mismatch_marker_phase(base.path()), Phase::Rejected);
+        let rec = recorded_outcome(base.path());
+        assert_eq!(rec.outcome, crate::outcome::Outcome::RollbackFailed);
+        let reason = rec.reason.unwrap();
+        assert!(
+            reason.starts_with("stream digest mismatch; rollback failed: "),
+            "{reason}"
+        );
         assert_eq!(
-            recorded_outcome(base.path()).outcome,
-            crate::outcome::Outcome::RollbackFailed
+            marker_reject_reason(base.path()).as_deref(),
+            Some("stream digest mismatch")
+        );
+    }
+
+    fn marker_reject_reason(base: &Path) -> Option<String> {
+        match load_pending_update_from(&base.join(PENDING_UPDATE_FILENAME)) {
+            PendingLoad::Present(p) => p.reject_reason,
+            _ => panic!("marker missing"),
+        }
+    }
+
+    #[test]
+    fn a_rejected_marker_carries_the_real_cause_of_a_refusal_that_was_not_a_digest_mismatch() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        // Boot entries now wait for the whole-body check, so the in-process
+        // rollback is for the slot an earlier apply already activated.
+        plant_activated_marker(base.path());
+        let bad = "00".repeat(32);
+        let failing = serde_json::json!([{ "type": "command", "command": ["false"] }]);
+        let aos = ordered_bundle(
+            "uboot-ab",
+            &[
+                ("boot", BOOT_FILE, b"uki", None),
+                ("root", "APP_b", b"new os", Some(&bad)),
+            ],
+            failing,
+        );
+
+        with_fs_root(|_| stream_bundle(&sys, base.path(), &aos, &expectation_of(&aos)))
+            .unwrap_err();
+
+        assert_eq!(mismatch_marker_phase(base.path()), Phase::Rejected);
+        let reason = marker_reject_reason(base.path()).unwrap_or_default();
+        assert!(
+            reason.starts_with("stream refused after an activating write: "),
+            "{reason}"
         );
     }
 
     #[test]
-    fn stream_mismatch_sdboot_without_rollback_actions_keeps_a_rejected_marker() {
+    fn a_marker_without_a_reject_reason_still_parses_and_one_with_it_round_trips() {
+        let legacy: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        assert_eq!(legacy.reject_reason, None);
+        let mut m = legacy;
+        m.reject_reason = Some("why".to_string());
+        let back: PendingUpdate =
+            serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.reject_reason.as_deref(), Some("why"));
+        let plain = serde_json::to_string(&PendingUpdate {
+            reject_reason: None,
+            ..back
+        })
+        .unwrap();
+        assert!(!plain.contains("reject_reason"), "{plain}");
+    }
+
+    #[test]
+    fn stream_mismatch_over_an_activated_marker_without_rollback_actions_keeps_it_rejected() {
+        let sys = booted_slot_a();
         let base = TempDir::new().unwrap();
-        let pending = rejectable(base.path(), serde_json::json!([]));
+        // Boot entries now wait for the whole-body check, so the in-process
+        // rollback is for the slot an earlier apply already activated.
+        plant_activated_marker(base.path());
+        let aos = boot_file_bundle("sdboot-ab", serde_json::json!([]));
 
-        let tail = reject_unauthenticated_slot(&pending, base.path());
+        let err = stream_mismatch(&sys, base.path(), &aos);
 
-        assert!(tail.contains("no rollback actions"), "{tail}");
+        assert!(err.contains("no rollback actions"), "{err}");
         assert_eq!(mismatch_marker_phase(base.path()), Phase::Rejected);
         assert_eq!(
             recorded_outcome(base.path()).outcome,
             crate::outcome::Outcome::FailedNoRollback
+        );
+    }
+
+    #[test]
+    fn stream_mismatch_with_a_boot_file_writes_no_entry_and_runs_no_rollback_whatever_the_strategy()
+    {
+        // The boot entry waits for the whole-body check under any strategy
+        // name, so a refused stream activated nothing and has nothing to undo.
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let rolled = base.path().join("rolled");
+        let aos = boot_file_bundle("uboot-ab", plant(&rolled));
+        let mut tampered = aos.clone();
+        tampered.push(0);
+
+        let (err, written) = with_fs_root(|root| {
+            let err = stream_bundle(&sys, base.path(), &tampered, &expectation_of(&aos))
+                .unwrap_err()
+                .to_string();
+            (err, root.join("EFI/Linux/avocado-b.efi").exists())
+        });
+
+        assert!(err.contains("length differs"), "{err}");
+        assert!(!written, "the boot entry was written before the check");
+        assert!(!rolled.exists(), "a rollback action ran");
+        assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
+    }
+
+    #[test]
+    fn stream_mismatch_sdboot_with_only_raw_targets_drops_the_marker_and_runs_no_rollback() {
+        // Nothing activated: the activate actions never ran and no boot file
+        // was written, so there is nothing to undo and nothing to record.
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let canary = base.path().join("canary");
+        let rolled = base.path().join("rolled");
+        let aos =
+            streaming_slot_b_bundle_with_rollback("sdboot-ab", plant(&canary), plant(&rolled));
+
+        let err = stream_mismatch(&sys, base.path(), &aos);
+
+        assert!(err.contains("length differs"), "{err}");
+        assert!(!rolled.exists(), "a rollback action ran");
+        assert!(!canary.exists(), "an activate action ran");
+        assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
+        assert!(!crate::outcome::outcome_path(base.path()).exists());
+    }
+
+    #[test]
+    fn stream_a_bad_artifact_after_a_spooled_boot_file_writes_no_entry_and_runs_no_rollback() {
+        // A tampered stream: the boot file first (valid), then a rootfs whose
+        // bytes do not match the signed hash. The boot entry was only spooled,
+        // so the slot never became bootable and nothing is rolled back.
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let rolled = base.path().join("rolled");
+        let bad = "00".repeat(32);
+        let aos = ordered_bundle(
+            "uboot-ab",
+            &[
+                ("boot", BOOT_FILE, b"uki", None),
+                ("root", "APP_b", b"new os", Some(&bad)),
+            ],
+            plant(&rolled),
+        );
+
+        let (err, written) = with_fs_root(|root| {
+            let err = stream_bundle(&sys, base.path(), &aos, &expectation_of(&aos))
+                .unwrap_err()
+                .to_string();
+            (err, root.join("EFI/Linux/avocado-b.efi").exists())
+        });
+
+        assert!(!err.contains("rolled back"), "{err}");
+        assert!(!written, "the boot entry was written");
+        assert!(!rolled.exists(), "a rollback action ran");
+        assert_eq!(mismatch_marker_phase(base.path()), Phase::Writing);
+    }
+
+    #[test]
+    fn stream_a_failed_boot_file_write_rolls_back_because_the_marker_was_promoted_first() {
+        // No scratch root: the boot-file write itself fails. The marker said
+        // activated when the write began, so the in-process rollback runs.
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let rolled = base.path().join("rolled");
+        let aos = boot_file_bundle("uboot-ab", plant(&rolled));
+
+        let (err, phases) = observing_the_marker_at_fs_writes(base.path(), || {
+            stream_bundle(&sys, base.path(), &aos, &expectation_of(&aos))
+                .unwrap_err()
+                .to_string()
+        });
+
+        assert_eq!(phases, vec![Some(Phase::Activated)], "{err}");
+        assert!(rolled.exists(), "the rollback action did not run: {err}");
+        assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
+        assert_eq!(
+            recorded_outcome(base.path()).outcome,
+            crate::outcome::Outcome::RolledBack
+        );
+    }
+
+    /// Run `f` while every `file:` write records the phase of `base`'s marker
+    /// as the write starts; returns `f`'s result and those phases.
+    fn observing_the_marker_at_fs_writes<T>(
+        base: &Path,
+        f: impl FnOnce() -> T,
+    ) -> (T, Vec<Option<Phase>>) {
+        OBSERVED_MARKER.with(|m| *m.borrow_mut() = Some(base.join(PENDING_UPDATE_FILENAME)));
+        PHASES_AT_FS_WRITE.with(|p| p.borrow_mut().clear());
+        let out = f();
+        OBSERVED_MARKER.with(|m| *m.borrow_mut() = None);
+        let phases = PHASES_AT_FS_WRITE.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        (out, phases)
+    }
+
+    #[test]
+    fn stream_boot_entry_is_written_while_the_marker_already_says_activated() {
+        // A power cut right after the rename must leave a marker the next
+        // boot rolls back from, never one it reads as an interrupted write.
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        let aos = boot_file_bundle("uboot-ab", serde_json::json!([]));
+
+        let (applied, phases) = observing_the_marker_at_fs_writes(base.path(), || {
+            with_fs_root(|_| stream_bundle(&sys, base.path(), &aos, &expectation_of(&aos)))
+        });
+
+        assert!(applied.unwrap());
+        assert_eq!(phases, vec![Some(Phase::Activated)]);
+    }
+
+    #[test]
+    fn staged_a_failed_boot_file_write_leaves_the_marker_activated() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(
+            &aos_path,
+            boot_file_bundle("uboot-ab", serde_json::json!([])),
+        )
+        .unwrap();
+        let base = tmp.path().join("base");
+
+        let result = apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            &base,
+            false,
+            None,
+            &ApplyOptions::default(),
+        );
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(mismatch_marker_phase(&base), Phase::Activated);
+    }
+
+    #[test]
+    fn stream_mismatch_rolled_back_with_a_marker_that_cannot_be_removed_keeps_it_rejected() {
+        let sys = booted_slot_a();
+        let base = TempDir::new().unwrap();
+        // Boot entries now wait for the whole-body check, so the in-process
+        // rollback is for the slot an earlier apply already activated.
+        plant_activated_marker(base.path());
+        let rolled = base.path().join("rolled");
+        let aos = boot_file_bundle("uboot-ab", plant(&rolled));
+
+        FAIL_MARKER_CLEAR.with(|f| f.set(true));
+        let err = stream_mismatch(&sys, base.path(), &aos);
+        FAIL_MARKER_CLEAR.with(|f| f.set(false));
+
+        assert!(rolled.exists());
+        assert!(err.contains("could not be removed"), "{err}");
+        assert_eq!(mismatch_marker_phase(base.path()), Phase::Rejected);
+        assert_eq!(
+            recorded_outcome(base.path()).outcome,
+            crate::outcome::Outcome::RolledBack
         );
     }
 
@@ -8061,6 +8681,208 @@ PRETTY_NAME="Avocado Linux 2024.1"
         );
         assert!(!canary.exists(), "an activate action ran");
         assert!(!base.path().join(PENDING_UPDATE_FILENAME).exists());
+    }
+
+    /// A marker an earlier apply left in phase `activated`: the boot pointer
+    /// may already name slot b.
+    fn plant_activated_marker(base: &Path) {
+        fs::create_dir_all(base).unwrap();
+        fs::write(
+            base.join(PENDING_UPDATE_FILENAME),
+            r#"{"os_build_id":"earlier","verify":null,"rollback":null,"previous_slot":"a","new_slot":"b","format_version":2,"phase":"activated"}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn apply_over_an_activated_marker_staged_keeps_the_phase_activated() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("base");
+        plant_activated_marker(&base);
+        let bad = "00".repeat(32);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(
+            &aos_path,
+            ordered_bundle(
+                "uboot-ab",
+                &[("root", "APP_b", b"new os", Some(&bad))],
+                serde_json::json!([]),
+            ),
+        )
+        .unwrap();
+
+        let result = apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            &base,
+            false,
+            None,
+            &ApplyOptions::default(),
+        );
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(mismatch_marker_phase(&base), Phase::Activated);
+    }
+
+    #[test]
+    fn apply_over_an_activated_marker_streamed_never_drops_to_writing() {
+        // The overwritten slot may be the one the loader boots next, so a
+        // failure part way must not leave a marker that reads as interrupted.
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("base");
+        plant_activated_marker(&base);
+        let bad = "00".repeat(32);
+        let aos = ordered_bundle(
+            "uboot-ab",
+            &[("root", "APP_b", b"new os", Some(&bad))],
+            serde_json::json!([]),
+        );
+
+        let result = stream_bundle(&sys, &base, &aos, &expectation_of(&aos));
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(mismatch_marker_phase(&base), Phase::Rejected);
+    }
+
+    fn marker_update_id(base: &Path) -> Option<String> {
+        match load_pending_update_from(&base.join(PENDING_UPDATE_FILENAME)) {
+            PendingLoad::Present(p) => p.update_id,
+            _ => panic!("marker missing"),
+        }
+    }
+
+    #[test]
+    fn apply_writes_a_fresh_update_id_into_each_marker_on_both_paths() {
+        let sys = booted_slot_a();
+        let aos = streaming_slot_b_bundle("uboot-ab", serde_json::json!([]));
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        assert!(stream_bundle(&sys, first.path(), &aos, &expectation_of(&aos)).unwrap());
+        assert!(stream_bundle(&sys, second.path(), &aos, &expectation_of(&aos)).unwrap());
+        let tmp = TempDir::new().unwrap();
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+        let staged = tmp.path().join("staged");
+        apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            &staged,
+            false,
+            None,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+
+        let ids = [first.path(), second.path(), staged.as_path()].map(marker_update_id);
+        assert!(ids.iter().all(Option::is_some), "{ids:?}");
+        assert!(
+            ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
+            "{ids:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_apply_over_a_kept_activated_marker_writes_a_new_update_id_on_both_paths() {
+        // The second apply keeps the first one's activated phase; it must not
+        // keep its id, or the first update's outcome would match the second.
+        let sys = booted_slot_a();
+        let aos = streaming_slot_b_bundle("uboot-ab", serde_json::json!([]));
+        let tmp = TempDir::new().unwrap();
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+        let staged = tmp.path().join("staged");
+        let apply_staged = || {
+            apply_os_update_in(
+                &sys.host(),
+                &aos_path,
+                &staged,
+                false,
+                None,
+                &ApplyOptions::default(),
+            )
+            .unwrap()
+        };
+        apply_staged();
+        let first = marker_update_id(&staged);
+        apply_staged();
+        assert_eq!(mismatch_marker_phase(&staged), Phase::Activated);
+        assert!(
+            first.is_some() && marker_update_id(&staged) != first,
+            "{first:?}"
+        );
+
+        let streamed = tmp.path().join("streamed");
+        fs::create_dir(&streamed).unwrap();
+        assert!(stream_bundle(&sys, &streamed, &aos, &expectation_of(&aos)).unwrap());
+        let first = marker_update_id(&streamed);
+        assert!(stream_bundle(&sys, &streamed, &aos, &expectation_of(&aos)).unwrap());
+        assert!(
+            first.is_some() && marker_update_id(&streamed) != first,
+            "{first:?}"
+        );
+    }
+
+    /// A marker an older avocadoctl wrote: no phase, no id.
+    fn plant_legacy_marker(base: &Path) {
+        fs::create_dir_all(base).unwrap();
+        fs::write(
+            base.join(PENDING_UPDATE_FILENAME),
+            r#"{"os_build_id":"earlier","verify":null,"rollback":null,"previous_slot":"a"}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_failed_apply_over_a_legacy_marker_keeps_the_slot_treated_as_activated() {
+        // A phase-less marker reads as activated: its slot may be the one that
+        // boots next, so a failed overwrite must not read as interrupted.
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let bad = "00".repeat(32);
+        let aos = ordered_bundle(
+            "uboot-ab",
+            &[("root", "APP_b", b"new os", Some(&bad))],
+            serde_json::json!([]),
+        );
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+
+        let staged = tmp.path().join("staged");
+        plant_legacy_marker(&staged);
+        let result = apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            &staged,
+            false,
+            None,
+            &ApplyOptions::default(),
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(mismatch_marker_phase(&staged), Phase::Activated);
+
+        let streamed = tmp.path().join("streamed");
+        plant_legacy_marker(&streamed);
+        assert!(stream_bundle(&sys, &streamed, &aos, &expectation_of(&aos)).is_err());
+        assert_eq!(mismatch_marker_phase(&streamed), Phase::Rejected);
+    }
+
+    #[test]
+    fn apply_over_a_legacy_marker_with_no_phase_is_not_refused() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("base");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join(PENDING_UPDATE_FILENAME),
+            r#"{"os_build_id":"earlier","verify":null,"rollback":null,"previous_slot":"a"}"#,
+        )
+        .unwrap();
+        let aos = streaming_slot_b_bundle("uboot-ab", serde_json::json!([]));
+
+        assert!(stream_bundle(&sys, &base, &aos, &expectation_of(&aos)).unwrap());
+        assert_eq!(mismatch_marker_phase(&base), Phase::Activated);
     }
 
     #[test]
@@ -8576,17 +9398,86 @@ PRETTY_NAME="Avocado Linux 2024.1"
         for good in [30, 3600] {
             let mut h = health_ok();
             h.deadline_seconds = good;
+            h.settle_seconds = 0;
             assert!(validate_health(&h).is_ok(), "{good}");
         }
     }
 
     #[test]
-    fn health_config_settle_must_be_below_deadline() {
+    fn health_config_settle_must_leave_30_seconds_before_the_deadline() {
         let mut h = health_ok();
-        h.settle_seconds = h.deadline_seconds;
-        assert!(health_err(&h).contains("settle_seconds"));
-        h.settle_seconds = h.deadline_seconds - 1;
+        h.deadline_seconds = 300;
+        h.settle_seconds = 271;
+        let err = health_err(&h);
+        assert!(
+            err.contains("settle_seconds")
+                && err.contains("deadline_seconds")
+                && err.contains("30"),
+            "{err}"
+        );
+        h.settle_seconds = 270;
         assert!(validate_health(&h).is_ok());
+    }
+
+    #[test]
+    fn health_config_more_than_16_units_is_refused_naming_the_key() {
+        let mut h = health_ok();
+        h.units = vec!["a.service".to_string(); 16];
+        assert!(validate_health(&h).is_ok());
+        h.units.push("a.service".to_string());
+        let err = health_err(&h);
+        assert!(err.contains("units") && err.contains("16"), "{err}");
+    }
+
+    /// The unit-name table stone tests too: both validators apply one rule.
+    const UNIT_NAMES_OK: &[&str] = &[
+        "a.service",
+        "getty@tty1.service",
+        "getty@tty1",
+        r"dev-disk-by\x2dlabel-data.device",
+        "-.mount",
+        "sys-fs:x_y.mount",
+    ];
+    const UNIT_NAMES_REFUSED: &[&str] = &[
+        "",
+        "getty@.service",
+        "getty@.socket",
+        "getty@",
+        "a/b.service",
+        "a b.service",
+        "a\tb.service",
+        "a+b.service",
+        "x;y",
+        "\u{e9}.service",
+        "@tty1.service",
+        "@",
+    ];
+
+    #[test]
+    fn health_config_unit_name_longer_than_255_characters_is_refused_naming_it() {
+        let longest = format!("{}.service", "a".repeat(255 - ".service".len()));
+        let mut h = health_ok();
+        h.units = vec![longest];
+        assert!(validate_health(&h).is_ok());
+        let too_long = format!("{}.service", "a".repeat(256 - ".service".len()));
+        h.units = vec![too_long.clone()];
+        let err = health_err(&h);
+        assert!(err.contains("units[0]") && err.contains(&too_long), "{err}");
+    }
+
+    #[test]
+    fn health_config_unit_name_table_matches_stone() {
+        for ok in UNIT_NAMES_OK {
+            let mut h = health_ok();
+            h.units = vec![ok.to_string()];
+            assert!(validate_health(&h).is_ok(), "{ok:?} refused");
+        }
+        for bad in UNIT_NAMES_REFUSED {
+            let mut h = health_ok();
+            h.units = vec!["fine.service".to_string(), bad.to_string()];
+            let err = health_err(&h);
+            assert!(err.contains("units[1]"), "{bad:?}: {err}");
+        }
     }
 
     #[test]
@@ -8609,6 +9500,29 @@ PRETTY_NAME="Avocado Linux 2024.1"
             let err = health_err(&h);
             assert!(err.contains("units[1]"), "{bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn health_config_template_unit_without_an_instance_is_refused() {
+        let mut h = health_ok();
+        h.units = vec!["getty@.service".to_string()];
+        let err = health_err(&h);
+        assert!(
+            err.contains("units[0]") && err.contains("instance"),
+            "{err}"
+        );
+        h.units = vec!["getty@tty1.service".to_string()];
+        assert!(validate_health(&h).is_ok());
+    }
+
+    #[test]
+    fn health_config_more_than_16_commands_is_refused_naming_the_key() {
+        let mut h = health_ok();
+        h.commands = vec![vec!["/usr/bin/true".to_string()]; 16];
+        assert!(validate_health(&h).is_ok());
+        h.commands.push(vec!["/usr/bin/true".to_string()]);
+        let err = health_err(&h);
+        assert!(err.contains("commands") && err.contains("16"), "{err}");
     }
 
     #[test]

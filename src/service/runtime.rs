@@ -645,3 +645,54 @@ mod initramfs_change_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod apply_options_tests {
+    use super::*;
+
+    /// A base dir with one staged, inactive runtime whose OS bundle this host
+    /// is not running and whose bundle image is not a real bundle, so
+    /// activating it reaches the OS apply, which fails.
+    fn staged_runtime_needing_an_os_change() -> (tempfile::TempDir, Config) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = tmp.path().join("runtimes").join("rt-needs-os");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::write(
+            rt.join("manifest.json"),
+            r#"{"manifest_version":1,"id":"rt-needs-os","runtime":{"name":"dev","version":"1"},
+                "built_at":"2026-01-01T00:00:00Z","extensions":[],
+                "os_bundle":{"image_id":"osimg","sha256":"00","os_build_id":"not-the-running-os"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join(IMAGES_DIR_NAME)).unwrap();
+        std::fs::write(
+            tmp.path().join(IMAGES_DIR_NAME).join("osimg.raw"),
+            b"not a real bundle",
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.avocado.runtimes_dir = Some(tmp.path().to_string_lossy().into_owned());
+        config.avocado.update.verify_written = false;
+        (tmp, config)
+    }
+
+    // The base comes from the config only while no other test has
+    // AVOCADO_BASE_DIR set, so these hold the shared env lock.
+    #[test]
+    fn verify_written_false_reaches_the_os_apply_of_activate_runtime() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (_tmp, config) = staged_runtime_needing_an_os_change();
+        assert!(activate_runtime("rt-needs-os", &config).is_err());
+        let options = crate::os_update::last_apply_options().expect("OS apply not reached");
+        assert!(!options.verify_written);
+    }
+
+    #[test]
+    fn verify_written_false_reaches_the_os_apply_of_activate_runtime_streaming() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (_tmp, config) = staged_runtime_needing_an_os_change();
+        assert!(activate_runtime_streaming("rt-needs-os", &config).is_err());
+        let options = crate::os_update::last_apply_options().expect("OS apply not reached");
+        assert!(!options.verify_written);
+    }
+}
