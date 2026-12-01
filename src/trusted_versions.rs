@@ -19,6 +19,10 @@ pub struct TrustedVersions {
     pub targets: Option<u64>,
     #[serde(default)]
     pub last_update_unix: Option<u64>,
+    /// sha256 of the `root.json` the versions above were accepted under. A
+    /// different root (a rotation) starts a new baseline.
+    #[serde(default)]
+    pub root_sha256: Option<String>,
 }
 
 #[derive(Debug)]
@@ -89,6 +93,7 @@ mod tests {
             snapshot: Some(5),
             targets: Some(3),
             last_update_unix: Some(1_700_000_000),
+            root_sha256: Some("ab".repeat(32)),
         }
     }
 
