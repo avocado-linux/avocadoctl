@@ -1,13 +1,89 @@
 use crate::config::Config;
-use crate::outcome::{self, Loaded};
+use crate::health_gate::{self, CommandOutcome, GateHost, HealthHost, SystemHealthHost};
+use crate::os_update::{self, PendingLoad, PendingUpdate};
+use crate::outcome::{self, Loaded, OutcomeRecord};
 use crate::output::OutputManager;
+use crate::reboot::{reboot_via, SystemReboot};
 use clap::{ArgMatches, Command};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub fn create_command() -> Command {
     Command::new("update")
         .about("Inspect OS update state")
         .subcommand(Command::new("status").about("Show the outcome of the last OS update"))
+        .subcommand(
+            Command::new("health-check").about(
+                "Evaluate the health gate of an OS update in its trial and commit or roll back",
+            ),
+        )
+}
+
+/// The gate over the real machine: the marker lives under the configured base
+/// directory, never the process-wide default, so the base is carried here.
+struct SystemGateHost {
+    health: SystemHealthHost,
+    marker: PathBuf,
+    base: PathBuf,
+}
+
+impl SystemGateHost {
+    fn new(base: &Path) -> Self {
+        Self {
+            health: SystemHealthHost::new(),
+            marker: os_update::pending_update_path_in(base),
+            base: base.to_path_buf(),
+        }
+    }
+}
+
+impl HealthHost for SystemGateHost {
+    fn unit_state(&self, unit: &str) -> String {
+        self.health.unit_state(unit)
+    }
+    fn run_command(&self, argv: &[String], limit: Duration) -> CommandOutcome {
+        self.health.run_command(argv, limit)
+    }
+    fn has_default_route(&self) -> bool {
+        self.health.has_default_route()
+    }
+    fn sleep(&self, duration: Duration) {
+        self.health.sleep(duration)
+    }
+    fn elapsed(&self) -> Duration {
+        self.health.elapsed()
+    }
+}
+
+impl GateHost for SystemGateHost {
+    fn in_initrd(&self) -> bool {
+        Path::new("/etc/initrd-release").exists()
+    }
+    fn load_marker(&self) -> PendingLoad {
+        os_update::load_pending_update_from(&self.marker)
+    }
+    fn commit(&self, marker: &PendingUpdate) -> Result<(), String> {
+        os_update::commit_os_update(marker, true).map_err(|e| e.to_string())
+    }
+    fn rollback(&self, marker: &PendingUpdate) -> Result<bool, String> {
+        os_update::run_rollback_actions(marker, true).map_err(|e| e.to_string())
+    }
+    fn record(&self, record: OutcomeRecord) {
+        if let Err(e) = outcome::save(&outcome::outcome_path(&self.base), &record) {
+            eprintln!("warning: could not record the update outcome: {e}");
+        }
+    }
+    fn clear_marker(&self) {
+        if let Err(e) = os_update::clear_pending_update_at(&self.marker) {
+            eprintln!("warning: could not remove the pending-update marker: {e}");
+        }
+    }
+    fn reboot(&self) -> Result<(), String> {
+        if std::env::var("AVOCADO_TEST_MODE").is_ok() {
+            return Ok(());
+        }
+        reboot_via(&SystemReboot).map_err(|e| e.to_string())
+    }
 }
 
 /// Render the recorded outcome of the last update. A missing record is not an
@@ -59,6 +135,20 @@ pub fn handle_command(matches: &ArgMatches, config: &Config, output: &OutputMana
                     std::process::exit(1);
                 }
             }
+        }
+        Some(("health-check", _)) => {
+            let base = config.get_avocado_base_dir();
+            let exit = health_gate::run_gate(&SystemGateHost::new(Path::new(&base)));
+            if let health_gate::GateExit::Nothing(msg) = &exit {
+                // An unreadable marker also lands here; its message goes to
+                // stderr so the unit log shows it while the exit stays 0.
+                if msg.starts_with("no update pending") || msg.starts_with("update is not") {
+                    println!("{msg}");
+                } else {
+                    eprintln!("{msg}");
+                }
+            }
+            std::process::exit(exit.exit_code());
         }
         _ => {
             println!("Run 'avocadoctl update --help' for more information.");
