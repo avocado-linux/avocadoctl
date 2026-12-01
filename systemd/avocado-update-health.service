@@ -1,0 +1,12 @@
+[Unit]
+Description=Avocado OS update health gate
+ConditionPathExists=!/etc/initrd-release
+After=multi-user.target avocadoctl.socket
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1800
+ExecStart=/usr/bin/avocadoctl update health-check
+
+[Install]
+WantedBy=multi-user.target
