@@ -126,6 +126,12 @@ pub fn perform_update(
 
     let snapshot_url = format!("{url}/metadata/snapshot.json");
     let snapshot_raw = fetch_url(&snapshot_url, auth_token)?;
+    verify_metafile_entry(
+        "snapshot.json",
+        snapshot_raw.as_bytes(),
+        "timestamp.json",
+        timestamp.signed.meta.get("snapshot.json"),
+    )?;
     let snapshot: tough::schema::Signed<tough::schema::Snapshot> =
         parse_metadata("snapshot.json", &snapshot_raw)?;
     verify_signatures(
@@ -144,6 +150,12 @@ pub fn perform_update(
 
     let targets_url = format!("{url}/metadata/targets.json");
     let targets_raw = fetch_url(&targets_url, auth_token)?;
+    verify_metafile_entry(
+        "targets.json",
+        targets_raw.as_bytes(),
+        "snapshot.json",
+        snapshot.signed.meta.get("targets.json"),
+    )?;
     let targets: tough::schema::Signed<tough::schema::Targets> =
         parse_metadata("targets.json", &targets_raw)?;
     verify_signatures(
@@ -989,6 +1001,46 @@ fn sha256_file(path: &Path) -> Result<String, UpdateError> {
     Ok(hex_encode(&hasher.finalize()))
 }
 
+/// Check fetched metadata bytes against the parent role's `Metafile` entry for
+/// them. The entry must carry both a length and a sha256: an entry with only
+/// one leaves the link unauthenticated.
+fn verify_metafile_entry(
+    name: &str,
+    raw: &[u8],
+    parent_name: &str,
+    entry: Option<&tough::schema::Metafile>,
+) -> Result<(), UpdateError> {
+    let link_err = |detail: String| {
+        UpdateError::MetadataError(format!(
+            "{name} does not match its entry in {parent_name}: {detail}. \
+             The repository may have changed while it was being fetched; retry the update"
+        ))
+    };
+    let entry = entry.ok_or_else(|| link_err(format!("{parent_name} has no entry for {name}")))?;
+    let expected_len = entry
+        .length
+        .ok_or_else(|| link_err(format!("the {parent_name} entry for {name} has no length")))?;
+    let hashes = entry
+        .hashes
+        .as_ref()
+        .ok_or_else(|| link_err(format!("the {parent_name} entry for {name} has no sha256")))?;
+
+    let actual_len = raw.len() as u64;
+    if actual_len != expected_len {
+        return Err(link_err(format!(
+            "expected length {expected_len}, got {actual_len}"
+        )));
+    }
+    let expected_hash = hex_encode(hashes.sha256.as_ref());
+    let actual_hash = sha256_hex(raw);
+    if actual_hash != expected_hash {
+        return Err(link_err(format!(
+            "expected sha256 {expected_hash}, got {actual_hash}"
+        )));
+    }
+    Ok(())
+}
+
 /// Verify a delegation file's hash and length against the snapshot metadata.
 fn verify_delegation_hash(
     role_path: &str,
@@ -996,33 +1048,12 @@ fn verify_delegation_hash(
     snapshot: &tough::schema::Signed<tough::schema::Snapshot>,
 ) -> Result<(), UpdateError> {
     // The snapshot meta key uses the full path like "delegations/runtime-<uuid>.json"
-    let meta_entry = snapshot.signed.meta.get(role_path).ok_or_else(|| {
-        UpdateError::MetadataError(format!(
-            "Delegation '{role_path}' not found in snapshot.json meta"
-        ))
-    })?;
-
-    let actual_len = raw_json.len() as u64;
-    if let Some(expected_len) = meta_entry.length {
-        if actual_len != expected_len {
-            return Err(UpdateError::MetadataError(format!(
-                "Length mismatch for '{role_path}': snapshot says {expected_len}, got {actual_len}"
-            )));
-        }
-    }
-
-    let actual_hash = sha256_hex(raw_json.as_bytes());
-    let hashes = meta_entry.hashes.as_ref().ok_or_else(|| {
-        UpdateError::MetadataError(format!("No hashes in snapshot.json for '{role_path}'"))
-    })?;
-    let expected_hash = hex_encode(hashes.sha256.as_ref());
-    if actual_hash != expected_hash {
-        return Err(UpdateError::MetadataError(format!(
-            "Hash mismatch for '{role_path}': snapshot says {expected_hash}, got {actual_hash}"
-        )));
-    }
-
-    Ok(())
+    verify_metafile_entry(
+        role_path,
+        raw_json.as_bytes(),
+        "snapshot.json",
+        snapshot.signed.meta.get(role_path),
+    )
 }
 
 /// Verify signatures on a delegation file using the keys declared in the
@@ -2422,6 +2453,186 @@ mod tests {
         let role_path = format!("delegations/runtime-{uuid}.json");
         let tampered = del_json.replace("runtime", "TAMPERED");
         assert!(verify_delegation_hash(&role_path, &tampered, &snapshot).is_err());
+    }
+
+    // ---- Chain links: snapshot.json <- timestamp.json, targets.json <- snapshot.json ----
+
+    /// Edit the `signed` payload of a served role and re-sign it.
+    fn edit_signed(bytes: Vec<u8>, f: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+        let mut envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        f(&mut envelope["signed"]);
+        sign_json(&envelope["signed"], &test_keypair())
+            .0
+            .into_bytes()
+    }
+
+    fn chain_link_update(repo: &TestRepo) -> (Result<UpdateOutcome, UpdateError>, Vec<String>) {
+        let (url, seen) = serve_repo(repo.files());
+        let tmp = harness_base();
+        let result = perform_update(&url, tmp.path(), None, None, false, false, 0);
+        let paths = seen.lock().unwrap().clone();
+        (result, paths)
+    }
+
+    fn chain_link_message(result: Result<UpdateOutcome, UpdateError>) -> String {
+        match result {
+            Err(UpdateError::MetadataError(msg)) => msg,
+            other => panic!("expected MetadataError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chain_link_linked_chain_is_accepted() {
+        let (result, _) = chain_link_update(&TestRepo::new());
+        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+    }
+
+    #[test]
+    fn chain_link_snapshot_from_another_release_is_refused() {
+        let mut other = TestRepo::new();
+        other.set_role_version("snapshot", 7);
+        let mut repo = TestRepo::new();
+        repo.swap_with("metadata/snapshot.json", &other);
+        let want_actual = sha256_hex(&other.files()["metadata/snapshot.json"]);
+        let want_expected = sha256_hex(&repo.built_files()["metadata/snapshot.json"]);
+
+        let (result, paths) = chain_link_update(&repo);
+
+        let msg = chain_link_message(result);
+        assert!(msg.contains("snapshot.json"), "{msg}");
+        assert!(msg.contains("timestamp.json"), "{msg}");
+        assert!(msg.contains(&want_expected), "{msg}");
+        assert!(msg.contains(&want_actual), "{msg}");
+        assert!(msg.contains("retry"), "{msg}");
+        assert!(msg.contains("may have changed"), "{msg}");
+        assert!(!paths.contains(&"/metadata/targets.json".to_string()));
+    }
+
+    #[test]
+    fn chain_link_targets_from_another_repository_is_refused() {
+        let mut other = TestRepo::new();
+        other.set_role_version("targets", 9);
+        let mut repo = TestRepo::new();
+        repo.swap_with("metadata/targets.json", &other);
+        let want_actual = sha256_hex(&other.files()["metadata/targets.json"]);
+        let want_expected = sha256_hex(&repo.built_files()["metadata/targets.json"]);
+
+        let (result, paths) = chain_link_update(&repo);
+
+        let msg = chain_link_message(result);
+        assert!(msg.contains("targets.json"), "{msg}");
+        assert!(msg.contains("snapshot.json"), "{msg}");
+        assert!(msg.contains(&want_expected), "{msg}");
+        assert!(msg.contains(&want_actual), "{msg}");
+        assert!(msg.contains("retry"), "{msg}");
+        assert!(msg.contains("may have changed"), "{msg}");
+        assert!(!paths.iter().any(|p| p.contains("delegations/")));
+        assert!(!paths.contains(&"/targets/manifest.json".to_string()));
+    }
+
+    #[test]
+    fn chain_link_length_without_sha256_is_refused() {
+        let mut repo = TestRepo::new();
+        repo.tamper("metadata/timestamp.json", |b| {
+            edit_signed(b, |s| {
+                s["meta"]["snapshot.json"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("hashes");
+            })
+        });
+
+        let (result, paths) = chain_link_update(&repo);
+
+        let msg = chain_link_message(result);
+        assert!(msg.contains("snapshot.json"), "{msg}");
+        assert!(msg.contains("timestamp.json"), "{msg}");
+        assert!(msg.contains("sha256"), "{msg}");
+        assert!(!paths.contains(&"/metadata/targets.json".to_string()));
+    }
+
+    #[test]
+    fn chain_link_sha256_without_length_is_refused() {
+        let mut repo = TestRepo::new();
+        repo.tamper("metadata/timestamp.json", |b| {
+            edit_signed(b, |s| {
+                s["meta"]["snapshot.json"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("length");
+            })
+        });
+
+        let (result, paths) = chain_link_update(&repo);
+
+        let msg = chain_link_message(result);
+        assert!(msg.contains("snapshot.json"), "{msg}");
+        assert!(msg.contains("timestamp.json"), "{msg}");
+        assert!(msg.contains("length"), "{msg}");
+        assert!(!paths.contains(&"/metadata/targets.json".to_string()));
+    }
+
+    #[test]
+    fn chain_link_targets_entry_without_length_is_refused() {
+        let mut repo = TestRepo::new();
+        repo.tamper("metadata/snapshot.json", |b| {
+            edit_signed(b, |s| {
+                s["meta"]["targets.json"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("length");
+            })
+        });
+        // Re-link the timestamp to the edited snapshot so only the targets link is broken.
+        let snapshot = repo.files()["metadata/snapshot.json"].clone();
+        repo.overrides.insert(
+            "metadata/timestamp.json".to_string(),
+            make_timestamp_json(&snapshot, 1, "2030-01-01T00:00:00Z").into_bytes(),
+        );
+
+        let (result, paths) = chain_link_update(&repo);
+
+        let msg = chain_link_message(result);
+        assert!(msg.contains("targets.json"), "{msg}");
+        assert!(msg.contains("snapshot.json"), "{msg}");
+        assert!(msg.contains("length"), "{msg}");
+        assert!(!paths.iter().any(|p| p.contains("delegations/")));
+    }
+
+    #[test]
+    fn chain_link_missing_entry_is_refused() {
+        let mut repo = TestRepo::new();
+        repo.tamper("metadata/timestamp.json", |b| {
+            edit_signed(b, |s| {
+                s["meta"].as_object_mut().unwrap().remove("snapshot.json");
+            })
+        });
+
+        let (result, paths) = chain_link_update(&repo);
+
+        let msg = chain_link_message(result);
+        assert!(msg.contains("snapshot.json"), "{msg}");
+        assert!(msg.contains("timestamp.json"), "{msg}");
+        assert!(!paths.contains(&"/metadata/targets.json".to_string()));
+    }
+
+    #[test]
+    fn chain_link_length_mismatch_reports_expected_and_actual() {
+        let mut repo = TestRepo::new();
+        let real = repo.built_files()["metadata/snapshot.json"].len();
+        repo.tamper("metadata/timestamp.json", |b| {
+            edit_signed(b, |s| {
+                s["meta"]["snapshot.json"]["length"] = (real as u64 + 5).into();
+            })
+        });
+
+        let (result, _) = chain_link_update(&repo);
+
+        let msg = chain_link_message(result);
+        assert!(msg.contains(&(real + 5).to_string()), "{msg}");
+        assert!(msg.contains(&real.to_string()), "{msg}");
+        assert!(msg.contains("retry"), "{msg}");
+        assert!(msg.contains("may have changed"), "{msg}");
     }
 
     #[test]
