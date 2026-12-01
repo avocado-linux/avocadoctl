@@ -12,6 +12,29 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ### Added
 
+- **OS update health gate and outcome record.** A bundle whose `update` section
+  carries `health` (units, commands, a default-route check, a settle delay and
+  a deadline) is no longer committed at the first merge. The boot pass moves
+  the pending-update marker to a `trial` phase and the new
+  `avocado-update-health.service` runs `avocadoctl update health-check`, which
+  commits when every condition holds at the same check and rolls back and
+  reboots when the deadline passes. The unit ships in `systemd/`; the image
+  recipe must install, list and enable it, and an image that does not falls
+  back to the old commit. The marker gains `phase` (`writing`, `activated`,
+  `trial`, `rejected`); every new field is optional, so an older `avocadoctl`
+  still reads it. Every terminal decision is recorded in
+  `last-update-outcome.json` and printed by `avocadoctl update status`
+  (`verified`, `commit_failed`, `rolled_back`, `rollback_failed`,
+  `interrupted`, `failed_no_rollback`). While a trial is running, applying
+  another OS update is refused, and garbage collection keeps the runtime a
+  rollback returns to. The first update to a gated `avocadoctl` is ungated,
+  because the older `avocadoctl` applying it drops `health`. A Jetson manifest
+  must not add `health` until `nvbootctrl verify` is out of the BSP `on_merge`
+  entries and in a `commit` action. See `docs/features/update-health-gate.md`.
+- **`verify_written` update setting.** Under `[avocado.update]`, default
+  `true`. Every slot write is flushed and read back, and compared with the
+  artifact's sha256, before the slot is activated. It costs one extra read of
+  every artifact; set it to `false` to skip it.
 - **`expiry` and `versions` update settings.** Both live under `[avocado.update]`
   and default to `warn`, so an existing device keeps updating. `expiry` takes
   `enforce-timestamp` (refuse an expired `timestamp.json`; an expired
