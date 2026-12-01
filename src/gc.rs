@@ -17,7 +17,8 @@ pub struct GcResult {
 /// Run garbage collection: remove old runtimes and unreferenced images.
 ///
 /// Keeps at most `retention` runtimes. The active runtime and any runtime
-/// referenced by `pending-update.json` are always kept regardless of the limit.
+/// referenced by `pending-update.json` (the pending one and the previous one a
+/// rollback returns to) are always kept regardless of the limit.
 pub fn collect_garbage(base_dir: &Path, retention: u32) -> Result<GcResult, StagingError> {
     // Same lock as `update::perform_update`. Between an update installing its
     // images and writing the runtime manifest, those images are referenced by
@@ -58,6 +59,10 @@ pub fn collect_garbage(base_dir: &Path, retention: u32) -> Result<GcResult, Stag
     if let Some(pending) = crate::os_update::read_pending_update_from(&pending_path) {
         if let Some(ref rt_id) = pending.runtime_id {
             protected.insert(rt_id.clone());
+        }
+        // The runtime a rollback returns to.
+        if let Some(prev) = pending.previous_runtime_id {
+            protected.insert(prev);
         }
     }
 
@@ -377,6 +382,42 @@ mod tests {
         assert!(tmp.path().join("runtimes/rt-3").exists());
         assert!(tmp.path().join("runtimes/rt-1").exists()); // Protected
         assert!(!tmp.path().join("runtimes/rt-2").exists());
+    }
+
+    #[test]
+    fn test_gc_protects_previous_runtime_of_a_pending_update() {
+        let tmp = TempDir::new().unwrap();
+        for (id, at) in [
+            ("rt-1", "2026-01-01T00:00:00Z"),
+            ("rt-2", "2026-01-02T00:00:00Z"),
+            ("rt-3", "2026-01-03T00:00:00Z"),
+            ("rt-4", "2026-01-04T00:00:00Z"),
+        ] {
+            write_manifest(tmp.path(), &make_manifest(id, at, &format!("img-{id}")));
+        }
+        // rt-4 is active and the pending one; only the marker names rt-1.
+        set_active(tmp.path(), "rt-4");
+        let pending = serde_json::json!({
+            "os_build_id": "test-os",
+            "verify": null,
+            "rollback": null,
+            "previous_slot": "a",
+            "runtime_id": "rt-4",
+            "previous_runtime_id": "rt-1"
+        });
+        fs::write(
+            tmp.path().join("pending-update.json"),
+            serde_json::to_string(&pending).unwrap(),
+        )
+        .unwrap();
+
+        let result = collect_garbage(tmp.path(), 1).unwrap();
+
+        assert!(tmp.path().join("runtimes/rt-1").exists(), "previous");
+        assert!(tmp.path().join("runtimes/rt-4").exists(), "pending");
+        assert_eq!(result.removed_runtimes.len(), 2, "{result:?}");
+        assert!(!tmp.path().join("runtimes/rt-2").exists());
+        assert!(!tmp.path().join("runtimes/rt-3").exists());
     }
 
     #[test]

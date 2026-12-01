@@ -682,6 +682,12 @@ pub fn set_pending_runtime_id(runtime_id: &str, base_dir: &Path) -> Result<(), O
     let mut pending: PendingUpdate = serde_json::from_str(&content).map_err(|e| {
         OsUpdateError::UpdateFailed(format!("Failed to parse pending-update marker: {e}"))
     })?;
+    // The runtime being left behind, which a rollback returns to: name it in
+    // the marker so garbage collection keeps it whatever the retention.
+    pending.previous_runtime_id = fs::read_link(base_dir.join("active"))
+        .ok()
+        .and_then(|target| target.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|id| id != runtime_id);
     pending.runtime_id = Some(runtime_id.to_string());
     // Through the same atomic writer as everything else: this runs AFTER the
     // boot slot has been flipped, so an in-place truncating write that fails
@@ -4404,6 +4410,40 @@ mod tests {
             !marker.with_extension("json.new").exists(),
             "the temp file was left behind"
         );
+    }
+
+    fn marker_without_runtime(base: &Path) {
+        let pending: PendingUpdate = serde_json::from_str(
+            r#"{"os_build_id":"os-2","verify":null,"rollback":null,"previous_slot":"a"}"#,
+        )
+        .unwrap();
+        write_pending_update(&pending, base).unwrap();
+    }
+
+    #[test]
+    fn previous_runtime_id_records_the_active_runtime() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("runtimes/rt-1")).unwrap();
+        std::os::unix::fs::symlink("runtimes/rt-1", tmp.path().join("active")).unwrap();
+        marker_without_runtime(tmp.path());
+
+        set_pending_runtime_id("rt-2", tmp.path()).unwrap();
+
+        let back = read_pending_update_from(&tmp.path().join(PENDING_UPDATE_FILENAME)).unwrap();
+        assert_eq!(back.runtime_id.as_deref(), Some("rt-2"));
+        assert_eq!(back.previous_runtime_id.as_deref(), Some("rt-1"));
+    }
+
+    #[test]
+    fn previous_runtime_id_stays_unset_without_an_active_runtime() {
+        let tmp = TempDir::new().unwrap();
+        marker_without_runtime(tmp.path());
+
+        set_pending_runtime_id("rt-2", tmp.path()).unwrap();
+
+        let back = read_pending_update_from(&tmp.path().join(PENDING_UPDATE_FILENAME)).unwrap();
+        assert_eq!(back.runtime_id.as_deref(), Some("rt-2"));
+        assert_eq!(back.previous_runtime_id, None);
     }
 
     #[test]
