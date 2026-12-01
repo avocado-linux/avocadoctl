@@ -52,9 +52,10 @@ Conditions, all optional but at least one required:
 A bundle outside these bounds is refused at apply time, so a mistaken value is
 a refused update and not a rolled-back good one.
 
-The shipped unit sets `TimeoutStartSec=1800`. A `deadline_seconds` above that
-is cut off by systemd before the gate decides, so keep the deadline, plus
-`settle_seconds`, below 1800.
+The gate enforces its own deadline. The shipped unit sets `TimeoutStartSec=7800`
+only as a backstop: it is above the longest run the bounds allow (a settle delay
+below 3600 seconds, a deadline of 3600 seconds and one 30 second command limit),
+so systemd never cuts off a gate that is still deciding.
 
 Exit status of `update health-check`: 0 when nothing was pending, the update is
 not in a trial, the gate verified, or the update was rolled back; 1 for

@@ -5,7 +5,7 @@ After=multi-user.target avocadoctl.socket
 
 [Service]
 Type=oneshot
-TimeoutStartSec=1800
+TimeoutStartSec=7800
 ExecStart=/usr/bin/avocadoctl update health-check
 
 [Install]
