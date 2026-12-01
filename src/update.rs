@@ -163,8 +163,12 @@ pub fn perform_update(
     // current clock, not a maximum, so one pass with a wrong clock heals on the
     // next update instead of switching the clock guard off for good.
     // Read quietly: an unreadable store was already reported when it was loaded.
+    // A store from another root is no baseline, so a rotated root's versions
+    // replace it rather than being held up by the old root's higher numbers.
     let prior = match crate::trusted_versions::load(&store) {
-        crate::trusted_versions::Loaded::Present(v) => Some(v),
+        crate::trusted_versions::Loaded::Present(v) if v.root_sha256 == accepted.root_sha256 => {
+            Some(v)
+        }
         _ => None,
     };
     let highest =
