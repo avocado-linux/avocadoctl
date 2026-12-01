@@ -1090,9 +1090,11 @@ fn verify_delegation_signatures<K: AsRef<[u8]>>(
     let canonical = extract_signed_canonical(raw_json)
         .map_err(|e| UpdateError::SignatureVerification(name.to_string(), e))?;
 
-    // Count each authorized key once: a repeated signature from one key must
-    // not satisfy a threshold above 1.
-    let mut valid_key_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Count each public key once. A key ID hashes the whole key object, so one
+    // public key listed twice with different extra fields has two valid IDs;
+    // counting IDs would let one signature, repeated under both, meet a
+    // threshold above 1.
+    let mut valid_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
 
     for sig in signatures {
         let sig_key_id = hex_encode(sig.keyid.as_ref());
@@ -1104,13 +1106,13 @@ fn verify_delegation_signatures<K: AsRef<[u8]>>(
         if let Some((_, pk)) = key_map.iter().find(|(id, _)| *id == sig_key_id) {
             if let Ok(signature) = ed25519_compact::Signature::from_slice(sig.sig.as_ref()) {
                 if pk.verify(canonical.as_bytes(), &signature).is_ok() {
-                    valid_key_ids.insert(sig_key_id);
+                    valid_keys.insert(pk.to_vec());
                 }
             }
         }
     }
 
-    let valid_count = valid_key_ids.len();
+    let valid_count = valid_keys.len();
     if valid_count < threshold {
         return Err(UpdateError::SignatureVerification(
             name.to_string(),
@@ -1178,9 +1180,11 @@ fn verify_signatures(
     let canonical = extract_signed_canonical(raw_json)
         .map_err(|e| UpdateError::SignatureVerification(name.to_string(), e))?;
 
-    // Count each authorized key once: a repeated signature from one key must
-    // not satisfy a threshold above 1.
-    let mut valid_key_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Count each public key once. A key ID hashes the whole key object, so one
+    // public key listed twice with different extra fields has two valid IDs;
+    // counting IDs would let one signature, repeated under both, meet a
+    // threshold above 1.
+    let mut valid_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
 
     for sig in signatures {
         let sig_key_id = hex_encode(sig.keyid.as_ref());
@@ -1192,13 +1196,13 @@ fn verify_signatures(
         if let Some((_, pk)) = trusted_keys.iter().find(|(id, _)| *id == sig_key_id) {
             if let Ok(signature) = ed25519_compact::Signature::from_slice(sig.sig.as_ref()) {
                 if pk.verify(canonical.as_bytes(), &signature).is_ok() {
-                    valid_key_ids.insert(sig_key_id);
+                    valid_keys.insert(pk.to_vec());
                 }
             }
         }
     }
 
-    let valid_count = valid_key_ids.len();
+    let valid_count = valid_keys.len();
     if valid_count < threshold {
         return Err(UpdateError::SignatureVerification(
             name.to_string(),
@@ -2894,6 +2898,109 @@ mod tests {
     fn distinct_key_single_key_meets_delegation_threshold_of_one() {
         let a = test_keypair();
         delegation_verdict(1, &[&a]).unwrap();
+    }
+
+    // ---- One public key under two key IDs ----
+
+    /// The same public key as two key objects: the plain one and one with an
+    /// extra field. A key ID hashes the whole object, so each gets its own
+    /// valid ID. Returns `(plain_id, plain_obj, alias_id, alias_obj)`.
+    fn aliased_key(
+        kp: &ed25519_compact::KeyPair,
+    ) -> (String, serde_json::Value, String, serde_json::Value) {
+        let (plain_id, pk_hex) = tuf_key_id(kp);
+        let plain = serde_json::json!({
+            "keytype": "ed25519", "keyval": { "public": &pk_hex }, "scheme": "ed25519"
+        });
+        let alias = serde_json::json!({
+            "keyid_hash_algorithms": ["sha256", "sha512"],
+            "keytype": "ed25519", "keyval": { "public": &pk_hex }, "scheme": "ed25519"
+        });
+        let alias_key: tough::schema::key::Key = serde_json::from_value(alias.clone()).unwrap();
+        let alias_id = hex_encode(alias_key.key_id().unwrap().as_ref());
+        assert_ne!(plain_id, alias_id);
+        (plain_id, plain, alias_id, alias)
+    }
+
+    /// `raw` with its first signature repeated under `alias_id`.
+    fn with_signature_under(raw: &str, alias_id: &str) -> String {
+        let mut env: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut copy = env["signatures"][0].clone();
+        copy["keyid"] = alias_id.into();
+        env["signatures"].as_array_mut().unwrap().push(copy);
+        serde_json::to_string(&env).unwrap()
+    }
+
+    #[test]
+    fn aliased_key_signature_does_not_meet_top_level_threshold() {
+        let a = test_keypair();
+        let (a_id, a_obj, alias_id, alias_obj) = aliased_key(&a);
+        let role = serde_json::json!({ "keyids": [&a_id, &alias_id], "threshold": 2 });
+        let root_signed = serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": "2030-01-01T00:00:00Z",
+            "keys": { &a_id: a_obj, &alias_id: alias_obj },
+            "roles": { "root": role, "snapshot": role, "targets": role, "timestamp": role },
+            "spec_version": "1.0.0",
+            "version": 1
+        });
+        let root: tough::schema::Signed<tough::schema::Root> =
+            serde_json::from_str(&envelope_signed_by(&root_signed, &[&a])).unwrap();
+        let trusted_keys = extract_trusted_keys(&root.signed).unwrap();
+
+        let raw = with_signature_under(&envelope_signed_by(&targets_payload(), &[&a]), &alias_id);
+        let parsed: tough::schema::Signed<tough::schema::Targets> =
+            serde_json::from_str(&raw).unwrap();
+        let msg = insufficient_message(verify_signatures(
+            "targets.json",
+            &raw,
+            &parsed.signatures,
+            &trusted_keys,
+            &root.signed,
+            &tough::schema::RoleType::Targets,
+        ));
+        assert_eq!(msg, "Insufficient valid signatures: got 1, need 2");
+    }
+
+    #[test]
+    fn aliased_key_signature_does_not_meet_delegation_threshold() {
+        let a = test_keypair();
+        let (a_id, a_obj, alias_id, alias_obj) = aliased_key(&a);
+        let parent_payload = serde_json::json!({
+            "_type": "targets",
+            "expires": "2030-01-01T00:00:00Z",
+            "spec_version": "1.0.0",
+            "targets": {},
+            "delegations": {
+                "keys": { &a_id: a_obj, &alias_id: alias_obj },
+                "roles": [{
+                    "name": "runtime-x",
+                    "keyids": [&a_id, &alias_id],
+                    "threshold": 2,
+                    "paths": ["*.raw"],
+                    "terminating": true
+                }]
+            },
+            "version": 1
+        });
+        let parent: tough::schema::Signed<tough::schema::Targets> =
+            serde_json::from_str(&envelope_signed_by(&parent_payload, &[&a])).unwrap();
+        let delegations = parent.signed.delegations.unwrap();
+        let role = &delegations.roles[0];
+
+        let raw = with_signature_under(&envelope_signed_by(&targets_payload(), &[&a]), &alias_id);
+        let del: tough::schema::Signed<tough::schema::Targets> =
+            serde_json::from_str(&raw).unwrap();
+        let msg = insufficient_message(verify_delegation_signatures(
+            "delegations/runtime-x.json",
+            &raw,
+            &del.signatures,
+            &delegations.keys,
+            &role.keyids,
+            role.threshold,
+        ));
+        assert_eq!(msg, "Insufficient valid signatures: got 1, need 2");
     }
 
     #[test]
