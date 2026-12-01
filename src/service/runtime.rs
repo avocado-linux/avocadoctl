@@ -189,7 +189,7 @@ pub fn activate_runtime_streaming(
         return Ok(None); // Already active, nothing to do
     }
 
-    if runtime_requires_os_change(matched, base_path)? {
+    if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         return Ok(Some(reboot_streaming(
             "OS change required. Rebooting to activate new OS...",
         )));
@@ -327,7 +327,7 @@ pub fn activate_runtime(id_prefix: &str, config: &Config) -> Result<Vec<String>,
         return Ok(Vec::new()); // Already active, nothing to do
     }
 
-    if runtime_requires_os_change(matched, base_path)? {
+    if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         println!("  OS change required. Rebooting to activate new OS...");
         let _ = std::process::Command::new("reboot").status();
         return Ok(vec![
@@ -381,6 +381,7 @@ pub fn inspect_runtime(
 fn runtime_requires_os_change(
     manifest: &RuntimeManifest,
     base_dir: &Path,
+    apply_options: &crate::os_update::ApplyOptions,
 ) -> Result<bool, AvocadoError> {
     let os_bundle = match &manifest.os_bundle {
         Some(b) => b,
@@ -437,11 +438,16 @@ fn runtime_requires_os_change(
     }
     println!("  Applying OS update from {}...", aos_path.display());
 
-    crate::os_update::apply_os_update(&aos_path, base_dir, false, Some(os_bundle)).map_err(
-        |e| AvocadoError::StagingFailed {
-            reason: format!("OS update failed: {e}"),
-        },
-    )?;
+    crate::os_update::apply_os_update_with(
+        &aos_path,
+        base_dir,
+        false,
+        Some(os_bundle),
+        apply_options,
+    )
+    .map_err(|e| AvocadoError::StagingFailed {
+        reason: format!("OS update failed: {e}"),
+    })?;
 
     // Mark the runtime as pending — it will be promoted to active on next boot
     // after the OS build ID is verified.
