@@ -4883,6 +4883,9 @@ mod tests {
 
     #[test]
     fn test_default_path_when_no_config_or_env() {
+        // Lock the mutex to prevent env var interference from other tests
+        let _guard = ENV_VAR_MUTEX.lock().unwrap();
+
         // Ensure no environment variable is set
         env::remove_var("AVOCADO_EXTENSIONS_PATH");
 
