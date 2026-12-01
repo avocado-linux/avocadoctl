@@ -1,0 +1,23 @@
+{
+  "signatures": [
+    {
+      "keyid": "31d9b83f2aad86ab33a10658a64b9d20c607201374f5a83e2f0a171c0d2f54bf",
+      "sig": "3c014e4dd5b36ef6f244af65cabf36c47d47133d6a1e96dc1d1447f71014e0ad4e5bbc000301723d3c3599b7a3c698f81855e5f52a877ba43a6880c1f9e6e501"
+    }
+  ],
+  "signed": {
+    "_delegation_name": "runtime-550e8400-e29b-41d4-a716-446655440000",
+    "_type": "targets",
+    "expires": "2031-11-29T12:00:00Z",
+    "spec_version": "1.0.0",
+    "targets": {
+      "manifest.json": {
+        "hashes": {
+          "sha256": "f491209fd3ae9d8d881479988cebf46a81504d20bb2e3967721650228d04e5c9"
+        },
+        "length": 163
+      }
+    },
+    "version": 1796040000
+  }
+}

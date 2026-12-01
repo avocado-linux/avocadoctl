@@ -4154,4 +4154,163 @@ mod tests {
             assert!(take_warnings().is_empty(), "{mode:?}");
         }
     }
+
+    // ---- Interop fixture: the real output of avocado-cli's publisher ----
+
+    const INTEROP_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/update-interop");
+
+    /// The fixture's generation time plus one day (see its README), inside the
+    /// validity of every role. Read from the committed file, so regenerating
+    /// the fixture moves the clock with it.
+    fn interop_clock() -> u64 {
+        fs::read_to_string(Path::new(INTEROP_DIR).join("clock.txt"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// Eight days after `interop_clock`, past the timestamp's expiry.
+    fn interop_clock_eight_days_later() -> u64 {
+        interop_clock() + 8 * 86_400
+    }
+
+    fn collect_fixture(
+        dir: &Path,
+        prefix: &str,
+        out: &mut std::collections::HashMap<String, Vec<u8>>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let key = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if entry.file_type().unwrap().is_dir() {
+                collect_fixture(&entry.path(), &key, out);
+            } else {
+                out.insert(key, fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+
+    /// The fixture as served files: everything except the trust anchor and the
+    /// README-documented clock and notes.
+    fn interop_files() -> std::collections::HashMap<String, Vec<u8>> {
+        let mut files = std::collections::HashMap::new();
+        collect_fixture(Path::new(INTEROP_DIR), "", &mut files);
+        for local in ["root.json", "clock.txt", "README.md"] {
+            files.remove(local);
+        }
+        files
+    }
+
+    /// A base holding the fixture's root.json, with its mtime set far before
+    /// the fixture clock so the clock-behind guard does not skip the expiry
+    /// check.
+    fn interop_base() -> tempfile::TempDir {
+        let tmp = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("metadata")).unwrap();
+        fs::copy(
+            Path::new(INTEROP_DIR).join("root.json"),
+            tmp.path().join("metadata").join("root.json"),
+        )
+        .unwrap();
+        set_root_mtime(tmp.path(), ROOT_MTIME);
+        tmp
+    }
+
+    fn interop_update(
+        files: std::collections::HashMap<String, Vec<u8>>,
+        base: &Path,
+        policy: &UpdatePolicy,
+    ) -> Result<UpdateOutcome, UpdateError> {
+        let (url, _seen) = serve_repo(files);
+        perform_update(&url, base, None, None, false, false, 0, policy)
+    }
+
+    fn interop_message(result: Result<UpdateOutcome, UpdateError>) -> String {
+        match result {
+            Err(UpdateError::MetadataError(msg)) => msg,
+            other => panic!("expected MetadataError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interop_fixture_avocado_cli_output_is_accepted_and_activated() {
+        let tmp = interop_base();
+
+        let outcome = interop_update(
+            interop_files(),
+            tmp.path(),
+            &UpdatePolicy {
+                versions: VersionMode::Enforce,
+                ..expiry_policy(ExpiryMode::EnforceTimestamp, interop_clock)
+            },
+        );
+
+        assert_eq!(outcome.unwrap(), UpdateOutcome::Activated);
+        let active = RuntimeManifest::load_active(tmp.path()).unwrap();
+        assert_eq!(active.id, "2f0f6a1e-6e2a-4c0e-9b86-1d8a3c5e7a10");
+        assert!(tmp.path().join("runtimes").join(&active.id).is_dir());
+    }
+
+    #[test]
+    fn interop_fixture_one_changed_byte_of_targets_json_is_refused() {
+        let tmp = interop_base();
+        let mut files = interop_files();
+        files
+            .get_mut("metadata/targets.json")
+            .unwrap()
+            .extend_from_slice(b" ");
+
+        let msg = interop_message(interop_update(
+            files,
+            tmp.path(),
+            &expiry_policy(ExpiryMode::EnforceTimestamp, interop_clock),
+        ));
+
+        assert!(msg.contains("targets.json"), "{msg}");
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn interop_fixture_is_refused_by_enforce_timestamp_eight_days_after_generation() {
+        let tmp = interop_base();
+
+        let msg = interop_message(interop_update(
+            interop_files(),
+            tmp.path(),
+            &expiry_policy(ExpiryMode::EnforceTimestamp, interop_clock_eight_days_later),
+        ));
+
+        assert!(msg.contains("timestamp.json"), "{msg}");
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn interop_fixture_is_refused_by_enforce_versions_against_a_higher_trusted_timestamp() {
+        let tmp = interop_base();
+        let fixture_timestamp = serde_json::from_slice::<serde_json::Value>(
+            &interop_files()["metadata/timestamp.json"],
+        )
+        .unwrap()["signed"]["version"]
+            .as_u64()
+            .unwrap();
+        seed_store(tmp.path(), fixture_timestamp + 1, 1, 1);
+
+        let msg = interop_message(interop_update(
+            interop_files(),
+            tmp.path(),
+            &UpdatePolicy {
+                versions: VersionMode::Enforce,
+                ..expiry_policy(ExpiryMode::Off, interop_clock)
+            },
+        ));
+
+        assert!(msg.contains("timestamp.json"), "{msg}");
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+    }
 }

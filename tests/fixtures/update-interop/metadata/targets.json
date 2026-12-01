@@ -1,0 +1,40 @@
+{
+  "signatures": [
+    {
+      "keyid": "bfe1a83869e5bf574e3ff3acbb83f840de84a990d10059f3096f0bf4f2b90c10",
+      "sig": "ec7746b0dbbd266105a6096c4fc1a4d8b7449e2fbce0c51d9df8f1c3fc43f9b12c7545b967f22b7aa85825bf2e2772ac94a6f2631fced730fde13cc507413a06"
+    }
+  ],
+  "signed": {
+    "_type": "targets",
+    "delegations": {
+      "keys": {
+        "31d9b83f2aad86ab33a10658a64b9d20c607201374f5a83e2f0a171c0d2f54bf": {
+          "keytype": "ed25519",
+          "keyval": {
+            "public": "a7f6dfaf8f38b89ba8ce649b594f91e4d01fdc57f9c9493df43b5e50a9987367"
+          },
+          "scheme": "ed25519"
+        }
+      },
+      "roles": [
+        {
+          "keyids": [
+            "31d9b83f2aad86ab33a10658a64b9d20c607201374f5a83e2f0a171c0d2f54bf"
+          ],
+          "name": "runtime-550e8400-e29b-41d4-a716-446655440000",
+          "paths": [
+            "manifest.json",
+            "*.raw"
+          ],
+          "terminating": true,
+          "threshold": 1
+        }
+      ]
+    },
+    "expires": "2031-11-29T12:00:00Z",
+    "spec_version": "1.0.0",
+    "targets": {},
+    "version": 1796040000
+  }
+}
