@@ -495,6 +495,15 @@ impl crate::boot_verify::BootHost for RealBootHost<'_> {
             self.output
                 .error("OS Update", &format!("Rollback failed: {e}"));
         }
+        if matches!(result, Ok(true)) {
+            match crate::os_update::restore_previous_runtime(marker, self.base_path) {
+                Ok(Some(id)) => self
+                    .output
+                    .step("OS Update", &format!("Restored the previous runtime {id}")),
+                Ok(None) => {}
+                Err(e) => self.output.error("OS Update", &e),
+            }
+        }
         if marker.runtime_id.is_some() {
             self.output.step(
                 "OS Update",
@@ -510,30 +519,32 @@ impl crate::boot_verify::BootHost for RealBootHost<'_> {
         }
     }
 
-    fn enter_trial(&self, base_dir: &Path) {
-        match crate::os_update::enter_trial(base_dir) {
-            Ok(()) => self.output.step(
-                "OS Update",
-                "Verification passed, waiting for the health gate",
-            ),
-            Err(e) => self.output.error(
-                "OS Update",
-                &format!("Could not enter the health trial: {e}"),
-            ),
-        }
+    fn enter_trial(&self, base_dir: &Path) -> Result<(), String> {
+        crate::os_update::enter_trial(base_dir).map_err(|e| e.to_string())?;
+        self.output.step(
+            "OS Update",
+            "Verification passed, waiting for the health gate",
+        );
+        Ok(())
     }
 
     fn record(&self, base_dir: &Path, record: crate::outcome::OutcomeRecord) {
         crate::outcome::record_best_effort(base_dir, &record);
     }
 
-    fn clear_marker(&self, base_dir: &Path) {
+    fn clear_marker(&self, base_dir: &Path) -> Result<(), String> {
         // Not `clear_pending_update()`: it reads AVOCADO_BASE_DIR and ignores a
         // configured base, which would leave this marker behind.
         let path = crate::os_update::pending_update_path_in(base_dir);
-        if let Err(e) = crate::os_update::clear_pending_update_at(&path) {
+        crate::os_update::clear_pending_update_at(&path).map_err(|e| {
             self.output.error("OS Update", &e.to_string());
-        }
+            e.to_string()
+        })
+    }
+
+    fn warn(&self, message: &str) {
+        self.output
+            .error("OS Update", &format!("Warning: {message}"));
     }
 
     fn reboot(&self) -> Result<(), SystemdError> {
@@ -4716,6 +4727,33 @@ fn mount_point_under_any(mount_point: &str, bases: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::mount_point_under_any;
+
+    #[test]
+    fn boot_rollback_that_moved_restores_the_previous_runtime() {
+        use crate::boot_verify::BootHost;
+        let dir = tempfile::TempDir::new().unwrap();
+        for id in ["r1", "r2"] {
+            std::fs::create_dir_all(dir.path().join("runtimes").join(id)).unwrap();
+        }
+        std::os::unix::fs::symlink("runtimes/r2", dir.path().join("active")).unwrap();
+        let marker: crate::os_update::PendingUpdate = serde_json::from_str(
+            r#"{"os_build_id":"b","verify":null,"previous_slot":"a","new_slot":"b",
+                "rollback":[{"type":"command","command":["true"]}],
+                "previous_runtime_id":"r1","promoted_runtime_id":"r2"}"#,
+        )
+        .unwrap();
+        let output = crate::output::OutputManager::new(false, false);
+        let host = super::RealBootHost {
+            output: &output,
+            base_path: dir.path(),
+        };
+
+        assert_eq!(host.rollback(&marker), Ok(true));
+        assert_eq!(
+            std::fs::read_link(dir.path().join("active")).unwrap(),
+            std::path::Path::new("runtimes/r1")
+        );
+    }
 
     #[test]
     fn mount_base_matches_root_and_children_only() {

@@ -62,6 +62,50 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ### Changed
 
+- **Health gate and OS apply hardening.** The gate's deadline now counts from
+  the start of `update health-check`, settle delay included, and no unit probe
+  or command runs past it: each one's 30 second limit is cut to the time left,
+  and a probe or command that runs out of time is killed with its process
+  group and waited for at most 5 seconds. `deadline_seconds` must be at least
+  30 more than `settle_seconds`. A bundle may declare at most 16 health units
+  and 16 commands; unit names use the same rule stone applies (its character
+  set, at most 255 characters, no leading `@`), and a template unit with no
+  instance (`getty@.service`, `getty@`) is refused.
+  `default-route` ignores rows flagged as reject routes: on IPv4 that is
+  unreachable and prohibit, while a blackhole default carries no reject flag
+  and still counts; on IPv6 the reject routes and null-entry rows. The
+  `TimeoutStartSec=7800` backstop covers the gate's checks but not the
+  manifest's commit and rollback actions, which have no time limit.
+  `update health-check` prints its decision and exits 1 when the reboot after a
+  rollback fails or when the pending-update marker cannot be removed; in both
+  cases the outcome is recorded first, and a marker that cannot be removed
+  stops the reboot, so a rollback cannot loop. The boot pass applies the same
+  rule to every marker: a `rejected` marker it cannot remove leaves the device
+  running the slot it booted, possibly the rejected one, with an error logged,
+  until the base directory is writable again and the device reboots, so the
+  boot pass can remove the marker itself (deleting it by hand drops the only
+  record that the slot was refused, and no command removes it). Each
+  marker now carries an `update_id`
+  that every outcome recorded for it repeats; a trial marker whose own update
+  already has an outcome is never decided again: only its removal is retried,
+  so a committed update is not rolled back and a failed one is not committed.
+  A marker that cannot be moved into the trial commits with the note
+  `trial unavailable`. A rollback that moved the boot target makes the
+  runtime recorded as `previous_runtime_id` active again when it is still on
+  disk and the runtime the update promoted is still the active one. A
+  `rollback_failed` reason keeps the cause and the rollback error. On the
+  streamed path, where boot entries (`file:` targets) are written only after
+  the whole-body check, the marker is promoted to `activated` right before the
+  first boot entry write, and a failure from there on, or any failure over a
+  marker an earlier apply left `activated`, rolls the update back at once (or
+  keeps the marker as `rejected`, with the cause in `reject_reason` for the
+  next boot to record), whatever the update strategy is called. With no
+  activating write nothing is rolled back: a whole-body digest mismatch drops
+  the marker, and any other refusal leaves it in phase `writing`, which the
+  next boot records as `interrupted` and removes. An apply over a
+  marker an earlier apply left `activated` keeps it `activated`. An OS update
+  during the trial is refused before the runtime is staged, and a failed
+  update no longer removes a runtime directory that existed before it.
 - **Streaming an OS bundle needs a signed `bundle_json_sha256`.** With
   `stream_os_to_partition` enabled, a runtime manifest that does not record
   `bundle_json_sha256` is now refused, before any write, with a message naming

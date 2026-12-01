@@ -33,33 +33,72 @@ enables `avocado-update-health.service`.
    the marker is in the `trial` phase.
 4. The command waits `settle_seconds` once, then checks every condition. It
    re-checks every 5 seconds until all conditions hold at the same check
-   (pass) or `deadline_seconds` have passed since the first check (fail). The
-   failure reason is the first condition that did not hold at the last check.
+   (pass) or `deadline_seconds` have passed since the command started (fail).
+   Both durations count from the start of the command, so the settle delay is
+   part of the deadline. The failure reason is the first condition that did
+   not hold at the last check.
 5. On a pass it runs the manifest's `commit` actions, records `verified` and
    clears the marker. On a failure it runs the manifest's `rollback` actions,
-   records `rolled_back`, clears the marker and reboots.
+   records `rolled_back`, clears the marker and reboots. When the rollback
+   moved the boot target, the marker records a `previous_runtime_id` that is
+   still on disk, and the runtime this update promoted is still the active one,
+   the previous runtime is made active again before the reboot. A runtime
+   activated after the update (a runtime-only update) is left active.
+
+Every marker written by this `avocadoctl` carries an `update_id`, unique to the
+apply that wrote it, and every outcome recorded for that marker carries the
+same id. A `trial` marker whose own update (same `update_id`, build ID and
+slot) already has an outcome recorded is one whose decision ran while its
+removal did not. `update health-check` does not decide again: a committed
+update is never rolled back and a failed one is never committed. It only
+retries removing the marker, and reboots only after a `rolled_back` recorded in
+this same boot. An outcome of an earlier update of the same build and slot
+never matches, nor does a marker without an `update_id`. When the boot pass
+cannot rewrite the marker into the trial, it commits as an image without the
+gate would and records the note `trial unavailable`.
 
 Conditions, all optional but at least one required:
 
 | Key | Meaning |
 |-----|---------|
-| `units` | Each unit must report `active` to `systemctl is-active`. Names are non-empty, with no whitespace or `/`. |
-| `commands` | Each argument vector must exit 0. A command that runs longer than 30 seconds is killed with its process group and counts as a failure. Each needs a non-empty program. |
-| `network` | `none` (default) or `default-route`. `default-route` needs an up default route in `/proc/net/route` or `/proc/net/ipv6_route`. |
-| `settle_seconds` | Wait before the first check. Default 10. Must be below `deadline_seconds`. |
-| `deadline_seconds` | Time allowed for all conditions to hold. Default 300, between 30 and 3600. |
+| `units` | At most 16. Each unit must report `active` to `systemctl is-active`. Names use only letters, digits and `: - _ . @ \` (the backslash for systemd-escaped names), are at most 255 characters and do not start with `@`, the same rule stone applies. A template with no instance (`getty@.service`, or `getty@`, which systemctl reads as `getty@.service`) is refused, because `systemctl` cannot report its state. |
+| `commands` | At most 16. Each argument vector must exit 0. A command that runs longer than 30 seconds, or past the deadline, is killed with its process group and counts as a failure; the reason names its full argument vector. Each needs a non-empty program. |
+| `network` | `none` (default) or `default-route`. `default-route` needs a default route in `/proc/net/route` or `/proc/net/ipv6_route` that is up and not flagged as a reject route (`RTF_REJECT`, 0x0200). On IPv4 the kernel sets that flag only for unreachable and prohibit routes: a blackhole default is printed with flags 0001 and still counts as a default route. On IPv6 the reject routes (unreachable, prohibit, blackhole) and the kernel's null-entry rows are ignored. `/proc/net/route` lists only the main routing table, so a default route kept only in another policy table does not count. |
+| `settle_seconds` | Wait before the first check. Default 10. `deadline_seconds` must be at least 30 more, so the first check has one command limit to run in. |
+| `deadline_seconds` | Time allowed for all conditions to hold, counted from the start of the command and including the settle delay. Default 300, between 30 and 3600, and at least `settle_seconds` + 30. |
 
 A bundle outside these bounds is refused at apply time, so a mistaken value is
 a refused update and not a rolled-back good one.
 
-The gate enforces its own deadline. The shipped unit sets `TimeoutStartSec=7800`
-only as a backstop: it is above the longest run the bounds allow (a settle delay
-below 3600 seconds, a deadline of 3600 seconds and one 30 second command limit),
-so systemd never cuts off a gate that is still deciding.
+Do not use `systemctl is-system-running` as a health command. The gate is a
+`Type=oneshot` unit wanted by `multi-user.target`, so its start job is part of
+the boot transaction, and the manager reports `starting` until that job ends.
+The command fails on every check and a healthy update is rolled back. Check the
+units you care about with `units`, or with a command that tests them directly.
+
+The gate enforces its own deadline: no unit probe or command starts once the
+deadline is spent, and each one's 30 second limit is cut to the time left, so a
+check never runs past the deadline. A probe or command that runs out of time is
+killed with its process group; it is waited for at most 5 seconds and is then
+left behind with a warning. The gate's own checks therefore end within the
+deadline (at most 3600 seconds, settle included) plus that 5 second wait.
+
+The shipped unit sets `TimeoutStartSec=7800` as a backstop for those checks,
+far above their bound. It does not bound the manifest's `commit` and `rollback`
+slot actions that follow: this change puts no time limit on them, so a hung
+slot action is stopped only by that timeout, before the outcome is recorded and
+the marker removed, and the next boot finds the `trial` marker again.
 
 Exit status of `update health-check`: 0 when nothing was pending, the update is
 not in a trial, the gate verified, or the update was rolled back; 1 for
-`commit_failed`, `failed_no_rollback` and `rollback_failed`.
+`commit_failed`, `failed_no_rollback` and `rollback_failed`, when the reboot
+after a rollback failed, and when the pending-update marker could not be
+removed. In the last two cases the outcome is already recorded. A marker that
+cannot be removed also stops the reboot: the next boot would roll back again.
+The boot pass applies the same rule, with no exception (see Marker phases).
+The command prints its decision as one line, on
+stdout when it exits 0 and on stderr when it exits 1 or the marker is
+unreadable.
 
 A gate that rolled back but found no `rollback` actions in the marker cannot
 move the boot target, so it does not reboot. It records `failed_no_rollback`
@@ -69,8 +108,10 @@ and clears the marker.
 
 While the marker is in the `trial` phase, `update` refuses to apply another OS
 update (both the file and the streamed paths) until the running OS commits or
-rolls back. A second update would overwrite the slot a rollback needs. An
-unreadable marker is reported as a warning and is not treated as a trial.
+rolls back. A second update would overwrite the slot a rollback needs. The
+refusal comes before the new runtime is staged, and a failed update only
+removes a runtime directory that it created itself. An unreadable marker is
+reported as a warning and is not treated as a trial.
 
 ### Garbage collection
 
@@ -85,21 +126,54 @@ The pending-update marker carries a `phase` field.
 | Phase | Set when | Meaning at the next boot |
 |-------|----------|--------------------------|
 | `writing` | Before any artifact is written | The write was interrupted if the booted OS does not match the update; the pass records `interrupted` and clears the marker without a rollback. |
-| `activated` | Just before the first write that activates the boot slot (and the phase of any marker that predates phases) | The slot may be live. A mismatch rolls back. A match commits, or enters the trial when the marker carries `health` and the gate unit is enabled. |
+| `activated` | Just before the first write that activates the boot slot (and the phase of any marker that predates phases). An apply over a marker an earlier apply left `activated` starts `activated` too, since the slot it overwrites may be the one that boots next. | The slot may be live. A mismatch rolls back. A match commits, or enters the trial when the marker carries `health` and the gate unit is enabled. |
 | `trial` | By the boot pass, when the new OS matches and the gate applies | `update health-check` decides. The boot pass leaves a `trial` marker alone. |
-| `rejected` | A streamed bundle failed whole-stream authentication and the rollback could not be completed in the same process | The next boot rolls back whatever the identity check says, and records the reason `stream digest mismatch`. |
+| `rejected` | A streamed bundle was refused after an activating write and the rollback could not be completed, or the marker could not be removed, in the same process | The next boot rolls back whatever the identity check says, and records the marker's `reject_reason`. |
 
 A phase written by a newer `avocadoctl` that this build does not know is acted
 on as `activated`, the behavior every marker had before phases existed.
 
-`rejected` comes from the sdboot-ab streaming path. There the boot file write
-is the activation, so a stream whose digest does not match the signed targets
-entry has already left a bootable slot. The rollback actions run in the same
-process, never the activate or commit actions. When they succeed the marker is
-cleared and `rolled_back` is recorded. When the manifest has no rollback
-actions or they fail, the marker is promoted to `rejected` and the outcome is
-recorded as `failed_no_rollback` or `rollback_failed`. On pointer loaders the
-activate actions have not run at that point, so the marker is dropped.
+`rejected` comes from the streamed path. A boot-file (`file:`) target write is
+the activation on a sorting loader, whatever the bundle's update strategy is
+called. Boot entries are spooled during the stream and written only after the
+whole-body check, with the marker promoted to `activated` just before the first
+one, so a stream refused before that has activated nothing. Two cases still
+leave a bootable slot: a boot entry write that fails after the promotion, and
+any refusal (a digest mismatch, an artifact hash mismatch, a bad archive entry,
+a read error) over a marker an earlier apply left `activated`, whose slot this
+apply was overwriting. The rollback actions then run in the same process, never
+the activate or commit actions.
+When they succeed `rolled_back` is recorded and then the marker is cleared. When
+the manifest has no rollback actions or they fail, or the marker cannot be
+removed, the marker is promoted to `rejected` and the outcome is recorded as
+`failed_no_rollback`, `rollback_failed` or `rolled_back`. With no activating
+write nothing is rolled back. A whole-body digest mismatch then drops the
+marker. Any other refusal before activation (an artifact hash mismatch, a bad
+archive entry, a read error, a missing artifact) leaves the marker in phase
+`writing`. The next boot, still on the previous slot, finds that the booted OS
+does not match, records `interrupted` and removes the marker without a
+rollback.
+
+A `rejected` marker carries `reject_reason`, the cause the refusing apply knew
+(`stream digest mismatch`, or `stream refused after an activating write:
+<error>`), and the next boot records that reason. A rejected marker written by
+an older `avocadoctl` has none and is recorded as `stream digest mismatch`.
+
+A boot pass that cannot remove the marker never reboots, whatever the marker's
+phase: every later boot would find the marker, roll back and reboot again. It
+records the outcome first, logs that the marker could not be removed, and
+stays up on the slot it booted. For a `rejected` marker that can be the
+rejected slot itself, which then keeps running content the stream check
+refused until someone acts. No `avocadoctl` command removes the marker, and
+deleting `pending-update.json` by hand is not a safe fix: the marker is the only
+record that the slot was refused, so removing it while the rejected slot runs
+and the rollback had failed or had no actions leaves the device booting that
+slot with nothing to roll it back. Restore write access to the base directory
+(`/var/lib/avocado` by default) first, then reboot: the boot pass can then run
+the rollback actions and remove the marker itself. `update status` does not
+read the marker, so while a rejected slot runs it can still show the outcome of
+an earlier update; check for `pending-update.json` under the base directory
+instead.
 
 ## Outcome record and `update status`
 
@@ -121,15 +195,16 @@ null}`); an unreadable file is an error that names the file.
 
 | Outcome | Meaning |
 |---------|---------|
-| `verified` | The update committed. `note` is `gate unavailable` or `no conditions` when no health trial ran. |
+| `verified` | The update committed. `note` is `gate unavailable`, `trial unavailable` or `no conditions` when no health trial ran. |
 | `commit_failed` | The conditions held (or none applied) but a commit action failed. The marker is cleared anyway; `reason` carries the error. |
-| `rolled_back` | The update was undone and the boot target moved; the device rebooted. `reason` is the failing condition, `booted OS does not match the pending update`, or `stream digest mismatch`. |
-| `rollback_failed` | The rollback actions failed. `reason` carries the error. |
+| `rolled_back` | The update was undone and the boot target moved; the device rebooted (a streamed refusal rolls back in the running OS and does not reboot). `reason` is the failing condition, `booted OS does not match the pending update`, `stream digest mismatch`, or `stream refused after an activating write: <error>`. |
+| `rollback_failed` | The rollback actions failed. `reason` is `<why the rollback started>; rollback failed: <error>`. |
 | `interrupted` | The update was interrupted while writing, before the slot was activated. |
 | `failed_no_rollback` | The update failed but the marker had no rollback actions, so the boot target did not move. |
 
-The JSON object also carries `format_version`, `recorded_at_unix` and the
-`boot_id` of the boot that recorded it.
+The JSON object also carries `format_version`, `recorded_at_unix`, the
+`boot_id` of the boot that recorded it, and the `update_id` of the marker it
+was recorded for.
 
 ## `verify_written`
 

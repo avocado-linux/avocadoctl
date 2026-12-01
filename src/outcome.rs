@@ -41,6 +41,9 @@ pub struct OutcomeRecord {
     pub recorded_at_unix: u64,
     #[serde(default)]
     pub boot_id: Option<String>,
+    /// The `update_id` of the marker this outcome was recorded for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_id: Option<String>,
 }
 
 impl OutcomeRecord {
@@ -50,11 +53,7 @@ impl OutcomeRecord {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let boot_id = fs::read_to_string(BOOT_ID_PATH)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        Self::new_at(outcome, now, boot_id)
+        Self::new_at(outcome, now, current_boot_id())
     }
 
     /// Same as `new` with the clock and boot ID supplied, for tests.
@@ -69,8 +68,41 @@ impl OutcomeRecord {
             new_slot: None,
             recorded_at_unix,
             boot_id,
+            update_id: None,
         }
     }
+}
+
+/// Note on a commit that ran without a health trial because the marker named
+/// no conditions.
+pub const NO_CONDITIONS: &str = "no conditions";
+/// Reason recorded when a streamed body does not match its signed entry.
+pub const STREAM_DIGEST_MISMATCH: &str = "stream digest mismatch";
+
+impl OutcomeRecord {
+    /// A record for the update `marker` describes.
+    pub fn for_marker(marker: &crate::os_update::PendingUpdate, outcome: Outcome) -> Self {
+        let mut record = OutcomeRecord::new(outcome);
+        record.os_build_id = Some(marker.os_build_id.clone());
+        record.previous_slot = Some(marker.previous_slot.clone());
+        record.new_slot = marker.new_slot.clone();
+        record.update_id = marker.update_id.clone();
+        record
+    }
+}
+
+/// The reason of a `rollback_failed` record: why the rollback was started and
+/// why it failed, so neither is lost.
+pub fn rollback_failed_reason(cause: &str, error: &str) -> String {
+    format!("{cause}; rollback failed: {error}")
+}
+
+/// The kernel's ID of the running boot, if readable.
+pub fn current_boot_id() -> Option<String> {
+    fs::read_to_string(BOOT_ID_PATH)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[derive(Debug)]
@@ -157,6 +189,7 @@ mod tests {
             new_slot: Some("b".to_string()),
             recorded_at_unix: 1_700_000_000,
             boot_id: Some("boot-1".to_string()),
+            update_id: None,
         }
     }
 

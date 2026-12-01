@@ -5,7 +5,7 @@
 //! runs against a fake clock in tests.
 
 use crate::os_update::{HealthConfig, HealthNetwork, PendingLoad, PendingUpdate, Phase};
-use crate::outcome::{Outcome, OutcomeRecord};
+use crate::outcome::{rollback_failed_reason, Outcome, OutcomeRecord, NO_CONDITIONS};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -31,8 +31,9 @@ pub enum CommandOutcome {
 }
 
 pub trait HealthHost {
-    /// `systemctl is-active` state of the unit; `unknown` when unreadable.
-    fn unit_state(&self, unit: &str) -> String;
+    /// `systemctl is-active` state of the unit, given at most `limit`;
+    /// `unknown` when unreadable or out of time.
+    fn unit_state(&self, unit: &str, limit: Duration) -> String;
     fn run_command(&self, argv: &[String], limit: Duration) -> CommandOutcome;
     fn has_default_route(&self) -> bool;
     fn sleep(&self, duration: Duration);
@@ -41,81 +42,126 @@ pub trait HealthHost {
 }
 
 /// One pass over every condition; the first one that does not hold is the reason.
-fn check_once(config: &HealthConfig, host: &impl HealthHost) -> Result<(), String> {
+/// Each unit probe and command gets the shorter of its own limit and the
+/// budget left before `deadline_at`, and none starts once that budget is
+/// spent, so a check never runs past the deadline.
+fn check_once(
+    config: &HealthConfig,
+    host: &impl HealthHost,
+    deadline_at: Duration,
+) -> Result<(), CheckFailure> {
     for unit in &config.units {
-        let state = host.unit_state(unit);
+        let left = deadline_at.saturating_sub(host.elapsed());
+        if left.is_zero() {
+            return Err(CheckFailure::BudgetSpent(format!(
+                "deadline spent before unit {unit} was checked"
+            )));
+        }
+        let state = host.unit_state(unit, COMMAND_LIMIT.min(left));
         if state != "active" {
-            return Err(format!("unit {unit} is {state}"));
+            return Err(CheckFailure::Failed(format!("unit {unit} is {state}")));
         }
     }
     for argv in &config.commands {
-        let program = argv
-            .first()
-            .map(String::as_str)
-            .unwrap_or("<empty command>");
-        match host.run_command(argv, COMMAND_LIMIT) {
+        let shown = format!("`{}`", argv.join(" "));
+        let left = deadline_at.saturating_sub(host.elapsed());
+        if left.is_zero() {
+            return Err(CheckFailure::BudgetSpent(format!(
+                "deadline spent before command {shown} ran"
+            )));
+        }
+        let limit = COMMAND_LIMIT.min(left);
+        let failed = |reason: String| Err(CheckFailure::Failed(reason));
+        match host.run_command(argv, limit) {
             CommandOutcome::Success => {}
             CommandOutcome::Status(code) => {
-                return Err(format!("command {program} exited with status {code}"));
+                return failed(format!("command {shown} exited with status {code}"));
+            }
+            CommandOutcome::TimedOut if limit < COMMAND_LIMIT => {
+                return failed(format!(
+                    "command {shown} timed out at the deadline after {}s",
+                    limit.as_secs()
+                ));
             }
             CommandOutcome::TimedOut => {
-                return Err(format!(
-                    "command {program} timed out after {}s",
-                    COMMAND_LIMIT.as_secs()
+                return failed(format!(
+                    "command {shown} timed out after {}s",
+                    limit.as_secs()
                 ));
             }
             CommandOutcome::SpawnFailed(err) => {
-                return Err(format!("command {program} could not start: {err}"));
+                return failed(format!("command {shown} could not start: {err}"));
             }
         }
     }
     if config.network == HealthNetwork::DefaultRoute && !host.has_default_route() {
-        return Err("no default route".to_string());
+        return Err(CheckFailure::Failed("no default route".to_string()));
     }
     Ok(())
 }
 
-/// Sleep the settle delay once, then re-check until every condition holds at
-/// the same check or `deadline_seconds` have passed since the first check.
+/// Why a check did not pass.
+enum CheckFailure {
+    /// A condition did not hold.
+    Failed(String),
+    /// The deadline ran out before a unit probe or a command could start, so
+    /// this check says nothing new about the conditions.
+    BudgetSpent(String),
+}
+
+/// The settle delay and the deadline are both counted from the start of the
+/// gate: sleep the settle delay once, then re-check until every condition
+/// holds at the same check or `deadline_seconds` have passed since the start.
 pub fn evaluate(config: &HealthConfig, host: &impl HealthHost) -> Verdict {
-    host.sleep(Duration::from_secs(u64::from(config.settle_seconds)));
-    let deadline = Duration::from_secs(u64::from(config.deadline_seconds));
     let start = host.elapsed();
+    let deadline = Duration::from_secs(u64::from(config.deadline_seconds));
+    host.sleep(Duration::from_secs(u64::from(config.settle_seconds)));
+    let mut last_failure: Option<String> = None;
     loop {
-        let reason = match check_once(config, host) {
+        let reason = match check_once(config, host, start + deadline) {
             Ok(()) => return Verdict::Pass,
-            Err(reason) => reason,
+            Err(CheckFailure::Failed(reason)) => reason,
+            // Keep the condition that failed last rather than reporting that
+            // time ran out before it could be checked again.
+            Err(CheckFailure::BudgetSpent(reason)) => last_failure.take().unwrap_or(reason),
         };
         let left = deadline.saturating_sub(host.elapsed().saturating_sub(start));
         if left.is_zero() {
             return Verdict::Fail(reason);
         }
+        last_failure = Some(reason);
         host.sleep(POLL_INTERVAL.min(left));
     }
 }
 
 const RTF_UP: u32 = 0x1;
+/// Set on IPv4 unreachable and prohibit routes (the kernel reports those as UP
+/// too) and on the IPv6 null-entry rows. An IPv4 blackhole route is printed
+/// with flags 0001, no REJECT bit, so it is indistinguishable here from a
+/// forwarding route and still counts.
+const RTF_REJECT: u32 = 0x0200;
 
-/// `/proc/net/route`: a row with destination and mask both zero and UP set.
+/// A route that forwards: UP set and REJECT clear.
+fn usable_route(flags: &str) -> bool {
+    u32::from_str_radix(flags, 16).is_ok_and(|f| f & RTF_UP != 0 && f & RTF_REJECT == 0)
+}
+
+/// `/proc/net/route`: a row with destination and mask both zero that is UP
+/// and not a reject route. The file lists only the main routing table, so a
+/// default route kept in another policy table is not seen.
 pub fn ipv4_default_route(table: &str) -> bool {
     table.lines().skip(1).any(|line| {
         let f: Vec<&str> = line.split_whitespace().collect();
-        f.len() >= 8
-            && f[1] == "00000000"
-            && f[7] == "00000000"
-            && u32::from_str_radix(f[3], 16).is_ok_and(|flags| flags & RTF_UP != 0)
+        f.len() >= 8 && f[1] == "00000000" && f[7] == "00000000" && usable_route(f[3])
     })
 }
 
-/// `/proc/net/ipv6_route`: a row with an all-zero destination, prefix length
-/// 0 and UP set (reject routes carry no UP bit).
+/// `/proc/net/ipv6_route`: a row with an all-zero destination and prefix
+/// length 0 that is UP and not a reject route.
 pub fn ipv6_default_route(table: &str) -> bool {
     table.lines().any(|line| {
         let f: Vec<&str> = line.split_whitespace().collect();
-        f.len() >= 9
-            && f[0].bytes().all(|b| b == b'0')
-            && f[1] == "00"
-            && u32::from_str_radix(f[8], 16).is_ok_and(|flags| flags & RTF_UP != 0)
+        f.len() >= 9 && f[0].bytes().all(|b| b == b'0') && f[1] == "00" && usable_route(f[8])
     })
 }
 
@@ -138,14 +184,43 @@ impl Default for SystemHealthHost {
 }
 
 impl HealthHost for SystemHealthHost {
-    fn unit_state(&self, unit: &str) -> String {
-        Command::new("systemctl")
+    fn unit_state(&self, unit: &str, limit: Duration) -> String {
+        // Bounded like a command: a stuck manager must not hold the gate past
+        // its deadline. Its own process group, so a timeout kills it whole.
+        let mut child = match Command::new("systemctl")
             .args(["is-active", "--", unit])
-            .output()
-            .ok()
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .filter(|state| !state.is_empty())
-            .unwrap_or_else(|| "unknown".to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => return "unknown".to_string(),
+        };
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if started.elapsed() < limit => {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                _ => {
+                    kill_group(&mut child);
+                    return "unknown".to_string();
+                }
+            }
+        }
+        let mut out = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+        }
+        let state = out.trim();
+        if state.is_empty() {
+            "unknown".to_string()
+        } else {
+            state.to_string()
+        }
     }
 
     fn run_command(&self, argv: &[String], limit: Duration) -> CommandOutcome {
@@ -203,19 +278,56 @@ impl HealthHost for SystemHealthHost {
     }
 }
 
-/// Kill the child's own process group, never ours: the pgid is confirmed to
-/// equal the child's pid first.
+/// How long the gate waits for a killed command to be reaped. A process stuck
+/// in uninterruptible I/O is not reaped until the I/O returns, and the gate
+/// must still reach a decision.
+const REAP_LIMIT: Duration = Duration::from_secs(5);
+
+/// Kill the child's own process group, never ours. The reap is bounded by
+/// [`REAP_LIMIT`]; a child that outlives it is logged and left behind, and the
+/// command still counts as failed.
 fn kill_group(child: &mut std::process::Child) {
+    let pid = child.id();
+    if !signal_group_and_reap(child, libc::SIGKILL, REAP_LIMIT) {
+        eprintln!(
+            "warning: health command (pid {pid}) was killed but not reaped within {}s; \
+             leaving it behind",
+            REAP_LIMIT.as_secs()
+        );
+    }
+}
+
+/// Send `signal` to the child's own process group (the pgid is confirmed to
+/// equal the child's pid first, so it is never ours), then wait at most
+/// `bound` for the child to exit. True when it was reaped.
+fn signal_group_and_reap(
+    child: &mut std::process::Child,
+    signal: libc::c_int,
+    bound: Duration,
+) -> bool {
     let pid = child.id() as libc::pid_t;
     // SAFETY: plain syscalls on a pid this process spawned and has not yet reaped.
     unsafe {
         if libc::getpgid(pid) == pid {
-            libc::killpg(pid, libc::SIGKILL);
+            libc::killpg(pid, signal);
         } else {
-            let _ = child.kill();
+            libc::kill(pid, signal);
         }
     }
-    let _ = child.wait();
+    reap_within(child, bound)
+}
+
+/// Wait for `child` to exit for at most `bound`. True when it was reaped.
+fn reap_within(child: &mut std::process::Child, bound: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Err(_) => return false,
+            Ok(None) if started.elapsed() >= bound => return false,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
 }
 
 /// Everything the gate does to the machine beyond evaluating conditions,
@@ -223,71 +335,169 @@ fn kill_group(child: &mut std::process::Child) {
 pub trait GateHost: HealthHost {
     fn in_initrd(&self) -> bool;
     fn load_marker(&self) -> PendingLoad;
+    /// The last recorded outcome, if one is readable.
+    fn last_outcome(&self) -> Option<OutcomeRecord>;
+    /// The kernel's ID of the running boot, if readable.
+    fn boot_id(&self) -> Option<String>;
     fn commit(&self, marker: &PendingUpdate) -> Result<(), String>;
     /// `Ok(true)` when the boot target moved, `Ok(false)` when the marker
     /// carries no rollback actions.
     fn rollback(&self, marker: &PendingUpdate) -> Result<bool, String>;
     fn record(&self, record: OutcomeRecord);
-    fn clear_marker(&self);
+    fn clear_marker(&self) -> Result<(), String>;
     fn reboot(&self) -> Result<(), String>;
 }
 
+/// Why the gate did nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skipped {
+    /// Nothing to act on: the initrd, no marker, a marker outside the trial,
+    /// or a trial already committed.
+    Idle,
+    /// The marker exists but cannot be read.
+    Unreadable,
+}
+
+/// How a gate run ended. Every variant but `Nothing` and `Verified` carries
+/// the line that explains it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateExit {
-    /// Nothing to do, or the marker could not be read; carries a message.
-    Nothing(String),
+    Nothing(Skipped, String),
     Verified,
-    CommitFailed,
-    RolledBack,
-    FailedNoRollback,
-    RollbackFailed,
+    CommitFailed(String),
+    RolledBack(String),
+    FailedNoRollback(String),
+    RollbackFailed(String),
+    /// The outcome was recorded and the marker cleared, but the reboot that
+    /// leaves the rejected slot failed.
+    RebootFailed(String),
+    /// The outcome was recorded, but the marker could not be removed, so no
+    /// reboot was attempted.
+    MarkerNotCleared(String),
 }
 
 impl GateExit {
     pub fn exit_code(&self) -> i32 {
         match self {
-            GateExit::Nothing(_) | GateExit::Verified | GateExit::RolledBack => 0,
-            GateExit::CommitFailed | GateExit::FailedNoRollback | GateExit::RollbackFailed => 1,
+            GateExit::Nothing(..) | GateExit::Verified | GateExit::RolledBack(_) => 0,
+            GateExit::CommitFailed(_)
+            | GateExit::FailedNoRollback(_)
+            | GateExit::RollbackFailed(_)
+            | GateExit::RebootFailed(_)
+            | GateExit::MarkerNotCleared(_) => 1,
+        }
+    }
+
+    /// The terminal decision, as one line for the unit's log.
+    pub fn message(&self) -> String {
+        match self {
+            GateExit::Nothing(_, m) | GateExit::RebootFailed(m) | GateExit::MarkerNotCleared(m) => {
+                m.clone()
+            }
+            GateExit::Verified => "verified: the update is committed".to_string(),
+            GateExit::CommitFailed(e) => format!("commit_failed: {e}"),
+            GateExit::RolledBack(r) => format!("rolled_back: {r}; rebooting"),
+            GateExit::FailedNoRollback(r) => {
+                format!("failed_no_rollback: {r}; no rollback actions, the slot keeps running")
+            }
+            GateExit::RollbackFailed(e) => format!("rollback_failed: {e}"),
         }
     }
 }
 
-const NO_CONDITIONS: &str = "no conditions";
-
-fn record_for(marker: &PendingUpdate, outcome: Outcome) -> OutcomeRecord {
-    let mut record = OutcomeRecord::new(outcome);
-    record.os_build_id = Some(marker.os_build_id.clone());
-    record.previous_slot = Some(marker.previous_slot.clone());
-    record.new_slot = marker.new_slot.clone();
-    record
-}
-
 /// Record, then clear the marker, then (only when the boot target moved)
 /// reboot: a reboot may cut the process off, and a cleared marker with no
-/// record leaves nothing that says what happened.
-fn finish(host: &impl GateHost, record: OutcomeRecord, reboot: bool) {
+/// record leaves nothing that says what happened. A marker that cannot be
+/// cleared stops the reboot, because the next boot would roll back again.
+fn finish(
+    host: &impl GateHost,
+    record: OutcomeRecord,
+    reboot: bool,
+    decided: GateExit,
+) -> GateExit {
     host.record(record);
-    host.clear_marker();
+    if let Err(e) = host.clear_marker() {
+        let tail = if reboot { "; not rebooting" } else { "" };
+        return GateExit::MarkerNotCleared(format!(
+            "{}; the pending-update marker could not be removed: {e}{tail}",
+            decided.message()
+        ));
+    }
     if reboot {
         if let Err(e) = host.reboot() {
-            eprintln!("warning: could not reboot after rollback: {e}");
+            return GateExit::RebootFailed(format!(
+                "{}; the reboot failed: {e}",
+                decided.message()
+            ));
         }
+    }
+    decided
+}
+
+/// The outcome already recorded for this marker's own update, if any: the
+/// decision ran and only the marker removal failed (or the process stopped
+/// before it). The record must carry this marker's `update_id`, so an outcome
+/// of an earlier update of the same build and slot never matches, and a
+/// marker without an id (an older avocadoctl wrote it) never matches either.
+fn earlier_decision(host: &impl GateHost, marker: &PendingUpdate) -> Option<OutcomeRecord> {
+    let id = marker.update_id.as_deref()?;
+    host.last_outcome().filter(|r| {
+        r.update_id.as_deref() == Some(id)
+            && r.os_build_id.as_deref() == Some(marker.os_build_id.as_str())
+            && r.new_slot == marker.new_slot
+    })
+}
+
+/// Finish a trial the gate already decided without deciding again: a
+/// committed slot is never rolled back and a failed one is never committed.
+/// Only the marker removal is retried, and the reboot only after a rollback
+/// that moved the target in this same boot, which nothing has rebooted yet.
+fn finish_decided(host: &impl GateHost, earlier: &OutcomeRecord) -> GateExit {
+    let outcome = serde_json::to_value(earlier.outcome)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let what = format!("update already decided ({outcome})");
+    if let Err(e) = host.clear_marker() {
+        return GateExit::MarkerNotCleared(format!(
+            "{what}, but its pending-update marker could not be removed: {e}"
+        ));
+    }
+    let reboot = earlier.outcome == Outcome::RolledBack
+        && earlier.boot_id.is_some()
+        && earlier.boot_id == host.boot_id();
+    if !reboot {
+        return GateExit::Nothing(
+            Skipped::Idle,
+            format!("{what}; removed its leftover pending-update marker"),
+        );
+    }
+    match host.reboot() {
+        Ok(()) => GateExit::Nothing(
+            Skipped::Idle,
+            format!("{what}; removed its leftover pending-update marker; rebooting"),
+        ),
+        Err(e) => GateExit::RebootFailed(format!("{what}; the reboot failed: {e}")),
     }
 }
 
 /// Decide and act on a marker left in a trial. Only a Trial marker outside
 /// the initrd is touched; every other state is reported and left alone.
 pub fn run_gate(host: &impl GateHost) -> GateExit {
+    let idle = |m: &str| GateExit::Nothing(Skipped::Idle, m.to_string());
     if host.in_initrd() {
-        return GateExit::Nothing("in the initrd; the gate runs on the real root".to_string());
+        return idle("in the initrd; the gate runs on the real root");
     }
     let marker = match host.load_marker() {
-        PendingLoad::Missing => return GateExit::Nothing("no update pending".to_string()),
-        PendingLoad::Unreadable(msg) => return GateExit::Nothing(msg),
+        PendingLoad::Missing => return idle("no update pending"),
+        PendingLoad::Unreadable(msg) => return GateExit::Nothing(Skipped::Unreadable, msg),
         PendingLoad::Present(m) => m,
     };
     if marker.phase.effective() != Phase::Trial {
-        return GateExit::Nothing("update is not in a trial".to_string());
+        return idle("update is not in a trial");
+    }
+    if let Some(earlier) = earlier_decision(host, &marker) {
+        return finish_decided(host, &earlier);
     }
     let failure = match &marker.health {
         None => None,
@@ -299,43 +509,38 @@ pub fn run_gate(host: &impl GateHost) -> GateExit {
     let Some(reason) = failure else {
         return match host.commit(&marker) {
             Ok(()) => {
-                let mut record = record_for(&marker, Outcome::Verified);
+                let mut record = OutcomeRecord::for_marker(&marker, Outcome::Verified);
                 if marker.health.is_none() {
                     record.note = Some(NO_CONDITIONS.to_string());
                 }
-                finish(host, record, false);
-                GateExit::Verified
+                finish(host, record, false, GateExit::Verified)
             }
             Err(e) => {
-                let mut record = record_for(&marker, Outcome::CommitFailed);
-                record.reason = Some(e);
-                finish(host, record, false);
-                GateExit::CommitFailed
+                let mut record = OutcomeRecord::for_marker(&marker, Outcome::CommitFailed);
+                record.reason = Some(e.clone());
+                finish(host, record, false, GateExit::CommitFailed(e))
             }
         };
     };
     match host.rollback(&marker) {
         Ok(true) => {
-            let mut record = record_for(&marker, Outcome::RolledBack);
-            record.reason = Some(reason);
-            finish(host, record, true);
-            GateExit::RolledBack
+            let mut record = OutcomeRecord::for_marker(&marker, Outcome::RolledBack);
+            record.reason = Some(reason.clone());
+            finish(host, record, true, GateExit::RolledBack(reason))
         }
         Ok(false) => {
-            let mut record = record_for(&marker, Outcome::FailedNoRollback);
-            record.reason = Some(reason);
-            finish(host, record, false);
-            GateExit::FailedNoRollback
+            let mut record = OutcomeRecord::for_marker(&marker, Outcome::FailedNoRollback);
+            record.reason = Some(reason.clone());
+            finish(host, record, false, GateExit::FailedNoRollback(reason))
         }
         Err(e) => {
-            let mut record = record_for(&marker, Outcome::RollbackFailed);
-            record.reason = Some(e);
-            finish(host, record, false);
-            GateExit::RollbackFailed
+            let reason = rollback_failed_reason(&reason, &e);
+            let mut record = OutcomeRecord::for_marker(&marker, Outcome::RollbackFailed);
+            record.reason = Some(reason.clone());
+            finish(host, record, false, GateExit::RollbackFailed(reason))
         }
     }
 }
-
 #[cfg(test)]
 fn process_alive(pid: i32) -> bool {
     // A killed-but-unreaped process is a zombie; treat it as gone.
@@ -366,11 +571,18 @@ mod tests {
         units: HashMap<String, Vec<&'static str>>,
         unit_calls: RefCell<HashMap<String, usize>>,
         command: Option<CommandOutcome>,
+        /// How long each command runs before it returns `command`.
+        command_takes: Duration,
+        /// The time limit each command was given.
+        limits: RefCell<Vec<Duration>>,
+        /// The time limit each unit probe was given.
+        unit_limits: RefCell<Vec<Duration>>,
         route: bool,
     }
 
     impl HealthHost for Fake {
-        fn unit_state(&self, unit: &str) -> String {
+        fn unit_state(&self, unit: &str, limit: Duration) -> String {
+            self.unit_limits.borrow_mut().push(limit);
             *self
                 .unit_calls
                 .borrow_mut()
@@ -383,10 +595,13 @@ mod tests {
             seq[check.min(seq.len() - 1)].to_string()
         }
         fn run_command(&self, _argv: &[String], limit: Duration) -> CommandOutcome {
+            self.limits.borrow_mut().push(limit);
             let outcome = self.command.clone().unwrap_or(CommandOutcome::Success);
-            if outcome == CommandOutcome::TimedOut {
+            if outcome == CommandOutcome::TimedOut || self.command_takes > limit {
                 self.now.set(self.now.get() + limit);
+                return CommandOutcome::TimedOut;
             }
+            self.now.set(self.now.get() + self.command_takes);
             outcome
         }
         fn has_default_route(&self) -> bool {
@@ -452,7 +667,100 @@ mod tests {
         };
         assert!(reason.contains("a.service"), "{reason}");
         assert!(reason.contains("activating"), "{reason}");
-        assert!(host.elapsed() >= Duration::from_secs(10 + 60));
+        assert!(host.elapsed() >= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn health_eval_deadline_counts_from_gate_start_so_settle_is_inside_it() {
+        let host = unit_fake(&[("a.service", &["activating"])]);
+        let _ = evaluate(&config(&["a.service"], &[], HealthNetwork::None), &host);
+        assert_eq!(host.elapsed(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn health_eval_slow_commands_never_run_past_the_deadline() {
+        let host = Fake {
+            command_takes: Duration::from_secs(29),
+            ..Fake::default()
+        };
+        let cmds: &[&[&str]] = &[&["c1"], &["c2"], &["c3"], &["c4"], &["c5"]];
+        let cfg = config(&[], cmds, HealthNetwork::DefaultRoute);
+        assert!(matches!(evaluate(&cfg, &host), Verdict::Fail(_)));
+        // The fake has no reap delay, so the promised bound is exact: the
+        // deadline counted from the start, settle included.
+        let deadline = Duration::from_secs(cfg.deadline_seconds as u64);
+        assert!(host.elapsed() <= deadline, "{:?}", host.elapsed());
+    }
+
+    #[test]
+    fn health_eval_command_limit_is_clamped_to_the_budget_left() {
+        let host = Fake {
+            command_takes: Duration::from_secs(29),
+            ..Fake::default()
+        };
+        let cfg = config(&[], &[&["slow"]], HealthNetwork::DefaultRoute);
+        let _ = evaluate(&cfg, &host);
+        let limits = host.limits.borrow();
+        assert!(limits.iter().any(|l| *l < COMMAND_LIMIT), "{limits:?}");
+        assert!(
+            host.elapsed() <= Duration::from_secs(60),
+            "{:?}",
+            host.elapsed()
+        );
+    }
+
+    #[test]
+    fn health_eval_no_command_starts_once_the_deadline_is_spent() {
+        // c1 succeeds and uses up exactly the budget left after the settle
+        // delay, so c2 meets a spent deadline and must not start at all.
+        let host = Fake {
+            command_takes: Duration::from_secs(30),
+            ..Fake::default()
+        };
+        let mut cfg = config(&[], &[&["c1"], &["c2"]], HealthNetwork::None);
+        cfg.deadline_seconds = 40;
+        let Verdict::Fail(reason) = evaluate(&cfg, &host) else {
+            panic!("expected fail");
+        };
+        let limits = host.limits.borrow();
+        assert_eq!(*limits, vec![Duration::from_secs(30)], "{limits:?}");
+        assert!(
+            reason.contains("deadline spent before command `c2`"),
+            "{reason}"
+        );
+    }
+
+    /// One unit, one 25 s command and no route, so every check fails at the
+    /// route after spending 25 s.
+    fn unit_probe_run(deadline_seconds: u32) -> (Vec<Duration>, String) {
+        let host = Fake {
+            command_takes: Duration::from_secs(25),
+            units: [("a.service".to_string(), vec!["active"])].into(),
+            ..Fake::default()
+        };
+        let mut cfg = config(&["a.service"], &[&["c1"]], HealthNetwork::DefaultRoute);
+        cfg.deadline_seconds = deadline_seconds;
+        let Verdict::Fail(reason) = evaluate(&cfg, &host) else {
+            panic!("expected fail");
+        };
+        let limits = host.unit_limits.borrow().clone();
+        (limits, reason)
+    }
+
+    #[test]
+    fn health_eval_unit_probe_is_cut_to_the_budget_left() {
+        // Check 1 at 10 s, ends at 35 s; check 2 at 40 s has 5 s left.
+        let (limits, _) = unit_probe_run(45);
+        assert_eq!(limits, vec![COMMAND_LIMIT, Duration::from_secs(5)]);
+    }
+
+    #[test]
+    fn health_eval_no_unit_probe_starts_once_the_deadline_is_spent() {
+        // Check 2 lands exactly on the 40 s deadline: nothing is probed and the
+        // last real failure is the reason.
+        let (limits, reason) = unit_probe_run(40);
+        assert_eq!(limits, vec![COMMAND_LIMIT]);
+        assert!(reason.contains("no default route"), "{reason}");
     }
 
     #[test]
@@ -468,7 +776,7 @@ mod tests {
             panic!("expected fail");
         };
         assert!(reason.contains("status 3"), "{reason}");
-        assert!(reason.contains("/bin/check-it"), "{reason}");
+        assert!(reason.contains("/bin/check-it --x"), "{reason}");
     }
 
     #[test]
@@ -482,9 +790,8 @@ mod tests {
             panic!("expected fail");
         };
         assert!(reason.contains("timed out"), "{reason}");
-        let settle = Duration::from_secs(cfg.settle_seconds as u64);
         let deadline = Duration::from_secs(cfg.deadline_seconds as u64);
-        assert!(host.elapsed() <= settle + deadline + COMMAND_LIMIT);
+        assert!(host.elapsed() <= deadline + COMMAND_LIMIT);
     }
 
     #[test]
@@ -535,7 +842,8 @@ mod tests {
         cfg.deadline_seconds = 12;
         let _ = evaluate(&cfg, &host);
         let secs: Vec<u64> = host.sleeps.borrow().iter().map(|d| d.as_secs()).collect();
-        assert_eq!(secs, vec![10, 5, 5, 2]);
+        // Settle 10 s of a 12 s deadline leaves 2 s for re-checks.
+        assert_eq!(secs, vec![10, 2]);
     }
 
     #[test]
@@ -561,6 +869,46 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(gone, "background child {pid} outlived the command limit");
+    }
+
+    #[test]
+    fn health_eval_reap_gives_up_after_its_bound_on_a_child_that_has_not_exited() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let started = Instant::now();
+        assert!(!reap_within(&mut child, Duration::from_millis(100)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = child.kill();
+        assert!(reap_within(&mut child, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn health_eval_signalled_group_that_does_not_exit_is_given_up_within_the_bound() {
+        // SIGCONT stands in for a SIGKILL the child cannot act on (a process in
+        // uninterruptible I/O): the reap must still give up after its bound.
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let reaped =
+                signal_group_and_reap(&mut child, libc::SIGCONT, Duration::from_millis(100));
+            let _ = tx.send(reaped);
+            child
+        });
+        let reaped = rx.recv_timeout(Duration::from_secs(5));
+        // SAFETY: killing the sleep this test spawned, in its own group.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+        assert_eq!(
+            reaped,
+            Ok(false),
+            "the reap did not give up within its bound"
+        );
+        let _ = waiter.join().unwrap().wait();
     }
 
     #[test]
@@ -617,6 +965,42 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         assert!(!ipv6_default_route(V6_LINKLOCAL));
     }
 
+    // `ip route add unreachable default`: the kernel sets RTF_REJECT and
+    // still reports UP.
+    const V4_REJECT: &str =
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+*\t00000000\t00000000\t0201\t0\t0\t0\t00000000\t0\t0\t0\n";
+    // Synthetic and defensive: the kernel prints IPv6 reject defaults with UP
+    // clear (00200200, as V6_LO_NULL), but a row with UP and REJECT must not
+    // count either.
+    const V6_REJECT: &str = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000400 00000001 00000000 00200201 lo\n";
+    const V6_DOWN: &str = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000002 eth0\n";
+    // The kernel's null-entry rows in /proc/net/ipv6_route: REJECT|NONEXTHOP,
+    // UP clear.
+    const V6_LO_NULL: &str = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo\n\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo\n";
+
+    #[test]
+    fn default_route_v4_unreachable_default_is_absent() {
+        assert!(!ipv4_default_route(V4_REJECT));
+    }
+
+    #[test]
+    fn default_route_v6_reject_default_is_absent() {
+        assert!(!ipv6_default_route(V6_REJECT));
+    }
+
+    #[test]
+    fn default_route_v6_row_with_up_bit_clear_is_absent() {
+        assert!(!ipv6_default_route(V6_DOWN));
+    }
+
+    #[test]
+    fn default_route_v6_lo_null_rows_are_absent_and_a_good_default_beside_them_is_present() {
+        assert!(!ipv6_default_route(V6_LO_NULL));
+        assert!(ipv6_default_route(&format!("{V6_LO_NULL}{V6_DEFAULT}")));
+    }
+
     // --- run_gate ---
 
     use crate::os_update::{PendingLoad, PendingUpdate};
@@ -631,6 +1015,9 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         calls: RefCell<Vec<&'static str>>,
         records: RefCell<Vec<OutcomeRecord>>,
         now: Cell<Duration>,
+        reboot_error: Option<String>,
+        clear_error: Option<String>,
+        last: Option<OutcomeRecord>,
     }
 
     impl GateFake {
@@ -644,6 +1031,9 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
                 calls: RefCell::new(Vec::new()),
                 records: RefCell::new(Vec::new()),
                 now: Cell::new(Duration::ZERO),
+                reboot_error: None,
+                clear_error: None,
+                last: None,
             }
         }
         fn calls(&self) -> Vec<&'static str> {
@@ -657,7 +1047,7 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
     }
 
     impl HealthHost for GateFake {
-        fn unit_state(&self, _unit: &str) -> String {
+        fn unit_state(&self, _unit: &str, _limit: Duration) -> String {
             self.unit.to_string()
         }
         fn run_command(&self, _argv: &[String], _limit: Duration) -> CommandOutcome {
@@ -683,6 +1073,13 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
             self.calls.borrow_mut().push("load_marker");
             self.load.borrow_mut().take().expect("marker loaded twice")
         }
+        fn last_outcome(&self) -> Option<OutcomeRecord> {
+            self.calls.borrow_mut().push("last_outcome");
+            self.last.clone()
+        }
+        fn boot_id(&self) -> Option<String> {
+            Some("boot-now".to_string())
+        }
         fn commit(&self, _marker: &PendingUpdate) -> Result<(), String> {
             self.calls.borrow_mut().push("commit");
             self.commit.clone()
@@ -695,23 +1092,30 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
             self.calls.borrow_mut().push("record");
             self.records.borrow_mut().push(record);
         }
-        fn clear_marker(&self) {
+        fn clear_marker(&self) -> Result<(), String> {
             self.calls.borrow_mut().push("clear_marker");
+            match &self.clear_error {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            }
         }
         fn reboot(&self) -> Result<(), String> {
             self.calls.borrow_mut().push("reboot");
-            Ok(())
+            match &self.reboot_error {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            }
         }
     }
 
     fn marker(phase: &str, health: bool) -> PendingUpdate {
         let health_json = if health {
-            r#","health":{"units":["a.service"],"settle_seconds":0,"deadline_seconds":0}"#
+            r#","health":{"units":["a.service"],"settle_seconds":0,"deadline_seconds":30}"#
         } else {
             ""
         };
         serde_json::from_str(&format!(
-            r#"{{"os_build_id":"build-7","verify":null,"rollback":null,"previous_slot":"a","new_slot":"b","phase":"{phase}"{health_json}}}"#
+            r#"{{"os_build_id":"build-7","verify":null,"rollback":null,"previous_slot":"a","new_slot":"b","update_id":"u-7","phase":"{phase}"{health_json}}}"#
         ))
         .unwrap()
     }
@@ -724,7 +1128,7 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
     fn health_gate_in_initrd_calls_nothing_else() {
         let mut host = present("trial", true);
         host.initrd = true;
-        assert!(matches!(run_gate(&host), GateExit::Nothing(_)));
+        assert!(matches!(run_gate(&host), GateExit::Nothing(..)));
         assert_eq!(host.calls(), vec!["in_initrd"]);
     }
 
@@ -732,7 +1136,10 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
     fn health_gate_no_marker_is_nothing_and_changes_nothing() {
         let host = GateFake::new(PendingLoad::Missing);
         let exit = run_gate(&host);
-        assert_eq!(exit, GateExit::Nothing("no update pending".to_string()));
+        assert_eq!(
+            exit,
+            GateExit::Nothing(Skipped::Idle, "no update pending".to_string())
+        );
         assert_eq!(host.calls(), vec!["in_initrd", "load_marker"]);
     }
 
@@ -740,7 +1147,7 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
     fn health_gate_marker_outside_trial_is_nothing_and_changes_nothing() {
         for phase in ["writing", "activated", "rejected"] {
             let host = present(phase, true);
-            assert!(matches!(run_gate(&host), GateExit::Nothing(_)), "{phase}");
+            assert!(matches!(run_gate(&host), GateExit::Nothing(..)), "{phase}");
             assert_eq!(host.calls(), vec!["in_initrd", "load_marker"], "{phase}");
         }
     }
@@ -750,7 +1157,7 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         let host = GateFake::new(PendingLoad::Unreadable(
             "cannot parse pending-update marker /x/pending-update.json: eof".to_string(),
         ));
-        let GateExit::Nothing(msg) = run_gate(&host) else {
+        let GateExit::Nothing(Skipped::Unreadable, msg) = run_gate(&host) else {
             panic!("expected Nothing");
         };
         assert!(msg.contains("/x/pending-update.json"), "{msg}");
@@ -766,6 +1173,7 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
             vec![
                 "in_initrd",
                 "load_marker",
+                "last_outcome",
                 "commit",
                 "record",
                 "clear_marker"
@@ -789,6 +1197,7 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
             vec![
                 "in_initrd",
                 "load_marker",
+                "last_outcome",
                 "commit",
                 "record",
                 "clear_marker"
@@ -801,12 +1210,16 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
     fn health_gate_commit_error_records_commit_failed_without_rollback_or_reboot() {
         let mut host = present("trial", true);
         host.commit = Err("efibootmgr broke".to_string());
-        assert_eq!(run_gate(&host), GateExit::CommitFailed);
+        assert_eq!(
+            run_gate(&host),
+            GateExit::CommitFailed("efibootmgr broke".to_string())
+        );
         assert_eq!(
             host.calls(),
             vec![
                 "in_initrd",
                 "load_marker",
+                "last_outcome",
                 "commit",
                 "record",
                 "clear_marker"
@@ -821,12 +1234,13 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
     fn health_gate_failing_condition_rolls_back_records_clears_then_reboots() {
         let mut host = present("trial", true);
         host.unit = "failed";
-        assert_eq!(run_gate(&host), GateExit::RolledBack);
+        assert!(matches!(run_gate(&host), GateExit::RolledBack(_)));
         assert_eq!(
             host.calls(),
             vec![
                 "in_initrd",
                 "load_marker",
+                "last_outcome",
                 "rollback",
                 "record",
                 "clear_marker",
@@ -847,12 +1261,13 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         let mut host = present("trial", true);
         host.unit = "failed";
         host.rollback = Ok(false);
-        assert_eq!(run_gate(&host), GateExit::FailedNoRollback);
+        assert!(matches!(run_gate(&host), GateExit::FailedNoRollback(_)));
         assert_eq!(
             host.calls(),
             vec![
                 "in_initrd",
                 "load_marker",
+                "last_outcome",
                 "rollback",
                 "record",
                 "clear_marker"
@@ -868,12 +1283,13 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         let mut host = present("trial", true);
         host.unit = "failed";
         host.rollback = Err("slot write refused".to_string());
-        assert_eq!(run_gate(&host), GateExit::RollbackFailed);
+        assert!(matches!(run_gate(&host), GateExit::RollbackFailed(_)));
         assert_eq!(
             host.calls(),
             vec![
                 "in_initrd",
                 "load_marker",
+                "last_outcome",
                 "rollback",
                 "record",
                 "clear_marker"
@@ -881,16 +1297,215 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         );
         let r = host.record_of();
         assert_eq!(r.outcome, Outcome::RollbackFailed);
-        assert_eq!(r.reason.as_deref(), Some("slot write refused"));
+        assert_eq!(
+            r.reason.as_deref(),
+            Some("unit a.service is failed; rollback failed: slot write refused")
+        );
     }
 
     #[test]
-    fn health_gate_exit_codes() {
-        assert_eq!(GateExit::Nothing(String::new()).exit_code(), 0);
+    fn health_gate_failed_reboot_after_a_moved_rollback_exits_1_with_the_outcome_recorded() {
+        let mut host = present("trial", true);
+        host.unit = "failed";
+        host.reboot_error = Some("systemctl reboot exited 1".to_string());
+        let exit = run_gate(&host);
+        assert_eq!(exit.exit_code(), 1, "{exit:?}");
+        assert_eq!(host.calls().last(), Some(&"reboot"));
+        assert_eq!(host.record_of().outcome, Outcome::RolledBack);
+    }
+
+    #[test]
+    fn health_gate_rollback_error_reason_keeps_the_failing_condition_and_the_error() {
+        let mut host = present("trial", true);
+        host.unit = "failed";
+        host.rollback = Err("slot write refused".to_string());
+        run_gate(&host);
+        let reason = host.record_of().reason.unwrap();
+        assert!(
+            reason.contains("unit a.service is failed") && reason.contains("slot write refused"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn health_gate_with_a_marker_that_cannot_be_cleared_after_rollback_exits_1_and_does_not_reboot()
+    {
+        let mut host = present("trial", true);
+        host.unit = "failed";
+        host.clear_error = Some("read-only file system".to_string());
+        let exit = run_gate(&host);
+        assert!(matches!(exit, GateExit::MarkerNotCleared(_)), "{exit:?}");
+        assert_eq!(exit.exit_code(), 1);
+        assert_eq!(
+            host.calls(),
+            vec![
+                "in_initrd",
+                "load_marker",
+                "last_outcome",
+                "rollback",
+                "record",
+                "clear_marker"
+            ]
+        );
+        assert_eq!(host.record_of().outcome, Outcome::RolledBack);
+    }
+
+    #[test]
+    fn health_gate_verified_with_a_marker_that_cannot_be_cleared_exits_1_naming_the_error() {
+        let mut host = present("trial", true);
+        host.clear_error = Some("read-only file system".to_string());
+        let exit = run_gate(&host);
+        assert_eq!(exit.exit_code(), 1);
+        assert!(exit.message().contains("verified"), "{exit:?}");
+        assert!(exit.message().contains("read-only file system"), "{exit:?}");
+        assert_eq!(host.record_of().outcome, Outcome::Verified);
+    }
+
+    /// A record this marker's own update wrote earlier (same update_id).
+    fn own_record(outcome: Outcome, boot_id: &str) -> OutcomeRecord {
+        let mut r = OutcomeRecord::for_marker(&marker("trial", true), outcome);
+        r.boot_id = Some(boot_id.to_string());
+        r
+    }
+
+    #[test]
+    fn health_gate_trial_already_recorded_verified_is_cleared_without_evaluating_or_rolling_back() {
+        let mut host = present("trial", true);
+        host.unit = "failed";
+        host.last = Some(own_record(Outcome::Verified, "boot-now"));
+        let exit = run_gate(&host);
+        assert!(
+            matches!(exit, GateExit::Nothing(Skipped::Idle, _)),
+            "{exit:?}"
+        );
+        assert_eq!(
+            host.calls(),
+            vec!["in_initrd", "load_marker", "last_outcome", "clear_marker"]
+        );
+        assert!(host.records.borrow().is_empty());
+    }
+
+    #[test]
+    fn health_gate_verified_record_of_another_build_does_not_skip_the_gate() {
+        let mut host = present("trial", true);
+        host.unit = "failed";
+        let mut last = own_record(Outcome::Verified, "boot-now");
+        last.os_build_id = Some("build-6".to_string());
+        host.last = Some(last);
+        assert!(matches!(run_gate(&host), GateExit::RolledBack(_)));
+    }
+
+    #[test]
+    fn health_gate_stale_verified_record_of_an_earlier_update_of_the_same_build_and_slot_does_not_skip_the_gate(
+    ) {
+        // A reinstall of build-7 to slot b: the last record is the earlier
+        // update's, with the same build and slot but another update_id.
+        let mut host = present("trial", true);
+        host.unit = "failed";
+        let mut last = own_record(Outcome::Verified, "boot-earlier");
+        last.update_id = Some("u-earlier".to_string());
+        host.last = Some(last);
+        assert!(matches!(run_gate(&host), GateExit::RolledBack(_)));
+        assert!(host.calls().contains(&"rollback"));
+    }
+
+    #[test]
+    fn health_gate_verified_record_without_an_update_id_does_not_skip_the_gate() {
+        let mut host = present("trial", true);
+        host.unit = "failed";
+        let mut last = own_record(Outcome::Verified, "boot-now");
+        last.update_id = None;
+        host.last = Some(last);
+        assert!(matches!(run_gate(&host), GateExit::RolledBack(_)));
+    }
+
+    #[test]
+    fn health_gate_verified_record_of_the_same_update_on_another_slot_does_not_skip_the_gate() {
+        let mut host = present("trial", true);
+        host.unit = "failed";
+        let mut last = own_record(Outcome::Verified, "boot-now");
+        last.new_slot = Some("a".to_string());
+        host.last = Some(last);
+        assert!(matches!(run_gate(&host), GateExit::RolledBack(_)));
+        assert!(host.calls().contains(&"rollback"));
+    }
+
+    #[test]
+    fn health_gate_trial_already_rolled_back_this_boot_is_never_committed_and_reboots_after_the_clear(
+    ) {
+        // The gate rolled back, the clear failed, and the gate runs again in
+        // the same boot with the conditions holding now.
+        let mut host = present("trial", true);
+        host.last = Some(own_record(Outcome::RolledBack, "boot-now"));
+        let exit = run_gate(&host);
+        assert!(
+            matches!(exit, GateExit::Nothing(Skipped::Idle, _)),
+            "{exit:?}"
+        );
+        assert_eq!(
+            host.calls(),
+            vec![
+                "in_initrd",
+                "load_marker",
+                "last_outcome",
+                "clear_marker",
+                "reboot"
+            ]
+        );
+        assert!(host.records.borrow().is_empty());
+    }
+
+    #[test]
+    fn health_gate_trial_rolled_back_in_an_earlier_boot_is_cleared_without_another_reboot() {
+        let mut host = present("trial", true);
+        host.last = Some(own_record(Outcome::RolledBack, "boot-earlier"));
+        run_gate(&host);
+        assert_eq!(
+            host.calls(),
+            vec!["in_initrd", "load_marker", "last_outcome", "clear_marker"]
+        );
+    }
+
+    #[test]
+    fn health_gate_trial_already_decided_as_a_failure_is_only_cleared_never_rerun_or_committed() {
+        for outcome in [
+            Outcome::RollbackFailed,
+            Outcome::FailedNoRollback,
+            Outcome::CommitFailed,
+        ] {
+            let mut host = present("trial", true);
+            host.last = Some(own_record(outcome, "boot-now"));
+            run_gate(&host);
+            assert_eq!(
+                host.calls(),
+                vec!["in_initrd", "load_marker", "last_outcome", "clear_marker"],
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_gate_already_decided_trial_whose_marker_still_cannot_be_cleared_exits_1() {
+        let mut host = present("trial", true);
+        host.last = Some(own_record(Outcome::RolledBack, "boot-now"));
+        host.clear_error = Some("read-only file system".to_string());
+        let exit = run_gate(&host);
+        assert!(matches!(exit, GateExit::MarkerNotCleared(_)), "{exit:?}");
+        assert!(!host.calls().contains(&"reboot"));
+        assert!(!host.calls().contains(&"commit"));
+    }
+
+    #[test]
+    fn health_gate_failures_exit_1_and_idle_verified_or_rolled_back_exit_0() {
+        let s = String::new;
+        assert_eq!(GateExit::Nothing(Skipped::Idle, s()).exit_code(), 0);
+        assert_eq!(GateExit::Nothing(Skipped::Unreadable, s()).exit_code(), 0);
         assert_eq!(GateExit::Verified.exit_code(), 0);
-        assert_eq!(GateExit::RolledBack.exit_code(), 0);
-        assert_eq!(GateExit::CommitFailed.exit_code(), 1);
-        assert_eq!(GateExit::FailedNoRollback.exit_code(), 1);
-        assert_eq!(GateExit::RollbackFailed.exit_code(), 1);
+        assert_eq!(GateExit::RolledBack(s()).exit_code(), 0);
+        assert_eq!(GateExit::CommitFailed(s()).exit_code(), 1);
+        assert_eq!(GateExit::FailedNoRollback(s()).exit_code(), 1);
+        assert_eq!(GateExit::RollbackFailed(s()).exit_code(), 1);
+        assert_eq!(GateExit::RebootFailed(s()).exit_code(), 1);
+        assert_eq!(GateExit::MarkerNotCleared(s()).exit_code(), 1);
     }
 }

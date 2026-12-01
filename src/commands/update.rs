@@ -38,8 +38,8 @@ impl SystemGateHost {
 }
 
 impl HealthHost for SystemGateHost {
-    fn unit_state(&self, unit: &str) -> String {
-        self.health.unit_state(unit)
+    fn unit_state(&self, unit: &str, limit: Duration) -> String {
+        self.health.unit_state(unit, limit)
     }
     fn run_command(&self, argv: &[String], limit: Duration) -> CommandOutcome {
         self.health.run_command(argv, limit)
@@ -62,21 +62,36 @@ impl GateHost for SystemGateHost {
     fn load_marker(&self) -> PendingLoad {
         os_update::load_pending_update_from(&self.marker)
     }
+    fn last_outcome(&self) -> Option<OutcomeRecord> {
+        match outcome::load(&outcome::outcome_path(&self.base)) {
+            Loaded::Present(record) => Some(record),
+            Loaded::Missing | Loaded::Unreadable(_) => None,
+        }
+    }
+    fn boot_id(&self) -> Option<String> {
+        outcome::current_boot_id()
+    }
     fn commit(&self, marker: &PendingUpdate) -> Result<(), String> {
         os_update::commit_os_update(marker, true).map_err(|e| e.to_string())
     }
     fn rollback(&self, marker: &PendingUpdate) -> Result<bool, String> {
-        os_update::run_rollback_actions(marker, true).map_err(|e| e.to_string())
+        let moved = os_update::run_rollback_actions(marker, true).map_err(|e| e.to_string())?;
+        if moved {
+            match os_update::restore_previous_runtime(marker, &self.base) {
+                Ok(Some(id)) => println!("    Restored the previous runtime {id}"),
+                Ok(None) => {}
+                Err(e) => eprintln!("warning: {e}"),
+            }
+        }
+        Ok(moved)
     }
     fn record(&self, record: OutcomeRecord) {
         if let Err(e) = outcome::save(&outcome::outcome_path(&self.base), &record) {
             eprintln!("warning: could not record the update outcome: {e}");
         }
     }
-    fn clear_marker(&self) {
-        if let Err(e) = os_update::clear_pending_update_at(&self.marker) {
-            eprintln!("warning: could not remove the pending-update marker: {e}");
-        }
+    fn clear_marker(&self) -> Result<(), String> {
+        os_update::clear_pending_update_at(&self.marker).map_err(|e| e.to_string())
     }
     fn reboot(&self) -> Result<(), String> {
         if std::env::var("AVOCADO_TEST_MODE").is_ok() {
@@ -139,14 +154,17 @@ pub fn handle_command(matches: &ArgMatches, config: &Config, output: &OutputMana
         Some(("health-check", _)) => {
             let base = config.get_avocado_base_dir();
             let exit = health_gate::run_gate(&SystemGateHost::new(Path::new(&base)));
-            if let health_gate::GateExit::Nothing(msg) = &exit {
-                // An unreadable marker also lands here; its message goes to
-                // stderr so the unit log shows it while the exit stays 0.
-                if msg.starts_with("no update pending") || msg.starts_with("update is not") {
-                    println!("{msg}");
-                } else {
-                    eprintln!("{msg}");
-                }
+            // One line per run naming the decision: on stdout when the run
+            // succeeded, on stderr for a failure or an unreadable marker.
+            let to_stderr = exit.exit_code() != 0
+                || matches!(
+                    exit,
+                    health_gate::GateExit::Nothing(health_gate::Skipped::Unreadable, _)
+                );
+            if to_stderr {
+                eprintln!("{}", exit.message());
+            } else {
+                println!("{}", exit.message());
             }
             std::process::exit(exit.exit_code());
         }
@@ -167,6 +185,29 @@ mod tests {
         rec.reason = Some("unit foo.service not active".to_string());
         rec.os_build_id = Some("build-abc123".to_string());
         rec
+    }
+
+    #[test]
+    fn gate_rollback_that_moved_restores_the_previous_runtime() {
+        let dir = TempDir::new().unwrap();
+        for id in ["r1", "r2"] {
+            std::fs::create_dir_all(dir.path().join("runtimes").join(id)).unwrap();
+        }
+        std::os::unix::fs::symlink("runtimes/r2", dir.path().join("active")).unwrap();
+        let marker: PendingUpdate = serde_json::from_str(
+            r#"{"os_build_id":"b","verify":null,"previous_slot":"a","new_slot":"b",
+                "rollback":[{"type":"command","command":["true"]}],
+                "previous_runtime_id":"r1","promoted_runtime_id":"r2"}"#,
+        )
+        .unwrap();
+
+        let moved = SystemGateHost::new(dir.path()).rollback(&marker);
+
+        assert_eq!(moved, Ok(true));
+        assert_eq!(
+            std::fs::read_link(dir.path().join("active")).unwrap(),
+            Path::new("runtimes/r1")
+        );
     }
 
     #[test]

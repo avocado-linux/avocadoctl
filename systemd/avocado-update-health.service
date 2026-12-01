@@ -5,6 +5,9 @@ After=multi-user.target avocadoctl.socket
 
 [Service]
 Type=oneshot
+# Backstop for the gate's own checks, which end within the health deadline
+# (at most 3600 s, settle included) plus a 5 s reap. It does not bound the
+# manifest's commit and rollback slot actions, which have no time limit.
 TimeoutStartSec=7800
 ExecStart=/usr/bin/avocadoctl update health-check
 

@@ -130,6 +130,8 @@ fn update_cli_health_check_fail_rolls_back_and_records_reason() {
         status["reason"].as_str().unwrap_or("").contains("false"),
         "{status}"
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("rolled_back"), "{stdout}");
 }
 
 #[test]
@@ -146,6 +148,8 @@ fn update_cli_health_check_fail_without_rollback_exits_1() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(!marker_path(dir.path()).exists(), "marker not cleared");
     assert_eq!(status_json(dir.path())["outcome"], "failed_no_rollback");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed_no_rollback"), "{stderr}");
 }
 
 #[test]
@@ -172,7 +176,7 @@ fn update_cli_status_corrupt_record_exits_nonzero_naming_file() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("last-update-outcome.json"), "not json").unwrap();
     let out = run_in(dir.path(), &["update", "status"]);
-    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("last-update-outcome.json"), "{stderr}");
 }

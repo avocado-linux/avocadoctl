@@ -654,6 +654,14 @@ fn run_update(
         return Ok((UpdateOutcome::AlreadyCurrent, accepted));
     }
 
+    // An OS update during the health trial is refused here, before anything is
+    // installed or a runtime directory is staged, not first inside the OS
+    // apply: by then the failure cleanup below would already be in play.
+    if !os_requirement_satisfied(&new_manifest, base_dir) {
+        crate::os_update::ensure_not_in_trial(base_dir)
+            .map_err(|e| UpdateError::StagingFailed(format!("OS update failed: {e}")))?;
+    }
+
     staging::install_images_from_staging(
         &new_manifest,
         &staging_dir,
@@ -670,6 +678,9 @@ fn run_update(
         .preflight(base_dir)
         .map_err(UpdateError::StagingFailed)?;
 
+    // A runtime directory that was already on disk may be the one a rollback
+    // returns to; the failure cleanup below only removes what this apply made.
+    let runtime_preexisted = base_dir.join("runtimes").join(&new_manifest.id).exists();
     staging::stage_manifest(&new_manifest, &manifest_content, base_dir, verbose)
         .map_err(|e| UpdateError::StagingFailed(e.to_string()))?;
 
@@ -694,7 +705,7 @@ fn run_update(
         &policy.apply_options(),
     );
 
-    if result.is_err() {
+    if result.is_err() && !runtime_preexisted {
         let runtime_dir = base_dir.join("runtimes").join(&new_manifest.id);
         if runtime_dir.exists() {
             eprintln!(
@@ -3662,6 +3673,107 @@ mod tests {
         assert!(bundle_was_requested(&paths), "not fetched: {paths:?}");
     }
 
+    /// A base dir whose marker is in the health trial, with the bundle the
+    /// manifest names already in images/ so nothing short of the trial
+    /// refusal stops the run before the OS apply.
+    fn trial_base(body: &[u8]) -> tempfile::TempDir {
+        let tmp = harness_base();
+        fs::create_dir_all(tmp.path().join(IMAGES_DIR_NAME)).unwrap();
+        fs::write(
+            tmp.path()
+                .join(IMAGES_DIR_NAME)
+                .join(format!("{STREAM_IMAGE_ID}.raw")),
+            body,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("pending-update.json"),
+            r#"{"os_build_id":"running","verify":null,"rollback":null,"previous_slot":"a","phase":"trial"}"#,
+        )
+        .unwrap();
+        tmp
+    }
+
+    fn update_during_trial(repo: &TestRepo, base: &Path) -> (String, Vec<String>) {
+        let (url, seen) = serve_repo(repo.files());
+        let result = perform_update(
+            &url,
+            base,
+            None,
+            None,
+            true,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        );
+        let paths = seen.lock().unwrap().clone();
+        (staging_failure(result), paths)
+    }
+
+    #[test]
+    fn trial_refusal_keeps_a_runtime_directory_that_existed_before_the_apply() {
+        let body = b"not a real bundle";
+        let sha = sha256_hex(body);
+        let repo =
+            TestRepo::new().with_os_bundle(STREAM_IMAGE_ID, &sha, Some((&sha, body.len() as u64)));
+        let tmp = trial_base(body);
+        let runtime_dir = tmp.path().join("runtimes").join(repo.runtime_id());
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::write(runtime_dir.join("keep-me"), "previous runtime").unwrap();
+
+        let (msg, paths) = update_during_trial(&repo, tmp.path());
+
+        assert!(msg.contains("health trial"), "{msg}");
+        assert!(runtime_dir.join("keep-me").exists(), "runtime dir removed");
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+    }
+
+    #[test]
+    fn a_failed_os_apply_keeps_a_runtime_directory_that_existed_before_it() {
+        let body = b"not a real bundle";
+        let sha = sha256_hex(body);
+        let repo =
+            TestRepo::new().with_os_bundle(STREAM_IMAGE_ID, &sha, Some((&sha, body.len() as u64)));
+        let tmp = trial_base(body);
+        fs::remove_file(tmp.path().join("pending-update.json")).unwrap();
+        let runtime_dir = tmp.path().join("runtimes").join(repo.runtime_id());
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::write(runtime_dir.join("keep-me"), "previous runtime").unwrap();
+        let (url, _seen) = serve_repo(repo.files());
+
+        let result = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            true,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        );
+
+        // The harness serves no bundle, so the OS apply fails at the fetch.
+        assert!(
+            matches!(result, Err(UpdateError::FetchFailed(..))),
+            "{result:?}"
+        );
+        assert!(runtime_dir.join("keep-me").exists(), "runtime dir removed");
+    }
+
+    #[test]
+    fn trial_refusal_comes_before_the_runtime_directory_is_created() {
+        let body = b"not a real bundle";
+        let sha = sha256_hex(body);
+        let repo =
+            TestRepo::new().with_os_bundle(STREAM_IMAGE_ID, &sha, Some((&sha, body.len() as u64)));
+        let tmp = trial_base(body);
+
+        let (msg, _) = update_during_trial(&repo, tmp.path());
+
+        assert!(msg.contains("health trial"), "{msg}");
+        assert!(!tmp.path().join("runtimes").join(repo.runtime_id()).exists());
+    }
+
     #[test]
     fn streaming_digest_expectation_is_the_signed_length_and_sha256() {
         let target: tough::schema::Target = serde_json::from_value(serde_json::json!({
@@ -4464,6 +4576,54 @@ mod tests {
         let mut config = Config::default();
         config.avocado.update.verify_written = false;
         assert!(!apply_options(&config).verify_written);
+    }
+
+    /// Run an update whose OS bundle is not a real bundle, so the OS apply is
+    /// reached and fails, with `verify_written` off. Returns what the apply
+    /// was given.
+    fn apply_options_reaching_the_os_apply(stream: bool) -> crate::os_update::ApplyOptions {
+        let body = b"not a real bundle";
+        let sha = sha256_hex(body);
+        let repo =
+            TestRepo::new().with_os_bundle(STREAM_IMAGE_ID, &sha, Some((&sha, body.len() as u64)));
+        let mut files = repo.files();
+        files.insert(format!("targets/{STREAM_IMAGE_ID}.raw"), body.to_vec());
+        let (url, _seen) = serve_repo(files);
+        let tmp = harness_base();
+        fs::create_dir_all(tmp.path().join(IMAGES_DIR_NAME)).unwrap();
+        fs::write(
+            tmp.path()
+                .join(IMAGES_DIR_NAME)
+                .join(format!("{STREAM_IMAGE_ID}.raw")),
+            body,
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.avocado.update.verify_written = false;
+
+        let result = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            stream,
+            false,
+            0,
+            &UpdatePolicy::from_config(&config),
+        );
+
+        assert!(result.is_err(), "{result:?}");
+        crate::os_update::last_apply_options().expect("the OS apply was not reached")
+    }
+
+    #[test]
+    fn verify_written_false_reaches_the_staged_os_apply() {
+        assert!(!apply_options_reaching_the_os_apply(false).verify_written);
+    }
+
+    #[test]
+    fn verify_written_false_reaches_the_streamed_os_apply() {
+        assert!(!apply_options_reaching_the_os_apply(true).verify_written);
     }
 
     #[test]
