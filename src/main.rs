@@ -1,3 +1,4 @@
+pub mod boot_verify;
 mod commands;
 mod config;
 pub mod ext_diff;
