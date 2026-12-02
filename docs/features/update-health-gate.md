@@ -53,7 +53,10 @@ removal did not. `update health-check` does not decide again: a committed
 update is never rolled back and a failed one is never committed. It only
 retries removing the marker, and reboots only after a `rolled_back` recorded in
 this same boot. An outcome of an earlier update of the same build and slot
-never matches, nor does a marker without an `update_id`. When the boot pass
+never matches, nor does a marker without an `update_id`. The boot pass applies
+the same rule to a `trial` marker: it only removes it, so a power cut between
+the gate's `rolled_back` record and the marker removal costs no second reboot
+and does not replace the gate's reason. When the boot pass
 cannot rewrite the marker into the trial, it commits as an image without the
 gate would and records the note `trial unavailable`.
 
