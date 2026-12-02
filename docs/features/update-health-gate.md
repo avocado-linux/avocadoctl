@@ -273,6 +273,17 @@ that first update shows `verified` and the commit is the immediate one.
 The marker crosses `avocadoctl` versions safely: every new field is optional,
 existing names do not change, and a missing `phase` reads as `activated`.
 
+## Known limits
+
+The boot pass promotes the update's runtime when the trial starts, so the
+active runtime already names it while the gate is still deciding. A device
+agent reports the active runtime when it connects, and Avocado Connect marks a
+deployment's device as applied, and can complete the deployment, once the
+reported runtime matches. A gate rollback minutes later restores the previous
+runtime, but the deployment stays shown as applied while the device runs the
+previous one. Closing this needs the device to report the trial, so the cloud
+waits for the commit; that is a follow-up, not part of this change.
+
 ## Integrator checklist
 
 - [ ] Install and enable `avocado-update-health.service` in the image (recipe
