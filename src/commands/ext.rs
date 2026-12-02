@@ -472,6 +472,12 @@ impl RealBootHost<'_> {
     }
 }
 
+/// Whether a rollback should say it left the active runtime alone: the update
+/// brought a runtime and no previous one was put back in its place.
+fn says_kept_active_runtime(marker: &crate::os_update::PendingUpdate, restored: bool) -> bool {
+    marker.runtime_id.is_some() && !restored
+}
+
 impl crate::boot_verify::BootHost for RealBootHost<'_> {
     fn commit(&self, marker: &crate::os_update::PendingUpdate) -> Result<(), String> {
         self.output
@@ -495,16 +501,19 @@ impl crate::boot_verify::BootHost for RealBootHost<'_> {
             self.output
                 .error("OS Update", &format!("Rollback failed: {e}"));
         }
+        let mut restored = false;
         if matches!(result, Ok(true)) {
             match crate::os_update::restore_previous_runtime(marker, self.base_path) {
-                Ok(Some(id)) => self
-                    .output
-                    .step("OS Update", &format!("Restored the previous runtime {id}")),
+                Ok(Some(id)) => {
+                    restored = true;
+                    self.output
+                        .step("OS Update", &format!("Restored the previous runtime {id}"))
+                }
                 Ok(None) => {}
                 Err(e) => self.output.error("OS Update", &e),
             }
         }
-        if marker.runtime_id.is_some() {
+        if says_kept_active_runtime(marker, restored) {
             self.output.step(
                 "OS Update",
                 "Keeping current active runtime (OS update did not succeed)",
@@ -4760,6 +4769,26 @@ mod tests {
             std::fs::read_link(dir.path().join("active")).unwrap(),
             std::path::Path::new("runtimes/r1")
         );
+    }
+
+    #[test]
+    fn a_rollback_that_restored_a_runtime_does_not_say_it_kept_the_active_one() {
+        let marker: crate::os_update::PendingUpdate = serde_json::from_str(
+            r#"{"os_build_id":"b","verify":null,"previous_slot":"a","runtime_id":"r2"}"#,
+        )
+        .unwrap();
+
+        assert!(!super::says_kept_active_runtime(&marker, true));
+        assert!(super::says_kept_active_runtime(&marker, false));
+    }
+
+    #[test]
+    fn a_rollback_of_an_os_only_update_says_nothing_about_runtimes() {
+        let marker: crate::os_update::PendingUpdate =
+            serde_json::from_str(r#"{"os_build_id":"b","verify":null,"previous_slot":"a"}"#)
+                .unwrap();
+
+        assert!(!super::says_kept_active_runtime(&marker, false));
     }
 
     #[test]
