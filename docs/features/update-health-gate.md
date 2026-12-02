@@ -81,10 +81,12 @@ way, because the new slot's `avocadoctl` reads it after the reboot and can be
 older than the one that wrote it.
 
 Do not use `systemctl is-system-running` as a health command. The gate is a
-`Type=oneshot` unit wanted by `multi-user.target`, so its start job is part of
-the boot transaction, and the manager reports `starting` until that job ends.
-The command fails on every check and a healthy update is rolled back. Check the
-units you care about with `units`, or with a command that tests them directly.
+`Type=exec` unit wanted by `multi-user.target`, so the manager still reports
+`starting` while any other unit's start job is pending, and `degraded` once any
+unit has failed. The answer depends on when the command runs, so it fails a
+healthy update as readily as it passes a broken one, and a healthy update is
+rolled back. Check the units you care about with `units`, or with a command
+that tests them directly.
 
 The gate enforces its own deadline: no unit probe or command starts once the
 deadline is spent, and each one's 30 second limit is cut to the time left, so a
@@ -93,10 +95,10 @@ killed with its process group; it is waited for at most 5 seconds and is then
 left behind with a warning. The gate's own checks therefore end within the
 deadline (at most 3600 seconds, settle included) plus that 5 second wait.
 
-The shipped unit sets `TimeoutStartSec=7800` as a backstop for those checks,
+The shipped unit sets `RuntimeMaxSec=7800` as a backstop for those checks,
 far above their bound. It does not bound the manifest's `commit` and `rollback`
 slot actions that follow: this change puts no time limit on them, so a hung
-slot action is stopped only by that timeout, before the outcome is recorded and
+slot action is stopped only by that limit, before the outcome is recorded and
 the marker removed, and the next boot finds the `trial` marker again.
 
 Exit status of `update health-check`: 0 when nothing was pending, the update is
@@ -241,7 +243,7 @@ this guide gives no number.
 ## The unit and the recipe
 
 The unit ships in this repository as `systemd/avocado-update-health.service`:
-a `Type=oneshot` unit that runs `/usr/bin/avocadoctl update health-check`
+a `Type=exec` unit that runs `/usr/bin/avocadoctl update health-check`
 after `avocadoctl.socket`, is skipped in the initrd
 (`ConditionPathExists=!/etc/initrd-release`) and is wanted by
 `multi-user.target`. Its default dependencies order it after `sysinit.target`,
@@ -250,6 +252,16 @@ which is after the real-root boot pass. It is deliberately not ordered after
 the target pending, the gate would never start, and a slot that booted but
 cannot do its job would stay in `trial`. The settle delay and the deadline
 absorb units that are still starting.
+
+It is `Type=exec` and not `Type=oneshot` because a target gains an implicit
+`After=` on every unit it wants unless the two are already ordered. A oneshot
+start job lasts the whole run, so `multi-user.target` would wait for the gate:
+on a trial boot the target would not be reached until the gate decides, and a
+`units` entry ordered `After=multi-user.target` could not start before the
+deadline, which rolls back a healthy update. A `Type=exec` start job ends once
+the process is executed, so the gate runs beside the target. `RuntimeMaxSec`
+takes the place of `TimeoutStartSec`, which no longer bounds anything once the
+start job is done, and caps the run.
 
 Nothing in this repository installs it. The meta-avocado `avocadoctl` recipe
 must:

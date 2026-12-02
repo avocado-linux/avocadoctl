@@ -74,7 +74,7 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   `default-route` ignores rows flagged as reject routes: on IPv4 that is
   unreachable and prohibit, and a blackhole default is told apart by the `*`
   the kernel prints for a route with no output device; on IPv6 the reject routes and null-entry rows. The
-  `TimeoutStartSec=7800` backstop covers the gate's checks but not the
+  `RuntimeMaxSec=7800` backstop covers the gate's checks but not the
   manifest's commit and rollback actions, which have no time limit.
   `update health-check` prints its decision and exits 1 when the reboot after a
   rollback fails or when the pending-update marker cannot be removed; in both
