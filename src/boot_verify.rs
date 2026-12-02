@@ -57,12 +57,13 @@ pub fn decide(
     if phase == Phase::Rejected {
         return BootAction::RejectedRollback;
     }
+    // A write that never finished activated nothing, whichever slot booted, so
+    // there is no new slot to commit or to put on trial.
+    if phase == Phase::Writing {
+        return BootAction::Interrupted;
+    }
     if !identity_matches {
-        return if phase == Phase::Writing {
-            BootAction::Interrupted
-        } else {
-            BootAction::Rollback
-        };
+        return BootAction::Rollback;
     }
     // The gate unit only exists on the real root; the initrd always defers.
     let gate_open = in_initrd || gate == GateState::Enabled;
@@ -301,11 +302,18 @@ mod tests {
     }
 
     #[test]
-    fn boot_decision_mismatch_in_writing_is_interrupted() {
-        assert_eq!(
-            decide(&marker("writing", false), false, false, ON),
-            BootAction::Interrupted
-        );
+    fn boot_decision_writing_is_interrupted_whatever_the_identity() {
+        // A match means the interrupted write never switched the boot target,
+        // so there is no slot to commit or to trial.
+        for health in [false, true] {
+            for matches in [false, true] {
+                assert_eq!(
+                    decide(&marker("writing", health), matches, false, ON),
+                    BootAction::Interrupted,
+                    "health={health} matches={matches}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -321,7 +329,7 @@ mod tests {
 
     #[test]
     fn boot_decision_match_without_health_commits_with_no_note() {
-        for phase in ["writing", "activated", "somethingnew"] {
+        for phase in ["activated", "somethingnew"] {
             assert_eq!(
                 decide(&marker(phase, false), true, false, ON),
                 commit(None),
