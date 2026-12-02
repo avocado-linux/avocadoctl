@@ -1,7 +1,9 @@
 [Unit]
 Description=Avocado OS update health gate
 ConditionPathExists=!/etc/initrd-release
-After=multi-user.target avocadoctl.socket
+# Not After=multi-user.target: a hung start job in the target would keep the
+# gate from ever starting, and with it the deadline that rolls the update back.
+After=avocadoctl.socket
 
 [Service]
 Type=oneshot
