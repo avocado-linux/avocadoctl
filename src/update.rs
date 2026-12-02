@@ -658,7 +658,7 @@ fn run_update(
     // installed or a runtime directory is staged, not first inside the OS
     // apply: by then the failure cleanup below would already be in play.
     if !os_requirement_satisfied(&new_manifest, base_dir) {
-        crate::os_update::ensure_not_in_trial(base_dir)
+        crate::os_update::ensure_no_pending_update(base_dir)
             .map_err(|e| UpdateError::StagingFailed(format!("OS update failed: {e}")))?;
     }
 

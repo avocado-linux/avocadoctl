@@ -125,8 +125,8 @@ The pending-update marker carries a `phase` field.
 
 | Phase | Set when | Meaning at the next boot |
 |-------|----------|--------------------------|
-| `writing` | Before any artifact is written | The write was interrupted if the booted OS does not match the update; the pass records `interrupted` and clears the marker without a rollback. |
-| `activated` | Just before the first write that activates the boot slot (and the phase of any marker that predates phases). An apply over a marker an earlier apply left `activated` starts `activated` too, since the slot it overwrites may be the one that boots next. | The slot may be live. A mismatch rolls back. A match commits, or enters the trial when the marker carries `health` and the gate unit is enabled. |
+| `writing` | Before any artifact is written | The write was interrupted, whatever the booted OS: nothing was activated, so a build ID that matches the update does not make it a commit. The pass records `interrupted` and clears the marker without a rollback. |
+| `activated` | Just before the first write that activates the boot slot (and the phase of any marker that predates phases). While a marker is `activated` the next OS update is refused until the reboot. | The slot may be live. A mismatch rolls back. A match commits, or enters the trial when the marker carries `health` and the gate unit is enabled. |
 | `trial` | By the boot pass, when the new OS matches and the gate applies | `update health-check` decides. The boot pass leaves a `trial` marker alone. |
 | `rejected` | A streamed bundle was refused after an activating write and the rollback could not be completed, or the marker could not be removed, in the same process | The next boot rolls back whatever the identity check says, and records the marker's `reject_reason`. |
 
@@ -137,12 +137,10 @@ on as `activated`, the behavior every marker had before phases existed.
 the activation on a sorting loader, whatever the bundle's update strategy is
 called. Boot entries are spooled during the stream and written only after the
 whole-body check, with the marker promoted to `activated` just before the first
-one, so a stream refused before that has activated nothing. Two cases still
-leave a bootable slot: a boot entry write that fails after the promotion, and
-any refusal (a digest mismatch, an artifact hash mismatch, a bad archive entry,
-a read error) over a marker an earlier apply left `activated`, whose slot this
-apply was overwriting. The rollback actions then run in the same process, never
-the activate or commit actions.
+one, so a stream refused before that has activated nothing. One case still
+leaves a bootable slot: a boot entry write that fails after the promotion. The
+rollback actions then run in the same process, never the activate or commit
+actions.
 When they succeed `rolled_back` is recorded and then the marker is cleared. When
 the manifest has no rollback actions or they fail, or the marker cannot be
 removed, the marker is promoted to `rejected` and the outcome is recorded as
@@ -155,7 +153,7 @@ does not match, records `interrupted` and removes the marker without a
 rollback.
 
 A `rejected` marker carries `reject_reason`, the cause the refusing apply knew
-(`stream digest mismatch`, or `stream refused after an activating write:
+(`stream digest mismatch`, or `boot entry write failed after activation:
 <error>`), and the next boot records that reason. A rejected marker written by
 an older `avocadoctl` has none and is recorded as `stream digest mismatch`.
 

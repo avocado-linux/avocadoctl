@@ -96,15 +96,14 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   `rollback_failed` reason keeps the cause and the rollback error. On the
   streamed path, where boot entries (`file:` targets) are written only after
   the whole-body check, the marker is promoted to `activated` right before the
-  first boot entry write, and a failure from there on, or any failure over a
-  marker an earlier apply left `activated`, rolls the update back at once (or
+  first boot entry write, and a failure from there on rolls the update back at once (or
   keeps the marker as `rejected`, with the cause in `reject_reason` for the
   next boot to record), whatever the update strategy is called. With no
   activating write nothing is rolled back: a whole-body digest mismatch drops
   the marker, and any other refusal leaves it in phase `writing`, which the
-  next boot records as `interrupted` and removes. An apply over a
-  marker an earlier apply left `activated` keeps it `activated`. An OS update
-  during the trial is refused before the runtime is staged, and a failed
+  next boot records as `interrupted` and removes. An OS update
+  is refused while the marker is `activated` (a reboot is pending) and during
+  the trial, before the runtime is staged, and a failed
   update no longer removes a runtime directory that existed before it.
 - **Streaming an OS bundle needs a signed `bundle_json_sha256`.** With
   `stream_os_to_partition` enabled, a runtime manifest that does not record
