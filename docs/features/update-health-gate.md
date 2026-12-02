@@ -228,9 +228,14 @@ this guide gives no number.
 
 The unit ships in this repository as `systemd/avocado-update-health.service`:
 a `Type=oneshot` unit that runs `/usr/bin/avocadoctl update health-check`
-after `multi-user.target` and `avocadoctl.socket`, is skipped in the initrd
+after `avocadoctl.socket`, is skipped in the initrd
 (`ConditionPathExists=!/etc/initrd-release`) and is wanted by
-`multi-user.target`.
+`multi-user.target`. Its default dependencies order it after `sysinit.target`,
+which is after the real-root boot pass. It is deliberately not ordered after
+`multi-user.target`: an application unit that hangs in its start job would keep
+the target pending, the gate would never start, and a slot that booted but
+cannot do its job would stay in `trial`. The settle delay and the deadline
+absorb units that are still starting.
 
 Nothing in this repository installs it. The meta-avocado `avocadoctl` recipe
 must:
