@@ -528,6 +528,13 @@ impl crate::boot_verify::BootHost for RealBootHost<'_> {
         Ok(())
     }
 
+    fn last_outcome(&self, base_dir: &Path) -> Option<crate::outcome::OutcomeRecord> {
+        match crate::outcome::load(&crate::outcome::outcome_path(base_dir)) {
+            crate::outcome::Loaded::Present(record) => Some(record),
+            crate::outcome::Loaded::Missing | crate::outcome::Loaded::Unreadable(_) => None,
+        }
+    }
+
     fn record(&self, base_dir: &Path, record: crate::outcome::OutcomeRecord) {
         crate::outcome::record_best_effort(base_dir, &record);
     }

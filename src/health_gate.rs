@@ -440,8 +440,17 @@ fn finish(
 /// of an earlier update of the same build and slot never matches, and a
 /// marker without an id (an older avocadoctl wrote it) never matches either.
 fn earlier_decision(host: &impl GateHost, marker: &PendingUpdate) -> Option<OutcomeRecord> {
+    recorded_decision(host.last_outcome(), marker)
+}
+
+/// `last` when it is the outcome recorded for `marker`'s own update. The boot
+/// pass asks the same question before it decides a `trial` marker again.
+pub(crate) fn recorded_decision(
+    last: Option<OutcomeRecord>,
+    marker: &PendingUpdate,
+) -> Option<OutcomeRecord> {
     let id = marker.update_id.as_deref()?;
-    host.last_outcome().filter(|r| {
+    last.filter(|r| {
         r.update_id.as_deref() == Some(id)
             && r.os_build_id.as_deref() == Some(marker.os_build_id.as_str())
             && r.new_slot == marker.new_slot

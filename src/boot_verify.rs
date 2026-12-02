@@ -4,6 +4,7 @@
 //! gathered, so the whole decision table is testable without a device.
 
 use crate::commands::image_adaptor::SystemdError;
+use crate::health_gate::recorded_decision;
 use crate::os_update::{PendingLoad, PendingUpdate, Phase};
 use crate::outcome::{
     rollback_failed_reason, Outcome, OutcomeRecord, NO_CONDITIONS, STREAM_DIGEST_MISMATCH,
@@ -87,6 +88,8 @@ pub(crate) trait BootHost {
     /// carries no rollback actions.
     fn rollback(&self, marker: &PendingUpdate) -> Result<bool, String>;
     fn promote_runtime(&self, marker: &PendingUpdate);
+    /// The outcome last recorded, whichever update it belongs to.
+    fn last_outcome(&self, base_dir: &Path) -> Option<OutcomeRecord>;
     fn enter_trial(&self, base_dir: &Path) -> Result<(), String>;
     fn record(&self, base_dir: &Path, record: OutcomeRecord);
     fn clear_marker(&self, base_dir: &Path) -> Result<(), String>;
@@ -250,6 +253,19 @@ pub(crate) fn boot_pass(
         PendingLoad::Unreadable(msg) => return Ok(BootPass::Unreadable(msg)),
         PendingLoad::Present(m) => m,
     };
+    // A trial the gate already decided, whose marker removal did not finish
+    // (power cut after the record): deciding it again would roll back a second
+    // time and overwrite the gate's reason, so only the removal is retried.
+    if marker.phase.effective() == Phase::Trial
+        && recorded_decision(host.last_outcome(base_dir), &marker).is_some()
+    {
+        if let Err(e) = host.clear_marker(base_dir) {
+            host.warn(&format!(
+                "the update was already decided but its marker could not be removed ({e})"
+            ));
+        }
+        return Ok(BootPass::Executed { moved: false });
+    }
     let matches = identity_matches();
     // `decide` ignores the gate in the initrd, where the unit does not exist.
     let gate = if in_initrd {
@@ -430,6 +446,7 @@ mod tests {
         enter_trial_error: Option<&'static str>,
         clear_error: Option<&'static str>,
         warnings: RefCell<Vec<String>>,
+        last_outcome: Option<OutcomeRecord>,
     }
 
     impl FakeHost {
@@ -457,6 +474,9 @@ mod tests {
             self.log("enter_trial");
             self.enter_trial_error
                 .map_or(Ok(()), |e| Err(e.to_string()))
+        }
+        fn last_outcome(&self, _base_dir: &Path) -> Option<OutcomeRecord> {
+            self.last_outcome.clone()
         }
         fn record(&self, _base_dir: &Path, record: OutcomeRecord) {
             self.log("record");
@@ -673,6 +693,82 @@ mod tests {
         assert!(matches!(pass, Ok(BootPass::Executed { moved: false })));
         assert_eq!(host.calls(), ["promote", "enter_trial"]);
         assert!(host.records.borrow().is_empty());
+    }
+
+    /// A trial marker whose own update the gate already decided.
+    fn decided_trial(outcome: Outcome) -> (PendingUpdate, OutcomeRecord) {
+        let mut m = marker("trial", true);
+        m.update_id = Some("u-1".to_string());
+        let mut rec = OutcomeRecord::for_marker(&m, outcome);
+        rec.reason = Some("unit a.service is inactive".to_string());
+        (m, rec)
+    }
+
+    #[test]
+    fn boot_exec_pass_over_a_trial_the_gate_already_decided_only_removes_the_marker() {
+        // The gate recorded rolled_back, then power was cut before it removed
+        // the marker: this boot is on the previous slot and must neither roll
+        // back again nor overwrite the gate's reason.
+        for outcome in [Outcome::RolledBack, Outcome::Verified] {
+            let (m, rec) = decided_trial(outcome);
+            let host = FakeHost {
+                last_outcome: Some(rec),
+                ..Default::default()
+            };
+            let pass = boot_pass(
+                PendingLoad::Present(m),
+                Path::new("/b"),
+                || false,
+                || GateState::Enabled,
+                false,
+                &host,
+            );
+            assert!(matches!(pass, Ok(BootPass::Executed { moved: false })));
+            assert_eq!(host.calls(), ["clear"], "{outcome:?}");
+            assert!(host.records.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn boot_exec_pass_over_a_trial_with_another_updates_outcome_still_decides() {
+        let (m, mut rec) = decided_trial(Outcome::RolledBack);
+        rec.update_id = Some("u-0".to_string());
+        let host = FakeHost {
+            last_outcome: Some(rec),
+            ..Default::default()
+        };
+        let pass = boot_pass(
+            PendingLoad::Present(m),
+            Path::new("/b"),
+            || false,
+            || GateState::Enabled,
+            false,
+            &host,
+        );
+        assert!(matches!(pass, Ok(BootPass::Executed { moved: true })));
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    #[test]
+    fn boot_exec_pass_over_a_rejected_marker_ignores_a_recorded_outcome() {
+        // The rollback of a rejected marker failed and was recorded with the
+        // marker's id; the next boot exists to retry it.
+        let mut m = marker("rejected", false);
+        m.update_id = Some("u-1".to_string());
+        let host = FakeHost {
+            last_outcome: Some(OutcomeRecord::for_marker(&m, Outcome::RollbackFailed)),
+            ..Default::default()
+        };
+        let pass = boot_pass(
+            PendingLoad::Present(m),
+            Path::new("/b"),
+            || true,
+            || GateState::Enabled,
+            false,
+            &host,
+        );
+        assert!(matches!(pass, Ok(BootPass::Executed { moved: true })));
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
     }
 
     #[test]
