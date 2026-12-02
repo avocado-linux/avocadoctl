@@ -278,8 +278,6 @@ fn check_unit_name(unit: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Bounds on a bundle's health gate. Refused at apply time so a bundle that
-/// could never pass (or never fail) is not written.
 /// Every key `HealthConfig` reads.
 const HEALTH_KEYS: [&str; 5] = [
     "units",
@@ -315,6 +313,8 @@ pub fn check_health_keys(bundle_json: &str) -> Result<(), OsUpdateError> {
     }
 }
 
+/// Bounds on a bundle's health gate. Refused at apply time so a bundle that
+/// could never pass (or never fail) is not written.
 pub fn validate_health(health: &HealthConfig) -> Result<(), OsUpdateError> {
     let bad = |msg: String| {
         Err(OsUpdateError::UpdateFailed(format!(
