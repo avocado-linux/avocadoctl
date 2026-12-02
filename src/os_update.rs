@@ -280,6 +280,41 @@ fn check_unit_name(unit: &str) -> Result<(), &'static str> {
 
 /// Bounds on a bundle's health gate. Refused at apply time so a bundle that
 /// could never pass (or never fail) is not written.
+/// Every key `HealthConfig` reads.
+const HEALTH_KEYS: [&str; 5] = [
+    "units",
+    "commands",
+    "network",
+    "settle_seconds",
+    "deadline_seconds",
+];
+
+/// Refuse a bundle whose `update.health` carries a key this build does not
+/// know. stone refuses unknown keys itself, so one only comes from a newer
+/// stone that added a condition, and committing on the subset this build
+/// understands would pass an OS the manifest meant to hold to more. Checked on
+/// the bundle only: `HealthConfig` is shared with the marker, which the new
+/// slot's `avocadoctl` reads after the reboot and can be older than the writer.
+pub fn check_health_keys(bundle_json: &str) -> Result<(), OsUpdateError> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(bundle_json) else {
+        return Ok(());
+    };
+    let Some(health) = value
+        .get("update")
+        .and_then(|u| u.get("health"))
+        .and_then(|h| h.as_object())
+    else {
+        return Ok(());
+    };
+    match health.keys().find(|k| !HEALTH_KEYS.contains(&k.as_str())) {
+        Some(key) => Err(OsUpdateError::UpdateFailed(format!(
+            "invalid update.health: unknown key {key:?}; this avocadoctl does not know it, \
+             so update avocadoctl before applying this bundle"
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub fn validate_health(health: &HealthConfig) -> Result<(), OsUpdateError> {
     let bad = |msg: String| {
         Err(OsUpdateError::UpdateFailed(format!(
@@ -537,6 +572,7 @@ fn apply_os_update_in(
 
     // Refuse a bad health gate before anything is written: once the marker
     // exists the next boot acts on it.
+    check_health_keys(&bundle_content)?;
     if let Some(health) = &update.health {
         validate_health(health)?;
     }
@@ -4049,6 +4085,7 @@ fn apply_os_update_streaming_in<R: Read>(
 
     // Refuse a bad health gate before anything is written: once the marker
     // exists the next boot acts on it.
+    check_health_keys(&bundle_content)?;
     if let Some(health) = &update.health {
         validate_health(health)?;
     }
@@ -9229,6 +9266,60 @@ PRETTY_NAME="Avocado Linux 2024.1"
         assert!(bundle.update.unwrap().health.is_none());
     }
 
+    fn health_keys_err(json: &str) -> String {
+        match check_health_keys(json) {
+            Err(OsUpdateError::UpdateFailed(m)) => m,
+            other => panic!("expected UpdateFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn health_config_unknown_key_inside_health_refuses_the_bundle_and_names_it() {
+        let mut health = golden_health_input();
+        health["future_condition"] = serde_json::json!(true);
+
+        let err = health_keys_err(&update_json_with(("health", health)));
+
+        assert!(err.contains("future_condition"), "{err}");
+        assert!(err.contains("update.health"), "{err}");
+    }
+
+    #[test]
+    fn health_config_known_keys_and_no_health_pass_the_key_check() {
+        let mut full = golden_health_input();
+        full["settle_seconds"] = serde_json::json!(10);
+        full["deadline_seconds"] = serde_json::json!(300);
+        assert!(check_health_keys(&update_json_with(("health", full))).is_ok());
+        assert!(check_health_keys(&update_json_with(("strategy", "uboot-ab".into()))).is_ok());
+    }
+
+    #[test]
+    fn health_config_known_keys_are_exactly_the_struct_fields() {
+        let mut fields: Vec<String> = serde_json::to_value(health_ok())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        fields.sort();
+        let mut known: Vec<String> = HEALTH_KEYS.iter().map(|k| k.to_string()).collect();
+        known.sort();
+        assert_eq!(fields, known);
+    }
+
+    #[test]
+    fn health_config_unknown_key_in_a_marker_still_loads() {
+        // The marker is read after the reboot by the new slot's avocadoctl,
+        // which can be older than the one that wrote it.
+        let marker = MARKER_BASE.replace(
+            "}",
+            r#","health":{"units":["a.service"],"future_condition":true}}"#,
+        );
+        let p: PendingUpdate = serde_json::from_str(&marker).unwrap();
+        assert_eq!(p.health.unwrap().units, vec!["a.service".to_string()]);
+    }
+
     fn health_err(h: &HealthConfig) -> String {
         match validate_health(h) {
             Err(OsUpdateError::UpdateFailed(m)) => m,
@@ -9783,6 +9874,59 @@ PRETTY_NAME="Avocado Linux 2024.1"
         assert!(streamed.contains("was rejected"), "{streamed}");
 
         assert_eq!(fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn apply_refuses_a_bundle_with_an_unknown_health_key_before_writing_anything() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let data: &[u8] = b"new os";
+        let bundle = serde_json::json!({
+            "format_version": 1,
+            "platform": "test-platform",
+            "architecture": "x86_64",
+            "os_build_id": "test-build-2",
+            "update": {
+                "strategy": "uboot-ab",
+                "slot_detection": { "type": "command", "command": ["echo", "a"] },
+                "artifacts": [{
+                    "name": "first",
+                    "file": "images/first.img",
+                    "sha256": format!("{:x}", Sha256::digest(data)),
+                    "slot_targets": { "b": { "partition": "APP_b" } },
+                }],
+                "activate": [],
+                "health": { "units": ["a.service"], "future_condition": true },
+            },
+        });
+        let aos = build_streaming_bundle(&bundle, &[("images/first.img", data)]);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+
+        let staged = tmp.path().join("staged");
+        let err = guard_err(apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            &staged,
+            false,
+            None,
+            &ApplyOptions::default(),
+        ));
+        assert!(err.contains("future_condition"), "{err}");
+        assert!(!staged.join(PENDING_UPDATE_FILENAME).exists());
+
+        let streamed = tmp.path().join("streamed");
+        let err = guard_err(apply_os_update_streaming_in(
+            &sys.host(),
+            io::Cursor::new(aos.clone()),
+            &streamed,
+            false,
+            None,
+            &expectation_of(&aos),
+            &ApplyOptions::default(),
+        ));
+        assert!(err.contains("future_condition"), "{err}");
+        assert!(!streamed.join(PENDING_UPDATE_FILENAME).exists());
     }
 
     #[test]

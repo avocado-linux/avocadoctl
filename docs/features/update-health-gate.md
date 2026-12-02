@@ -70,6 +70,13 @@ Conditions, all optional but at least one required:
 A bundle outside these bounds is refused at apply time, so a mistaken value is
 a refused update and not a rolled-back good one.
 
+A key under `health` that this `avocadoctl` does not know is refused at apply
+time too, and the message names it: a newer stone that added a condition would
+otherwise get a commit on the subset of conditions this build understands.
+Release the health-aware `avocadoctl` first. The marker is not checked this
+way, because the new slot's `avocadoctl` reads it after the reboot and can be
+older than the one that wrote it.
+
 Do not use `systemctl is-system-running` as a health command. The gate is a
 `Type=oneshot` unit wanted by `multi-user.target`, so its start job is part of
 the boot transaction, and the manager reports `starting` until that job ends.
