@@ -100,6 +100,12 @@ The command prints its decision as one line, on
 stdout when it exits 0 and on stderr when it exits 1 or the marker is
 unreadable.
 
+Only one `update health-check` runs at a time, so a manual run while the unit is
+polling cannot race it into committing and rolling back the same slot. The
+second run holds no lock, prints `another health check is running` and exits 1.
+The lock is `.health-gate.lock` in the base directory, separate from the update
+lock that garbage collection takes.
+
 A gate that rolled back but found no `rollback` actions in the marker cannot
 move the boot target, so it does not reboot. It records `failed_no_rollback`
 and clears the marker.

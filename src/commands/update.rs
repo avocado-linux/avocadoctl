@@ -5,6 +5,7 @@ use crate::outcome::{self, Loaded, OutcomeRecord};
 use crate::output::OutputManager;
 use crate::reboot::{reboot_via, SystemReboot};
 use clap::{ArgMatches, Command};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -101,6 +102,22 @@ impl GateHost for SystemGateHost {
     }
 }
 
+/// Take a non-blocking exclusive lock on `<base_dir>/.health-gate.lock` for the
+/// whole of a gate run. Two runs would each hold their own copy of the `trial`
+/// marker, and the one that reaches its deadline later could roll back a slot
+/// the other already committed. A file of its own, not `.update.lock`: garbage
+/// collection takes that one, and the gate holds this one for up to an hour.
+fn acquire_gate_lock(base_dir: &Path) -> Result<File, String> {
+    fs::create_dir_all(base_dir).map_err(|e| format!("cannot create the base directory: {e}"))?;
+    let lock = File::create(base_dir.join(".health-gate.lock"))
+        .map_err(|e| format!("cannot open the health gate lock: {e}"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err("another health check is running".to_string()),
+        Err(fs::TryLockError::Error(e)) => Err(format!("cannot lock the health gate: {e}")),
+    }
+}
+
 /// Render the recorded outcome of the last update. A missing record is not an
 /// error; an unreadable one is.
 pub fn render_status(base_dir: &Path, json: bool) -> Result<String, String> {
@@ -153,6 +170,13 @@ pub fn handle_command(matches: &ArgMatches, config: &Config, output: &OutputMana
         }
         Some(("health-check", _)) => {
             let base = config.get_avocado_base_dir();
+            let _gate_lock = match acquire_gate_lock(Path::new(&base)) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
             let exit = health_gate::run_gate(&SystemGateHost::new(Path::new(&base)));
             // One line per run naming the decision: on stdout when the run
             // succeeded, on stderr for a failure or an unreadable marker.
@@ -208,6 +232,28 @@ mod tests {
             std::fs::read_link(dir.path().join("active")).unwrap(),
             Path::new("runtimes/r1")
         );
+    }
+
+    #[test]
+    fn a_second_gate_run_is_refused_while_one_holds_the_lock() {
+        let dir = TempDir::new().unwrap();
+        let first = acquire_gate_lock(dir.path()).unwrap();
+
+        let err = acquire_gate_lock(dir.path()).unwrap_err();
+        assert_eq!(err, "another health check is running");
+
+        drop(first);
+        assert!(acquire_gate_lock(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn the_gate_lock_does_not_block_garbage_collection() {
+        // Collection takes `.update.lock`; the gate may hold its own lock for
+        // up to an hour, so the two must be different files.
+        let dir = TempDir::new().unwrap();
+        let _gate = acquire_gate_lock(dir.path()).unwrap();
+
+        assert!(crate::update::acquire_update_lock(dir.path()).is_ok());
     }
 
     #[test]
