@@ -6,11 +6,14 @@ ConditionPathExists=!/etc/initrd-release
 After=avocadoctl.socket
 
 [Service]
-Type=oneshot
+# Not Type=oneshot: its start job lasts the whole run, and multi-user.target
+# gains an implicit After= on every unit it wants, so the target would wait for
+# the gate and a units entry ordered after the target could not start.
+Type=exec
 # Backstop for the gate's own checks, which end within the health deadline
 # (at most 3600 s, settle included) plus a 5 s reap. It does not bound the
 # manifest's commit and rollback slot actions, which have no time limit.
-TimeoutStartSec=7800
+RuntimeMaxSec=7800
 ExecStart=/usr/bin/avocadoctl update health-check
 
 [Install]

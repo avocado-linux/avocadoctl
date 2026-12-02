@@ -197,3 +197,22 @@ fn update_cli_unit_execstart_parses() {
     let out = run_avocadoctl_with_env(&args, &[]);
     assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
 }
+
+/// A oneshot start job lasts the whole run, and multi-user.target waits on
+/// every unit it wants, so the gate must not be one: a trial boot would not
+/// reach the target, and a `units` entry ordered after it could not start.
+#[test]
+fn update_cli_unit_does_not_hold_the_boot_target() {
+    let unit = fs::read_to_string("systemd/avocado-update-health.service").expect("unit file");
+    let keys: Vec<&str> = unit
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .collect();
+    assert!(keys.contains(&"Type=exec"), "{unit}");
+    assert!(keys.contains(&"RuntimeMaxSec=7800"), "{unit}");
+    assert!(
+        !keys.iter().any(|l| l.starts_with("TimeoutStartSec=")),
+        "{unit}"
+    );
+}
