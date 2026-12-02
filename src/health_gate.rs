@@ -136,9 +136,9 @@ pub fn evaluate(config: &HealthConfig, host: &impl HealthHost) -> Verdict {
 
 const RTF_UP: u32 = 0x1;
 /// Set on IPv4 unreachable and prohibit routes (the kernel reports those as UP
-/// too) and on the IPv6 null-entry rows. An IPv4 blackhole route is printed
-/// with flags 0001, no REJECT bit, so it is indistinguishable here from a
-/// forwarding route and still counts.
+/// too) and on the IPv6 null-entry rows. An IPv4 blackhole route carries no
+/// REJECT bit; it is told apart by its `*` in the `Iface` column, which the
+/// kernel prints for a route with no output device.
 const RTF_REJECT: u32 = 0x0200;
 
 /// A route that forwards: UP set and REJECT clear.
@@ -146,13 +146,17 @@ fn usable_route(flags: &str) -> bool {
     u32::from_str_radix(flags, 16).is_ok_and(|f| f & RTF_UP != 0 && f & RTF_REJECT == 0)
 }
 
-/// `/proc/net/route`: a row with destination and mask both zero that is UP
-/// and not a reject route. The file lists only the main routing table, so a
+/// `/proc/net/route`: a row with destination and mask both zero that is UP,
+/// not a reject route and has an output device. The file lists only the main routing table, so a
 /// default route kept in another policy table is not seen.
 pub fn ipv4_default_route(table: &str) -> bool {
     table.lines().skip(1).any(|line| {
         let f: Vec<&str> = line.split_whitespace().collect();
-        f.len() >= 8 && f[1] == "00000000" && f[7] == "00000000" && usable_route(f[3])
+        f.len() >= 8
+            && f[0] != "*"
+            && f[1] == "00000000"
+            && f[7] == "00000000"
+            && usable_route(f[3])
     })
 }
 
@@ -979,6 +983,19 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
     const V4_REJECT: &str =
         "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
 *\t00000000\t00000000\t0201\t0\t0\t0\t00000000\t0\t0\t0\n";
+    // `ip route add blackhole default`: UP only, but no output device, which
+    // the kernel prints as `*`. Nothing forwards through it.
+    const V4_BLACKHOLE: &str =
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+*\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n";
+
+    #[test]
+    fn default_route_v4_blackhole_default_is_absent_and_a_real_default_beside_it_is_present() {
+        assert!(!ipv4_default_route(V4_BLACKHOLE));
+        let both = format!("{V4_BLACKHOLE}{}", V4_DEFAULT.split_once('\n').unwrap().1);
+        assert!(ipv4_default_route(&both));
+    }
+
     // Synthetic and defensive: the kernel prints IPv6 reject defaults with UP
     // clear (00200200, as V6_LO_NULL), but a row with UP and REJECT must not
     // count either.

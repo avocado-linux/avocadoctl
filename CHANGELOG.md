@@ -72,8 +72,8 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   set, at most 255 characters, no leading `@`), and a template unit with no
   instance (`getty@.service`, `getty@`) is refused.
   `default-route` ignores rows flagged as reject routes: on IPv4 that is
-  unreachable and prohibit, while a blackhole default carries no reject flag
-  and still counts; on IPv6 the reject routes and null-entry rows. The
+  unreachable and prohibit, and a blackhole default is told apart by the `*`
+  the kernel prints for a route with no output device; on IPv6 the reject routes and null-entry rows. The
   `TimeoutStartSec=7800` backstop covers the gate's checks but not the
   manifest's commit and rollback actions, which have no time limit.
   `update health-check` prints its decision and exits 1 when the reboot after a
