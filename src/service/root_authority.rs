@@ -18,25 +18,17 @@ pub fn show(config: &Config) -> Result<Option<RootAuthorityInfo>, AvocadoError> 
         Err(_) => return Ok(None),
     };
 
-    let signed_root: tough::schema::Signed<tough::schema::Root> = serde_json::from_str(&content)
-        .map_err(|e| AvocadoError::ParseFailed {
-            reason: format!("Failed to parse {}: {e}", root_path.display()),
-        })?;
+    let signed_root: tough::schema::Signed<tough::schema::Root> =
+        crate::tuf_keys::parse_signed(&content)
+            .map(|(signed, _)| signed)
+            .map_err(|e| AvocadoError::ParseFailed {
+                reason: format!("Failed to parse {}: {e}", root_path.display()),
+            })?;
 
     let root = &signed_root.signed;
 
     let mut keys = Vec::new();
-    for (key_id_decoded, key) in &root.keys {
-        let key_id_hex = hex_encode(key_id_decoded.as_ref());
-
-        let key_type = match key {
-            tough::schema::key::Key::Ed25519 { .. } => "ed25519",
-            tough::schema::key::Key::Rsa { .. } => "rsa",
-            tough::schema::key::Key::Ecdsa { .. } | tough::schema::key::Key::EcdsaOld { .. } => {
-                "ecdsa"
-            }
-        };
-
+    for (key_id_hex, key_type) in crate::tuf_keys::listed_keytypes(&content) {
         let mut roles_for_key = Vec::new();
         for (role_type, role_keys) in &root.roles {
             let role_key_ids: Vec<String> = role_keys
@@ -51,7 +43,7 @@ pub fn show(config: &Config) -> Result<Option<RootAuthorityInfo>, AvocadoError> 
 
         keys.push(TrustedKey {
             key_id: key_id_hex,
-            key_type: key_type.to_string(),
+            key_type,
             roles: roles_for_key,
         });
     }

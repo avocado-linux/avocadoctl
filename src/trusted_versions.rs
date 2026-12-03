@@ -57,14 +57,21 @@ pub fn load(path: &Path) -> Loaded {
 /// same directory, fsync, rename over the target, fsync the directory.
 pub fn save(path: &Path, v: &TrustedVersions) -> io::Result<()> {
     let json = serde_json::to_vec_pretty(v).map_err(io::Error::other)?;
+    write_atomic(path, &json)
+}
+
+/// Replace `path` with `bytes` so a crash leaves either the old or the new
+/// file, never a partial one: write a sibling, sync it, rename it over `path`,
+/// then sync the directory.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp_name = path
         .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store path has no file name"))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
         .to_os_string();
     tmp_name.push(".new");
     let tmp = path.with_file_name(tmp_name);
     let written = fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(&json)?;
+        f.write_all(bytes)?;
         f.sync_all()
     });
     if let Err(e) = written {

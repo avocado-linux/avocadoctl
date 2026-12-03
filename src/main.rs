@@ -16,6 +16,7 @@ mod reboot;
 pub mod service;
 pub mod staging;
 pub mod trusted_versions;
+pub mod tuf_keys;
 pub mod update;
 mod varlink;
 mod varlink_client;
