@@ -157,7 +157,7 @@ pub fn perform_update(
     // cannot unlink the inode we hold.
     let _lock = acquire_update_lock(base_dir)?;
 
-    let (outcome, accepted) = run_update(
+    let (outcome, accepted, carried_from) = run_update(
         url,
         base_dir,
         auth_token,
@@ -181,7 +181,11 @@ pub fn perform_update(
     // A store from another root is no baseline, so a rotated root's versions
     // replace it rather than being held up by the old root's higher numbers.
     let prior = match crate::trusted_versions::load(&store) {
-        crate::trusted_versions::Loaded::Present(v) if v.root_sha256 == accepted.root_sha256 => {
+        crate::trusted_versions::Loaded::Present(v)
+            if accepted.root_sha256.as_deref().is_some_and(|root| {
+                store_binds(v.root_sha256.as_deref(), root, carried_from.as_deref())
+            }) =>
+        {
             Some(v)
         }
         _ => None,
@@ -207,7 +211,8 @@ pub fn perform_update(
 }
 
 /// Everything `perform_update` does while holding the update lock. Returns the
-/// metadata versions the update accepted alongside the outcome.
+/// metadata versions the update accepted alongside the outcome, and the root
+/// whose recorded versions still bind (see [`RootWalk::carried_from`]).
 #[allow(clippy::too_many_arguments)]
 fn run_update(
     url: &str,
@@ -218,7 +223,14 @@ fn run_update(
     verbose: bool,
     spot_check_bytes: u64,
     policy: &UpdatePolicy,
-) -> Result<(UpdateOutcome, crate::trusted_versions::TrustedVersions), UpdateError> {
+) -> Result<
+    (
+        UpdateOutcome,
+        crate::trusted_versions::TrustedVersions,
+        Option<String>,
+    ),
+    UpdateError,
+> {
     // 1. Load the local trust anchor
     let root_path = base_dir.join("metadata").join("root.json");
     let root_content = fs::read_to_string(&root_path).map_err(|_| UpdateError::NoTrustAnchor)?;
@@ -237,7 +249,8 @@ fn run_update(
     // TUF 5.3: move to any newer root the repository publishes before
     // trusting anything else from it. Expiry is judged on the root the walk
     // ends on, so an expired local root can still be replaced by a current one.
-    let trusted_root = walk_root_chain(url, auth_token, &root_path, local_root)?;
+    let walk = walk_root_chain(url, auth_token, &root_path, local_root);
+    let trusted_root = walk.root;
     let root_sha256 = sha256_hex(trusted_root.raw.as_bytes());
     let root = &trusted_root.signed.signed;
     expiry.check(
@@ -253,9 +266,10 @@ fn run_update(
     );
     for ignored in trusted_root.keys.ignored() {
         println!(
-            "    ignoring key {} of type {} (not supported by this version)",
-            &ignored.key_id[..ignored.key_id.len().min(16)],
-            ignored.keytype
+            "    ignoring key {} of type {}: {}",
+            ignored.key_id.chars().take(16).collect::<String>(),
+            ignored.keytype,
+            ignored.reason
         );
     }
 
@@ -351,11 +365,17 @@ fn run_update(
     //
     // The versions only bind under the root they were recorded under: a
     // rotated root may sign a repository whose versions restart, so a store
-    // from another root is no baseline. The expiry clock guard above still
-    // reads it.
-    let baseline = stored
-        .as_ref()
-        .filter(|v| v.root_sha256.as_deref() == Some(root_sha256.as_str()));
+    // from another root is no baseline, unless this update's own root walk
+    // came from that root and kept its timestamp and snapshot keys. The
+    // expiry clock guard above still reads it.
+    let carried_from = walk.carried_from;
+    let baseline = stored.as_ref().filter(|v| {
+        store_binds(
+            v.root_sha256.as_deref(),
+            &root_sha256,
+            carried_from.as_deref(),
+        )
+    });
     if stored.is_some() && baseline.is_none() {
         println!("  Trust anchor changed since the last update; metadata versions not compared");
     }
@@ -652,7 +672,7 @@ fn run_update(
     if is_already_current(&new_manifest, base_dir) {
         println!("  Runtime already at target version ({short_id}), nothing to do.");
         let _ = fs::remove_dir_all(&staging_dir);
-        return Ok((UpdateOutcome::AlreadyCurrent, accepted));
+        return Ok((UpdateOutcome::AlreadyCurrent, accepted, carried_from));
     }
 
     // An OS update during the health trial is refused here, before anything is
@@ -722,7 +742,7 @@ fn run_update(
 
     let outcome = result?;
     println!("  Update staged successfully.");
-    Ok((outcome, accepted))
+    Ok((outcome, accepted, carried_from))
 }
 
 /// Read the trusted-version store. A missing or unreadable store yields None:
@@ -1510,6 +1530,25 @@ impl TrustedRoot {
 /// cannot keep a device fetching roots forever.
 const MAX_ROOT_ROTATIONS: u64 = 256;
 
+/// Upper bound on one `N.root.json` body. A root with many large post-quantum
+/// keys stays far below it.
+const MAX_ROOT_BYTES: u64 = 1024 * 1024;
+
+/// Whether versions recorded under `stored` still bind under `current`.
+fn store_binds(stored: Option<&str>, current: &str, carried_from: Option<&str>) -> bool {
+    stored.is_some_and(|s| s == current || Some(s) == carried_from)
+}
+
+/// Where a root walk ended.
+struct RootWalk {
+    root: TrustedRoot,
+    /// sha256 of the root the walk started from, when the walk moved and kept
+    /// the timestamp and snapshot roles' keys and thresholds. Versions
+    /// recorded under that root still bind (TUF 5.3.11 only discards them when
+    /// those keys rotate).
+    carried_from: Option<String>,
+}
+
 /// Walk the repository's root chain from `trusted` (TUF 5.3).
 ///
 /// Fetches `metadata/<N+1>.root.json` until the repository has no next
@@ -1518,41 +1557,118 @@ const MAX_ROOT_ROTATIONS: u64 = 256;
 /// accepted root replaces `root_path` at once, so a later failure in this
 /// update still leaves the device on the newest root it verified. Expiry of
 /// the intermediate roots is not checked; the caller checks the one returned.
+///
+/// A next root that cannot be fetched or does not verify ends the walk with a
+/// warning instead of failing the update: the device stays on the newest root
+/// it verified, which is where every device stood before it walked roots at
+/// all, and the rest of the update is still verified against that root. A
+/// repository whose chain does not start from this device's root (a device
+/// provisioned with its own root, then pointed at a repository that rotated a
+/// different one) so keeps updating as it did before.
 fn walk_root_chain(
     url: &str,
     auth_token: Option<&str>,
     root_path: &Path,
-    mut trusted: TrustedRoot,
-) -> Result<TrustedRoot, UpdateError> {
-    for _ in 0..MAX_ROOT_ROTATIONS {
-        let next_version = trusted.signed.signed.version.get() + 1;
-        let name = format!("{next_version}.root.json");
-        let Some(raw) = fetch_url_if_present(&format!("{url}/metadata/{name}"), auth_token)? else {
+    start: TrustedRoot,
+) -> RootWalk {
+    let start_sha = sha256_hex(start.raw.as_bytes());
+    let start_roles = start.signed.signed.roles.clone();
+    let mut trusted = start;
+    let mut rotations = 0;
+    loop {
+        if rotations == MAX_ROOT_ROTATIONS {
+            policy_warn(&format!(
+                "WARNING: stopped after {MAX_ROOT_ROTATIONS} root rotations in one update"
+            ));
             break;
-        };
-        let next = TrustedRoot::parse(&name, raw)?;
-        let root_role = &tough::schema::RoleType::Root;
-        trusted
-            .verify_role(&name, &next.raw, &next.signed.signatures, root_role)
-            .map_err(|e| signed_by(e, "the trusted root"))?;
-        next.verify_role(&name, &next.raw, &next.signed.signatures, root_role)
-            .map_err(|e| signed_by(e, "its own root keys"))?;
-        let version = next.signed.signed.version.get();
-        if version != next_version {
-            return Err(UpdateError::MetadataError(format!(
-                "{name} declares version {version}; refusing a root that is not version {next_version}"
-            )));
         }
-        crate::trusted_versions::write_atomic(root_path, next.raw.as_bytes()).map_err(|e| {
-            UpdateError::MetadataError(format!(
-                "could not store root version {version} in {}: {e}",
-                root_path.display()
-            ))
-        })?;
-        println!("  Trust anchor rotated to version {version}");
-        trusted = next;
+        match next_root(url, auth_token, root_path, &trusted) {
+            Ok(Some(next)) => {
+                println!(
+                    "  Trust anchor rotated to version {}",
+                    next.signed.signed.version
+                );
+                trusted = next;
+                rotations += 1;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                policy_warn(&format!(
+                    "WARNING: staying on root version {}: {e}",
+                    trusted.signed.signed.version
+                ));
+                break;
+            }
+        }
     }
-    Ok(trusted)
+    let carried_from = (rotations > 0
+        && [
+            tough::schema::RoleType::Timestamp,
+            tough::schema::RoleType::Snapshot,
+        ]
+        .iter()
+        .all(|role| start_roles.get(role) == trusted.signed.signed.roles.get(role)))
+    .then_some(start_sha);
+    RootWalk {
+        root: trusted,
+        carried_from,
+    }
+}
+
+/// Fetch, verify and store the root after `trusted`. `None` when the
+/// repository has no next version.
+fn next_root(
+    url: &str,
+    auth_token: Option<&str>,
+    root_path: &Path,
+    trusted: &TrustedRoot,
+) -> Result<Option<TrustedRoot>, UpdateError> {
+    let next_version = trusted.signed.signed.version.get() + 1;
+    let name = format!("{next_version}.root.json");
+    let Some(raw) = fetch_url_if_present(
+        &format!("{url}/metadata/{name}"),
+        auth_token,
+        MAX_ROOT_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let next = TrustedRoot::parse(&name, raw)?;
+    let root_role = &tough::schema::RoleType::Root;
+    trusted
+        .verify_role(&name, &next.raw, &next.signed.signatures, root_role)
+        .map_err(|e| signed_by(e, "the trusted root"))?;
+    next.verify_role(&name, &next.raw, &next.signed.signatures, root_role)
+        .map_err(|e| signed_by(e, "its own root keys"))?;
+    let version = next.signed.signed.version.get();
+    if version != next_version {
+        return Err(UpdateError::MetadataError(format!(
+            "{name} declares version {version}; refusing a root that is not version {next_version}"
+        )));
+    }
+    store_root(root_path, &next.raw).map_err(|e| {
+        UpdateError::MetadataError(format!(
+            "could not store root version {version} in {}: {e}",
+            root_path.display()
+        ))
+    })?;
+    Ok(Some(next))
+}
+
+/// Replace the stored root, keeping the old file's mtime: the expiry clock
+/// guard reads it as a time this device has already seen, and stamping it
+/// with a clock that may be wrong would switch the guard off until real time
+/// caught up.
+fn store_root(root_path: &Path, raw: &str) -> std::io::Result<()> {
+    let mtime = fs::metadata(root_path).and_then(|m| m.modified()).ok();
+    crate::trusted_versions::write_atomic(root_path, raw.as_bytes())?;
+    if let Some(mtime) = mtime {
+        File::options()
+            .write(true)
+            .open(root_path)?
+            .set_modified(mtime)?;
+    }
+    Ok(())
 }
 
 /// Name whose keys a failed root signature check was against.
@@ -1707,12 +1823,14 @@ fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
 
 /// Fetch a metadata file the repository may not have. `None` when the server
 /// answers that it has no such file: 404 or 410, or 403 as an object store
-/// answers for a missing key it will not list. Any other failure is an error.
+/// answers for a missing key it will not list. Any other failure is an error,
+/// and so is a body over `max_bytes`.
 fn fetch_url_if_present(
     url: &str,
     auth_token: Option<&str>,
+    max_bytes: u64,
 ) -> Result<Option<String>, UpdateError> {
-    let req = http_agent().get(url);
+    let req = agent().get(url);
     let response = match auth_token {
         Some(token) => req.header("Authorization", format!("Bearer {token}")),
         None => req,
@@ -1723,13 +1841,13 @@ fn fetch_url_if_present(
         Err(ureq::Error::StatusCode(403 | 404 | 410)) => return Ok(None),
         Err(e) => return Err(UpdateError::FetchFailed(url.to_string(), e.to_string())),
     };
-    let mut body = String::new();
     response
         .into_body()
-        .as_reader()
-        .read_to_string(&mut body)
-        .map_err(|e| UpdateError::FetchFailed(url.to_string(), e.to_string()))?;
-    Ok(Some(body))
+        .with_config()
+        .limit(max_bytes)
+        .read_to_string()
+        .map(Some)
+        .map_err(|e| UpdateError::FetchFailed(url.to_string(), e.to_string()))
 }
 
 /// Fetch a URL and return the response body for streaming.
@@ -2643,6 +2761,15 @@ mod tests {
     fn serve_repo(
         files: std::collections::HashMap<String, Vec<u8>>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        serve_repo_with_status(files, std::collections::HashMap::new())
+    }
+
+    /// [`serve_repo`], answering each path in `statuses` with that status
+    /// line and an empty body.
+    fn serve_repo_with_status(
+        files: std::collections::HashMap<String, Vec<u8>>,
+        statuses: std::collections::HashMap<String, &'static str>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2661,9 +2788,11 @@ mod tests {
                     .unwrap_or("")
                     .to_string();
                 record.lock().unwrap().push(path.clone());
-                let (status, body) = match files.get(path.trim_start_matches('/')) {
-                    Some(body) => ("200 OK", body.as_slice()),
-                    None => ("404 Not Found", b"not found".as_slice()),
+                let key = path.trim_start_matches('/');
+                let (status, body) = match (statuses.get(key), files.get(key)) {
+                    (Some(status), _) => (*status, b"".as_slice()),
+                    (None, Some(body)) => ("200 OK", body.as_slice()),
+                    (None, None) => ("404 Not Found", b"not found".as_slice()),
                 };
                 let head = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -4819,6 +4948,7 @@ mod tests {
             &[crate::tuf_keys::IgnoredKey {
                 key_id: unknown_keytype_entry().0,
                 keytype: "ed25519+ml-dsa-65".to_string(),
+                reason: "keytype not supported by this version",
             }]
         );
 
@@ -5028,55 +5158,67 @@ mod tests {
         assert_eq!(recorded.root_sha256, Some(sha256_hex(v3.as_bytes())));
     }
 
-    #[test]
-    fn root_walk_refuses_a_root_the_previous_root_did_not_sign() {
-        let k2 = seeded_keypair(2);
-        let v2 = rotated_root(2, &[&k2], 1, &test_keypair(), FUTURE, &[&k2]);
-        let before = make_test_root_json().0;
-
-        let (result, tmp) = update_with_roots(None, &[(2, &v2)], &UpdatePolicy::default());
-
-        match result {
-            Err(UpdateError::SignatureVerification(name, msg)) => {
-                assert_eq!(name, "2.root.json");
-                assert!(msg.ends_with("from the trusted root"), "{msg}");
-            }
-            other => panic!("expected a signature error, got {other:?}"),
-        }
-        assert_eq!(local_root(&tmp), before);
+    /// Assert the update went ahead on the root it started from, kept
+    /// `expected_root` on disk, and warned with `warning`.
+    fn assert_stayed_on_root(
+        result: Result<UpdateOutcome, UpdateError>,
+        tmp: &tempfile::TempDir,
+        expected_root: &str,
+        warning: &str,
+    ) {
+        result.unwrap();
+        assert_eq!(local_root(tmp), expected_root);
+        let warnings = take_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("staying on root version 1") && w.contains(warning)),
+            "{warnings:?}"
+        );
     }
 
     #[test]
-    fn root_walk_refuses_a_root_its_own_keys_did_not_sign() {
+    fn root_walk_skips_a_root_the_previous_root_did_not_sign() {
+        let k2 = seeded_keypair(2);
+        let v2 = rotated_root(2, &[&k2], 1, &test_keypair(), FUTURE, &[&k2]);
+        take_warnings();
+
+        let (result, tmp) = update_with_roots(None, &[(2, &v2)], &UpdatePolicy::default());
+
+        assert_stayed_on_root(
+            result,
+            &tmp,
+            &make_test_root_json().0,
+            "2.root.json: Insufficient valid signatures: got 0, need 1 from the trusted root",
+        );
+    }
+
+    #[test]
+    fn root_walk_skips_a_root_its_own_keys_did_not_sign() {
         let k1 = test_keypair();
         let k2 = seeded_keypair(2);
         let v2 = rotated_root(2, &[&k2], 1, &k1, FUTURE, &[&k1]);
+        take_warnings();
 
         let (result, tmp) = update_with_roots(None, &[(2, &v2)], &UpdatePolicy::default());
 
-        match result {
-            Err(UpdateError::SignatureVerification(_, msg)) => {
-                assert!(msg.ends_with("from its own root keys"), "{msg}");
-            }
-            other => panic!("expected a signature error, got {other:?}"),
-        }
-        assert_eq!(local_root(&tmp), make_test_root_json().0);
+        assert_stayed_on_root(
+            result,
+            &tmp,
+            &make_test_root_json().0,
+            "from its own root keys",
+        );
     }
 
     #[test]
-    fn root_walk_refuses_a_root_that_skips_a_version() {
+    fn root_walk_skips_a_root_that_skips_a_version() {
         let k1 = test_keypair();
         let v3_as_2 = rotated_root(3, &[&k1], 1, &k1, FUTURE, &[&k1]);
+        take_warnings();
 
         let (result, tmp) = update_with_roots(None, &[(2, &v3_as_2)], &UpdatePolicy::default());
 
-        match result {
-            Err(UpdateError::MetadataError(msg)) => {
-                assert!(msg.contains("not version 2"), "{msg}");
-            }
-            other => panic!("expected a metadata error, got {other:?}"),
-        }
-        assert_eq!(local_root(&tmp), make_test_root_json().0);
+        assert_stayed_on_root(result, &tmp, &make_test_root_json().0, "not version 2");
     }
 
     #[test]
@@ -5088,19 +5230,202 @@ mod tests {
         let c = seeded_keypair(12);
         let only_a = rotated_root(2, &[&c], 1, &ts, FUTURE, &[&a, &c]);
         let a_and_b = rotated_root(2, &[&c], 1, &ts, FUTURE, &[&a, &b, &c]);
+        take_warnings();
 
         let (refused, tmp) =
             update_with_roots(Some(&local), &[(2, &only_a)], &UpdatePolicy::default());
-        assert_eq!(
-            insufficient_message(refused.map(|_| ())),
-            "Insufficient valid signatures: got 1, need 2 from the trusted root"
+        assert_stayed_on_root(
+            refused,
+            &tmp,
+            &local,
+            "Insufficient valid signatures: got 1, need 2 from the trusted root",
         );
-        assert_eq!(local_root(&tmp), local);
 
         let (accepted, tmp) =
             update_with_roots(Some(&local), &[(2, &a_and_b)], &UpdatePolicy::default());
         accepted.unwrap();
         assert_eq!(local_root(&tmp), a_and_b);
+    }
+
+    /// Serve the harness repository, answering `2.root.json` with `status`
+    /// and an empty body.
+    fn update_with_root_status(status: &'static str) -> Result<UpdateOutcome, UpdateError> {
+        let (url, _seen) = serve_repo_with_status(
+            TestRepo::new().files(),
+            std::collections::HashMap::from([("metadata/2.root.json".to_string(), status)]),
+        );
+        let tmp = harness_base();
+        let result = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        );
+        assert_eq!(local_root(&tmp), make_test_root_json().0);
+        result
+    }
+
+    #[test]
+    fn root_walk_reads_403_and_410_as_no_newer_root() {
+        // CloudFront in front of S3 answers 403 for a key that does not exist.
+        for status in ["403 Forbidden", "410 Gone"] {
+            take_warnings();
+            update_with_root_status(status).unwrap();
+            assert!(take_warnings().is_empty(), "{status}");
+        }
+    }
+
+    #[test]
+    fn root_walk_server_error_keeps_the_root_and_still_updates() {
+        take_warnings();
+        update_with_root_status("500 Internal Server Error").unwrap();
+        let warnings = take_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("staying on root version 1") && w.contains("500")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn root_walk_keeps_root_json_mtime() {
+        let k1 = test_keypair();
+        let k2 = seeded_keypair(2);
+        let v2 = rotated_root(2, &[&k2], 1, &k1, FUTURE, &[&k1, &k2]);
+        let mut files = TestRepo::new().files();
+        files.insert("metadata/2.root.json".to_string(), v2.clone().into_bytes());
+        let (url, _seen) = serve_repo(files);
+        let tmp = harness_base();
+        set_root_mtime(tmp.path(), 1_700_000_000);
+
+        perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        )
+        .unwrap();
+
+        assert_eq!(local_root(&tmp), v2);
+        let mtime = fs::metadata(tmp.path().join("metadata").join("root.json"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(mtime, 1_700_000_000);
+    }
+
+    #[test]
+    fn root_walk_that_keeps_timestamp_and_snapshot_keys_keeps_the_rollback_floor() {
+        // The store says timestamp version 5 was accepted under root v1. The
+        // repository serves version 1. Rotating only the root key must not
+        // reset that floor.
+        let k1 = test_keypair();
+        let k2 = seeded_keypair(2);
+        let v2 = rotated_root(2, &[&k2], 1, &k1, FUTURE, &[&k1, &k2]);
+        let mut files = TestRepo::new().files();
+        files.insert("metadata/2.root.json".to_string(), v2.into_bytes());
+        let (url, _seen) = serve_repo(files);
+        let tmp = harness_base();
+        crate::trusted_versions::save(
+            &crate::trusted_versions::store_path(tmp.path()),
+            &crate::trusted_versions::TrustedVersions {
+                timestamp: Some(5),
+                snapshot: Some(1),
+                targets: Some(1),
+                last_update_unix: None,
+                root_sha256: Some(sha256_hex(make_test_root_json().0.as_bytes())),
+            },
+        )
+        .unwrap();
+
+        let err = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &policy_with(VersionMode::Enforce),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("older than the trusted version 5"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn key_with_a_wrong_id_is_ignored_with_its_reason() {
+        let a = test_keypair();
+        let (a_id, a_pk) = tuf_key_id(&a);
+        let wrong_id = "cd".repeat(32);
+        let role = serde_json::json!({ "keyids": [&a_id], "threshold": 1 });
+        let payload = serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": FUTURE,
+            "keys": {
+                &a_id: { "keytype": "ed25519", "keyval": { "public": &a_pk }, "scheme": "ed25519" },
+                &wrong_id: { "keytype": "ed25519", "keyval": { "public": &a_pk }, "scheme": "ed25519" }
+            },
+            "roles": { "root": role, "snapshot": role, "targets": role, "timestamp": role },
+            "spec_version": "1.0.0",
+            "version": 1
+        });
+        let root = TrustedRoot::parse("root.json", envelope_signed_by(&payload, &[&a])).unwrap();
+        assert_eq!(root.keys.usable_count(), 1);
+        assert_eq!(root.keys.ignored()[0].key_id, wrong_id);
+        assert_eq!(
+            root.keys.ignored()[0].reason,
+            "key ID does not match the key"
+        );
+    }
+
+    #[test]
+    fn update_fetches_do_not_reuse_connections() {
+        // A pooled connection is never expired by ureq 3.2; reusing one that
+        // NAT dropped hours ago would hang the next update.
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { continue };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || loop {
+                    let mut req = [0u8; 4096];
+                    match sock.read(&mut req) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            // Keep-alive response: the server would let the
+                            // client reuse this connection.
+                            let _ =
+                                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(fetch_url(&url, None).unwrap(), "ok");
+        assert_eq!(fetch_url(&url, None).unwrap(), "ok");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
