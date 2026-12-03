@@ -1662,7 +1662,13 @@ fn agent() -> &'static ureq::Agent {
 /// rebuild. A missing or broken system store costs nothing: the bundled roots
 /// are always there, and ureq skips certificates it cannot parse.
 fn build_agent<C: AsRef<[u8]>>(system: &[C]) -> ureq::Agent {
+    // rustls on aws-lc-rs, named here rather than left to ureq, which would
+    // otherwise pick ring: aws-lc-rs's default key exchange offers the hybrid
+    // post-quantum group X25519MLKEM768 first and falls back to X25519 for
+    // servers without ML-KEM; ring has no post-quantum group.
     let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(tls_crypto_provider()))
         .root_certs(ureq::tls::RootCerts::new_with_certs(&trust_roots(system)))
         .build();
     ureq::Agent::config_builder()
@@ -1721,6 +1727,11 @@ fn fetch_url_bytes(url: &str, auth_token: Option<&str>) -> Result<Vec<u8>, Updat
         .map_err(|e| UpdateError::FetchFailed(url.to_string(), e.to_string()))?;
 
     Ok(body)
+}
+
+/// The rustls crypto provider for update fetches.
+fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// Fetch a URL and return the response body for streaming.
@@ -4764,5 +4775,20 @@ mod tests {
         assert!(UpdatePolicy::from_config(&config).verify_written);
         config.avocado.update.verify_written = false;
         assert!(!UpdatePolicy::from_config(&config).verify_written);
+    }
+
+    // ---- TLS ----
+
+    #[test]
+    fn tls_offers_the_hybrid_post_quantum_group_first() {
+        let provider = tls_crypto_provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        // Classical X25519 stays available for servers without ML-KEM.
+        assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
     }
 }
