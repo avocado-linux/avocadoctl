@@ -1295,7 +1295,7 @@ fn fetch_streaming(
     auth_token: Option<&str>,
 ) -> Result<((File, ureq::Body), u64), UpdateError> {
     let make_request = |range_from: Option<u64>| {
-        let mut req = ureq::get(url);
+        let mut req = http_agent().get(url);
         if let Some(token) = auth_token {
             req = req.header("Authorization", format!("Bearer {token}"));
         }
@@ -1639,7 +1639,7 @@ fn extract_signed_canonical(raw_json: &str) -> Result<String, String> {
 }
 
 fn fetch_url(url: &str, auth_token: Option<&str>) -> Result<String, UpdateError> {
-    let req = ureq::get(url);
+    let req = http_agent().get(url);
     let response = match auth_token {
         Some(token) => req.header("Authorization", format!("Bearer {token}")),
         None => req,
@@ -1658,7 +1658,7 @@ fn fetch_url(url: &str, auth_token: Option<&str>) -> Result<String, UpdateError>
 }
 
 fn fetch_url_bytes(url: &str, auth_token: Option<&str>) -> Result<Vec<u8>, UpdateError> {
-    let req = ureq::get(url);
+    let req = http_agent().get(url);
     let response = match auth_token {
         Some(token) => req.header("Authorization", format!("Bearer {token}")),
         None => req,
@@ -1676,9 +1676,35 @@ fn fetch_url_bytes(url: &str, auth_token: Option<&str>) -> Result<Vec<u8>, Updat
     Ok(body)
 }
 
+/// The HTTP client every update fetch goes through.
+///
+/// TLS runs on rustls with the aws-lc-rs provider, whose default key exchange
+/// offers the hybrid post-quantum group X25519MLKEM768 first and falls back to
+/// X25519 for servers that do not support it. Set here rather than left to
+/// ureq, which would otherwise choose ring, a provider with no post-quantum
+/// group.
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(std::sync::Arc::new(tls_crypto_provider()))
+            .build();
+        ureq::Agent::config_builder()
+            .tls_config(tls)
+            .build()
+            .new_agent()
+    })
+}
+
+/// The rustls crypto provider for update fetches.
+fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 /// Fetch a URL and return the response body for streaming.
 fn fetch_url_response(url: &str, auth_token: Option<&str>) -> Result<ureq::Body, UpdateError> {
-    let req = ureq::get(url);
+    let req = http_agent().get(url);
     let response = match auth_token {
         Some(token) => req.header("Authorization", format!("Bearer {token}")),
         None => req,
@@ -4632,5 +4658,20 @@ mod tests {
         assert!(UpdatePolicy::from_config(&config).verify_written);
         config.avocado.update.verify_written = false;
         assert!(!UpdatePolicy::from_config(&config).verify_written);
+    }
+
+    // ---- TLS ----
+
+    #[test]
+    fn tls_offers_the_hybrid_post_quantum_group_first() {
+        let provider = tls_crypto_provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        // Classical X25519 stays available for servers without ML-KEM.
+        assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
     }
 }
