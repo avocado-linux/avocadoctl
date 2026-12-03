@@ -45,6 +45,14 @@ impl VerifyingKey {
     }
 }
 
+/// Why `entry` under `key_id` is not usable.
+fn ignore_reason(key_id: &str, entry: &Value) -> &'static str {
+    match serde_json::from_value::<tough::schema::key::Key>(entry.clone()) {
+        Ok(_) if known_key(key_id, entry).is_none() => KEY_ID_MISMATCH,
+        _ => UNSUPPORTED_TYPE,
+    }
+}
+
 /// `entry` as a key tough can represent, when `key_id` is its key ID.
 fn known_key(key_id: &str, entry: &Value) -> Option<tough::schema::key::Key> {
     let key: tough::schema::key::Key = serde_json::from_value(entry.clone()).ok()?;
@@ -57,7 +65,12 @@ fn known_key(key_id: &str, entry: &Value) -> Option<tough::schema::key::Key> {
 pub struct IgnoredKey {
     pub key_id: String,
     pub keytype: String,
+    /// Why it cannot be used.
+    pub reason: &'static str,
 }
+
+const UNSUPPORTED_TYPE: &str = "keytype not supported by this version";
+const KEY_ID_MISMATCH: &str = "key ID does not match the key";
 
 /// The keys one metadata file declares (`root.json`'s `keys`, or a targets
 /// file's `delegations.keys`), split into the ones this build can verify with
@@ -82,6 +95,7 @@ impl KeyRing {
                         .and_then(Value::as_str)
                         .unwrap_or("unknown")
                         .to_string(),
+                    reason: ignore_reason(key_id, entry),
                 }),
             }
         }
@@ -177,8 +191,9 @@ fn key_map_mut(envelope: &mut Value) -> Option<&mut Map<String, Value>> {
         .as_object_mut()
 }
 
-/// Every key a signed root lists as `(key ID, keytype)`, as written, including
-/// keytypes this build cannot verify with.
+/// Every key a signed root lists as `(key ID, keytype)`, including keytypes
+/// this build cannot verify with. Keytypes are shown as written, except that
+/// `ecdsa-sha2-nistp256` stays `ecdsa`, as this listing always reported it.
 pub fn listed_keytypes(raw: &str) -> Vec<(String, String)> {
     let Ok(envelope) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
@@ -196,6 +211,10 @@ pub fn listed_keytypes(raw: &str) -> Vec<(String, String)> {
                 .get("keytype")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
+            let keytype = match keytype {
+                "ecdsa-sha2-nistp256" => "ecdsa",
+                other => other,
+            };
             (id.to_ascii_lowercase(), keytype.to_string())
         })
         .collect()
