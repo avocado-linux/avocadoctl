@@ -57,7 +57,7 @@ pub fn handle_command(config: &Config, output: &OutputManager) {
     println!("      {:<18} {:<12} ROLES", "KEY ID", "TYPE");
 
     for (key_id_hex, key_type) in crate::tuf_keys::listed_keytypes(&content) {
-        let short_id = &key_id_hex[..std::cmp::min(16, key_id_hex.len())];
+        let short_id: String = key_id_hex.chars().take(16).collect();
 
         let mut roles_for_key = Vec::new();
         for (role_type, role_keys) in &root.roles {
@@ -116,7 +116,9 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 fn parse_root_json(content: &str) -> Result<tough::schema::Signed<tough::schema::Root>, String> {
-    serde_json::from_str(content).map_err(|e| format!("Failed to parse root.json: {e}"))
+    crate::tuf_keys::parse_signed(content)
+        .map(|(signed, _)| signed)
+        .map_err(|e| format!("Failed to parse root.json: {e}"))
 }
 
 #[cfg(test)]
