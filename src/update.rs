@@ -156,7 +156,7 @@ pub fn perform_update(
     // cannot unlink the inode we hold.
     let _lock = acquire_update_lock(base_dir)?;
 
-    let (outcome, accepted, carried_from) = run_update(
+    let (outcome, accepted) = run_update(
         url,
         base_dir,
         auth_token,
@@ -180,11 +180,7 @@ pub fn perform_update(
     // A store from another root is no baseline, so a rotated root's versions
     // replace it rather than being held up by the old root's higher numbers.
     let prior = match crate::trusted_versions::load(&store) {
-        crate::trusted_versions::Loaded::Present(v)
-            if accepted.root_sha256.as_deref().is_some_and(|root| {
-                store_binds(v.root_sha256.as_deref(), root, carried_from.as_deref())
-            }) =>
-        {
+        crate::trusted_versions::Loaded::Present(v) if v.root_sha256 == accepted.root_sha256 => {
             Some(v)
         }
         _ => None,
@@ -210,8 +206,7 @@ pub fn perform_update(
 }
 
 /// Everything `perform_update` does while holding the update lock. Returns the
-/// metadata versions the update accepted alongside the outcome, and the root
-/// whose recorded versions still bind (see [`RootWalk::carried_from`]).
+/// metadata versions the update accepted alongside the outcome.
 #[allow(clippy::too_many_arguments)]
 fn run_update(
     url: &str,
@@ -222,14 +217,7 @@ fn run_update(
     verbose: bool,
     spot_check_bytes: u64,
     policy: &UpdatePolicy,
-) -> Result<
-    (
-        UpdateOutcome,
-        crate::trusted_versions::TrustedVersions,
-        Option<String>,
-    ),
-    UpdateError,
-> {
+) -> Result<(UpdateOutcome, crate::trusted_versions::TrustedVersions), UpdateError> {
     // 1. Load the local trust anchor
     let root_path = base_dir.join("metadata").join("root.json");
     let root_content = fs::read_to_string(&root_path).map_err(|_| UpdateError::NoTrustAnchor)?;
@@ -238,7 +226,7 @@ fn run_update(
     // One read of the store serves both the expiry clock guard and the
     // rollback check below. The clock guard reads root.json's mtime, so it is
     // built before the root walk below can rewrite the file.
-    let stored = load_trusted_store(base_dir);
+    let mut stored = load_trusted_store(base_dir);
     let expiry = ExpiryCheck::new(
         policy,
         &root_path,
@@ -248,8 +236,14 @@ fn run_update(
     // TUF 5.3: move to any newer root the repository publishes before
     // trusting anything else from it. Expiry is judged on the root the walk
     // ends on, so an expired local root can still be replaced by a current one.
-    let walk = walk_root_chain(url, auth_token, &root_path, local_root);
-    let trusted_root = walk.root;
+    let trusted_root = walk_root_chain(
+        url,
+        auth_token,
+        base_dir,
+        &root_path,
+        local_root,
+        &mut stored,
+    );
     let root_sha256 = sha256_hex(trusted_root.raw.as_bytes());
     let root = &trusted_root.signed.signed;
     expiry.check(
@@ -364,17 +358,12 @@ fn run_update(
     //
     // The versions only bind under the root they were recorded under: a
     // rotated root may sign a repository whose versions restart, so a store
-    // from another root is no baseline, unless this update's own root walk
-    // came from that root and kept its timestamp and snapshot keys. The
+    // from another root is no baseline. The root walk above moved the store
+    // along with any rotation that kept the timestamp and snapshot keys. The
     // expiry clock guard above still reads it.
-    let carried_from = walk.carried_from;
-    let baseline = stored.as_ref().filter(|v| {
-        store_binds(
-            v.root_sha256.as_deref(),
-            &root_sha256,
-            carried_from.as_deref(),
-        )
-    });
+    let baseline = stored
+        .as_ref()
+        .filter(|v| v.root_sha256.as_deref() == Some(root_sha256.as_str()));
     if stored.is_some() && baseline.is_none() {
         println!("  Trust anchor changed since the last update; metadata versions not compared");
     }
@@ -671,7 +660,7 @@ fn run_update(
     if is_already_current(&new_manifest, base_dir) {
         println!("  Runtime already at target version ({short_id}), nothing to do.");
         let _ = fs::remove_dir_all(&staging_dir);
-        return Ok((UpdateOutcome::AlreadyCurrent, accepted, carried_from));
+        return Ok((UpdateOutcome::AlreadyCurrent, accepted));
     }
 
     // An OS update during the health trial is refused here, before anything is
@@ -741,7 +730,7 @@ fn run_update(
 
     let outcome = result?;
     println!("  Update staged successfully.");
-    Ok((outcome, accepted, carried_from))
+    Ok((outcome, accepted))
 }
 
 /// Read the trusted-version store. A missing or unreadable store yields None:
@@ -1533,21 +1522,6 @@ const MAX_ROOT_ROTATIONS: u64 = 256;
 /// keys stays far below it.
 const MAX_ROOT_BYTES: u64 = 1024 * 1024;
 
-/// Whether versions recorded under `stored` still bind under `current`.
-fn store_binds(stored: Option<&str>, current: &str, carried_from: Option<&str>) -> bool {
-    stored.is_some_and(|s| s == current || Some(s) == carried_from)
-}
-
-/// Where a root walk ended.
-struct RootWalk {
-    root: TrustedRoot,
-    /// sha256 of the root the walk started from, when the walk moved and kept
-    /// the timestamp and snapshot roles' keys and thresholds. Versions
-    /// recorded under that root still bind (TUF 5.3.11 only discards them when
-    /// those keys rotate).
-    carried_from: Option<String>,
-}
-
 /// Walk the repository's root chain from `trusted` (TUF 5.3).
 ///
 /// Fetches `metadata/<N+1>.root.json` until the repository has no next
@@ -1564,14 +1538,16 @@ struct RootWalk {
 /// repository whose chain does not start from this device's root (a device
 /// provisioned with its own root, then pointed at a repository that rotated a
 /// different one) so keeps updating as it did before.
+///
+/// `stored` is the trusted-version store; see [`next_root`] for how it moves.
 fn walk_root_chain(
     url: &str,
     auth_token: Option<&str>,
+    base_dir: &Path,
     root_path: &Path,
     start: TrustedRoot,
-) -> RootWalk {
-    let start_sha = sha256_hex(start.raw.as_bytes());
-    let start_roles = start.signed.signed.roles.clone();
+    stored: &mut Option<crate::trusted_versions::TrustedVersions>,
+) -> TrustedRoot {
     let mut trusted = start;
     let mut rotations = 0;
     loop {
@@ -1581,7 +1557,7 @@ fn walk_root_chain(
             ));
             break;
         }
-        match next_root(url, auth_token, root_path, &trusted) {
+        match next_root(url, auth_token, base_dir, root_path, &trusted, stored) {
             Ok(Some(next)) => {
                 println!(
                     "  Trust anchor rotated to version {}",
@@ -1600,27 +1576,25 @@ fn walk_root_chain(
             }
         }
     }
-    let carried_from = (rotations > 0
-        && [
-            tough::schema::RoleType::Timestamp,
-            tough::schema::RoleType::Snapshot,
-        ]
-        .iter()
-        .all(|role| start_roles.get(role) == trusted.signed.signed.roles.get(role)))
-    .then_some(start_sha);
-    RootWalk {
-        root: trusted,
-        carried_from,
-    }
+    trusted
 }
 
 /// Fetch, verify and store the root after `trusted`. `None` when the
 /// repository has no next version.
+///
+/// When the new root keeps the timestamp and snapshot roles' keys and
+/// thresholds, the versions recorded under `trusted` still bind (TUF 5.3.11
+/// only discards them when those keys rotate), so the store is moved to the
+/// new root before the root itself is stored. A pass that fails after this
+/// step therefore cannot leave a stored root the store does not bind to, which
+/// would drop the rollback floor on the next pass.
 fn next_root(
     url: &str,
     auth_token: Option<&str>,
+    base_dir: &Path,
     root_path: &Path,
     trusted: &TrustedRoot,
+    stored: &mut Option<crate::trusted_versions::TrustedVersions>,
 ) -> Result<Option<TrustedRoot>, UpdateError> {
     let next_version = trusted.signed.signed.version.get() + 1;
     let name = format!("{next_version}.root.json");
@@ -1645,6 +1619,7 @@ fn next_root(
             "{name} declares version {version}; refusing a root that is not version {next_version}"
         )));
     }
+    rebind_store(base_dir, trusted, &next, stored)?;
     store_root(root_path, &next.raw).map_err(|e| {
         UpdateError::MetadataError(format!(
             "could not store root version {version} in {}: {e}",
@@ -1652,6 +1627,43 @@ fn next_root(
         ))
     })?;
     Ok(Some(next))
+}
+
+/// Move the trusted-version store from `from` to `to` when `to` keeps the
+/// timestamp and snapshot roles and the store is bound to `from`.
+fn rebind_store(
+    base_dir: &Path,
+    from: &TrustedRoot,
+    to: &TrustedRoot,
+    stored: &mut Option<crate::trusted_versions::TrustedVersions>,
+) -> Result<(), UpdateError> {
+    let from_sha = sha256_hex(from.raw.as_bytes());
+    let Some(store) = stored.as_mut().filter(|v| v.root_sha256 == Some(from_sha)) else {
+        return Ok(());
+    };
+    let online = [
+        tough::schema::RoleType::Timestamp,
+        tough::schema::RoleType::Snapshot,
+    ];
+    let keeps_online_keys = online
+        .iter()
+        .all(|role| from.signed.signed.roles.get(role) == to.signed.signed.roles.get(role));
+    if !keeps_online_keys {
+        return Ok(());
+    }
+    let moved = crate::trusted_versions::TrustedVersions {
+        root_sha256: Some(sha256_hex(to.raw.as_bytes())),
+        ..store.clone()
+    };
+    let path = crate::trusted_versions::store_path(base_dir);
+    crate::trusted_versions::save(&path, &moved).map_err(|e| {
+        UpdateError::MetadataError(format!(
+            "could not move the trusted versions in {} to the new root: {e}",
+            path.display()
+        ))
+    })?;
+    *store = moved;
+    Ok(())
 }
 
 /// Replace the stored root, keeping the old file's mtime: the expiry clock
@@ -5253,6 +5265,153 @@ mod tests {
         assert!(
             err.to_string().contains("older than the trusted version 5"),
             "{err}"
+        );
+    }
+
+    /// A trusted-version store bound to the harness root, holding
+    /// timestamp version `timestamp`.
+    fn store_under_harness_root(tmp: &tempfile::TempDir, timestamp: u64) {
+        crate::trusted_versions::save(
+            &crate::trusted_versions::store_path(tmp.path()),
+            &crate::trusted_versions::TrustedVersions {
+                timestamp: Some(timestamp),
+                snapshot: Some(1),
+                targets: Some(1),
+                last_update_unix: None,
+                root_sha256: Some(sha256_hex(make_test_root_json().0.as_bytes())),
+            },
+        )
+        .unwrap();
+    }
+
+    fn stored_versions(tmp: &tempfile::TempDir) -> crate::trusted_versions::TrustedVersions {
+        match crate::trusted_versions::load(&crate::trusted_versions::store_path(tmp.path())) {
+            crate::trusted_versions::Loaded::Present(v) => v,
+            _ => panic!("no trusted-version store"),
+        }
+    }
+
+    #[test]
+    fn rotation_then_failure_keeps_the_rollback_floor_for_the_next_pass() {
+        // Pass 1 rotates the root (keeping the timestamp and snapshot keys),
+        // then fails on timestamp.json. Pass 2 starts from the stored root 2
+        // and must still refuse the older timestamp.
+        let k1 = test_keypair();
+        let k2 = seeded_keypair(2);
+        let v2 = rotated_root(2, &[&k2], 1, &k1, FUTURE, &[&k1, &k2]);
+        let mut files = TestRepo::new().files();
+        files.insert("metadata/2.root.json".to_string(), v2.clone().into_bytes());
+        let (failing_url, _seen) = serve_repo_with_status(
+            files.clone(),
+            std::collections::HashMap::from([(
+                "metadata/timestamp.json".to_string(),
+                "500 Internal Server Error",
+            )]),
+        );
+        let tmp = harness_base();
+        store_under_harness_root(&tmp, 5);
+        let enforce = policy_with(VersionMode::Enforce);
+
+        assert!(perform_update(
+            &failing_url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &enforce
+        )
+        .is_err());
+        assert_eq!(local_root(&tmp), v2);
+        let moved = stored_versions(&tmp);
+        assert_eq!(moved.root_sha256, Some(sha256_hex(v2.as_bytes())));
+        assert_eq!(moved.timestamp, Some(5));
+
+        let (url, _seen) = serve_repo(files);
+        let err =
+            perform_update(&url, tmp.path(), None, None, false, false, 0, &enforce).unwrap_err();
+        assert!(
+            err.to_string().contains("older than the trusted version 5"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rotation_of_the_timestamp_key_does_not_move_the_store() {
+        let k1 = test_keypair();
+        let v2 = rotated_root(2, &[&k1], 1, &seeded_keypair(7), FUTURE, &[&k1]);
+        let (result, tmp) = {
+            let mut files = TestRepo::new().files();
+            files.insert("metadata/2.root.json".to_string(), v2.clone().into_bytes());
+            let (url, _seen) = serve_repo(files);
+            let tmp = harness_base();
+            store_under_harness_root(&tmp, 5);
+            let result = perform_update(
+                &url,
+                tmp.path(),
+                None,
+                None,
+                false,
+                false,
+                0,
+                &UpdatePolicy::default(),
+            );
+            (result, tmp)
+        };
+
+        // The repository's timestamp is signed by the old key, so the update
+        // fails, but root 2 is stored and the store stays on root 1.
+        assert!(result.is_err());
+        assert_eq!(local_root(&tmp), v2);
+        assert_eq!(
+            stored_versions(&tmp).root_sha256,
+            Some(sha256_hex(make_test_root_json().0.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn hybrid_root_with_an_ml_dsa_65_threshold_of_two_is_not_accepted_by_this_build() {
+        // The planned hybrid root: one Ed25519 and one ML-DSA-65 key, threshold
+        // 2 for every role, keytype and scheme as the signer writes them. This
+        // build cannot verify ML-DSA, so it stays on root 1 and says why.
+        let k1 = test_keypair();
+        let (k1_id, k1_pk) = tuf_key_id(&k1);
+        let mldsa_id = "ef".repeat(32);
+        let role = serde_json::json!({ "keyids": [&k1_id, &mldsa_id], "threshold": 2 });
+        let payload = serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": FUTURE,
+            "keys": {
+                &k1_id: { "keytype": "ed25519", "keyval": { "public": k1_pk }, "scheme": "ed25519" },
+                &mldsa_id: {
+                    "keytype": "ml-dsa-65",
+                    "keyval": { "public": "00".repeat(1952) },
+                    "scheme": "ml-dsa-65"
+                }
+            },
+            "roles": { "root": role, "snapshot": role, "targets": role, "timestamp": role },
+            "spec_version": "1.0.0",
+            "version": 2
+        });
+        let mut envelope: serde_json::Value =
+            serde_json::from_str(&envelope_signed_by(&payload, &[&k1])).unwrap();
+        envelope["signatures"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "keyid": &mldsa_id, "sig": "ab".repeat(3309) }));
+        let hybrid = serde_json::to_string(&envelope).unwrap();
+        take_warnings();
+
+        let (result, tmp) = update_with_roots(None, &[(2, &hybrid)], &UpdatePolicy::default());
+
+        assert_stayed_on_root(
+            result,
+            &tmp,
+            &make_test_root_json().0,
+            "got 1, need 2 (1 authorized key(s) of a type this device cannot verify) \
+             from its own root keys",
         );
     }
 
