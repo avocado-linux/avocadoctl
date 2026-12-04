@@ -178,6 +178,21 @@ pub fn parse_signed<T: DeserializeOwned>(
     Ok((serde_json::from_value(envelope)?, ring))
 }
 
+/// `raw` with every key tough cannot represent left out of its key map, or
+/// `None` when it has none. The result is what an avocadoctl that predates
+/// keytype agility can parse. Its signatures no longer match, which is fine
+/// for a trust anchor read from disk: no version checks its own signatures.
+pub fn strip_unusable_keys(raw: &str) -> Option<String> {
+    let mut envelope: Value = serde_json::from_str(raw).ok()?;
+    let keys = key_map_mut(&mut envelope)?;
+    let before = keys.len();
+    keys.retain(|key_id, entry| known_key(key_id, entry).is_some());
+    if keys.len() == before {
+        return None;
+    }
+    serde_json::to_string_pretty(&envelope).ok()
+}
+
 /// The key map of a root (`signed.keys`) or of a targets file's delegations
 /// (`signed.delegations.keys`).
 fn key_map_mut(envelope: &mut Value) -> Option<&mut Map<String, Value>> {

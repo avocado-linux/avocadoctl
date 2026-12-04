@@ -221,7 +221,7 @@ fn run_update(
 ) -> Result<(UpdateOutcome, crate::trusted_versions::TrustedVersions), UpdateError> {
     // 1. Load the local trust anchor
     let root_path = base_dir.join("metadata").join("root.json");
-    let root_content = fs::read_to_string(&root_path).map_err(|_| UpdateError::NoTrustAnchor)?;
+    let root_content = read_trusted_root(&root_path).map_err(|_| UpdateError::NoTrustAnchor)?;
     let local_root = TrustedRoot::parse("local root.json", root_content)?;
 
     // One read of the store serves both the expiry clock guard and the
@@ -1667,13 +1667,69 @@ fn rebind_store(
     Ok(())
 }
 
-/// Replace the stored root, keeping the old file's mtime: the expiry clock
-/// guard reads it as a time this device has already seen, and stamping it
-/// with a clock that may be wrong would switch the guard off until real time
-/// caught up.
+/// File beside `root.json` that holds the trusted root's exact signed bytes
+/// when `root.json` itself had keys stripped (see [`store_root`]).
+const SIGNED_ROOT_FILE: &str = "root.signed.json";
+
+/// Read the trusted root from `root_path` (`metadata/root.json`), as the exact
+/// bytes it was signed as.
+///
+/// When `root.signed.json` sits beside it and is the root that `root.json` was
+/// stripped from, that copy is the trusted root. Otherwise `root.json` is: a
+/// signed copy that does not match it is left over from an interrupted write
+/// or from a root provisioned since, and is ignored.
+pub(crate) fn read_trusted_root(root_path: &Path) -> std::io::Result<String> {
+    let root = fs::read_to_string(root_path)?;
+    if let Ok(signed) = fs::read_to_string(root_path.with_file_name(SIGNED_ROOT_FILE)) {
+        if crate::tuf_keys::strip_unusable_keys(&signed)
+            .is_some_and(|stripped| same_json(&stripped, &root))
+        {
+            return Ok(signed);
+        }
+    }
+    Ok(root)
+}
+
+fn same_json(a: &str, b: &str) -> bool {
+    match (
+        serde_json::from_str::<serde_json::Value>(a),
+        serde_json::from_str::<serde_json::Value>(b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Store a newly trusted root.
+///
+/// `root.json` must stay readable by an avocadoctl that predates keytype
+/// agility, which a device can roll back to (A/B) while `/var` keeps the root
+/// this build walked to. Such a build fails to parse a root holding any key it
+/// does not know. So when `raw` has keys tough cannot represent, `root.json`
+/// gets a copy with those keys left out, and the signed bytes go to
+/// `root.signed.json`, written first so an interrupted store leaves a pair
+/// [`read_trusted_root`] does not match and the previous root stays in force.
+/// Otherwise `root.json` gets `raw` and any signed copy is removed.
+///
+/// The old `root.json`'s mtime is kept: the expiry clock guard reads it as a
+/// time this device has already seen, and stamping it with a clock that may
+/// be wrong would switch the guard off until real time caught up.
 fn store_root(root_path: &Path, raw: &str) -> std::io::Result<()> {
     let mtime = fs::metadata(root_path).and_then(|m| m.modified()).ok();
-    crate::trusted_versions::write_atomic(root_path, raw.as_bytes())?;
+    let signed_path = root_path.with_file_name(SIGNED_ROOT_FILE);
+    match crate::tuf_keys::strip_unusable_keys(raw) {
+        Some(stripped) => {
+            crate::trusted_versions::write_atomic(&signed_path, raw.as_bytes())?;
+            crate::trusted_versions::write_atomic(root_path, stripped.as_bytes())?;
+        }
+        None => {
+            crate::trusted_versions::write_atomic(root_path, raw.as_bytes())?;
+            match fs::remove_file(&signed_path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
     if let Some(mtime) = mtime {
         File::options()
             .write(true)
@@ -5524,6 +5580,95 @@ mod tests {
             &make_test_root_json().0,
             "got 1, need 2 (1 authorized key(s) of a type this device cannot verify) \
              from its own root keys",
+        );
+    }
+
+    /// Root `version` that every role signs with the harness key, plus an
+    /// ML-DSA-65 key in the root role, threshold 1: what a signer may publish
+    /// once it adds a new keytype beside Ed25519.
+    fn root_with_new_keytype(version: u64) -> String {
+        let k1 = test_keypair();
+        let (k1_id, k1_pk) = tuf_key_id(&k1);
+        let (m_id, _) = unknown_keytype_entry();
+        let one = serde_json::json!({ "keyids": [&k1_id], "threshold": 1 });
+        let payload = serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": FUTURE,
+            "keys": {
+                &k1_id: { "keytype": "ed25519", "keyval": { "public": k1_pk }, "scheme": "ed25519" },
+                &m_id: {
+                    "keytype": "ml-dsa-65",
+                    "keyval": { "public": "00".repeat(1952) },
+                    "scheme": "ml-dsa-65"
+                }
+            },
+            "roles": {
+                "root": { "keyids": [&k1_id, &m_id], "threshold": 1 },
+                "snapshot": one, "targets": one, "timestamp": one
+            },
+            "spec_version": "1.0.0",
+            "version": version
+        });
+        envelope_signed_by(&payload, &[&k1])
+    }
+
+    #[test]
+    fn walked_root_with_a_new_keytype_stays_readable_by_older_builds() {
+        let v2 = root_with_new_keytype(2);
+        let (result, tmp) = update_with_roots(None, &[(2, &v2)], &UpdatePolicy::default());
+        result.unwrap();
+
+        let metadata = tmp.path().join("metadata");
+        // What an avocadoctl from before keytype agility does with root.json:
+        // parse it with tough, and use its Ed25519 keys.
+        let plain: tough::schema::Signed<tough::schema::Root> =
+            serde_json::from_str(&local_root(&tmp)).unwrap();
+        assert_eq!(plain.signed.version.get(), 2);
+        assert_eq!(plain.signed.keys.len(), 1);
+        // This build keeps the signed bytes and reads them back.
+        assert_eq!(
+            fs::read_to_string(metadata.join(SIGNED_ROOT_FILE)).unwrap(),
+            v2
+        );
+        assert_eq!(read_trusted_root(&metadata.join("root.json")).unwrap(), v2);
+        assert_eq!(
+            stored_versions(&tmp).root_sha256,
+            Some(sha256_hex(v2.as_bytes()))
+        );
+
+        // A further pass starts from the signed root 2 and walks on to a root
+        // with only known keys, which replaces both files.
+        let k1 = test_keypair();
+        let v3 = rotated_root(3, &[&k1], 1, &k1, FUTURE, &[&k1]);
+        let mut files = TestRepo::new().files();
+        files.insert("metadata/3.root.json".to_string(), v3.clone().into_bytes());
+        let (url, _seen) = serve_repo(files);
+        perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(local_root(&tmp), v3);
+        assert!(!metadata.join(SIGNED_ROOT_FILE).exists());
+    }
+
+    #[test]
+    fn signed_root_copy_that_does_not_match_root_json_is_ignored() {
+        // root.json was provisioned (or its store interrupted) after the copy
+        // was written: root.json is the trust anchor.
+        let tmp = harness_base();
+        let metadata = tmp.path().join("metadata");
+        fs::write(metadata.join(SIGNED_ROOT_FILE), root_with_new_keytype(2)).unwrap();
+        assert_eq!(
+            read_trusted_root(&metadata.join("root.json")).unwrap(),
+            make_test_root_json().0
         );
     }
 

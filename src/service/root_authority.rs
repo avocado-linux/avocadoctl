@@ -13,7 +13,7 @@ pub fn show(config: &Config) -> Result<Option<RootAuthorityInfo>, AvocadoError> 
         .join(METADATA_DIR_NAME)
         .join(ROOT_JSON_FILENAME);
 
-    let content = match std::fs::read_to_string(&root_path) {
+    let content = match crate::update::read_trusted_root(&root_path) {
         Ok(c) => c,
         Err(_) => return Ok(None),
     };
