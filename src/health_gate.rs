@@ -5,7 +5,9 @@
 //! runs against a fake clock in tests.
 
 use crate::os_update::{HealthConfig, HealthNetwork, PendingLoad, PendingUpdate, Phase};
-use crate::outcome::{rollback_failed_reason, Outcome, OutcomeRecord, NO_CONDITIONS};
+use crate::outcome::{
+    rollback_failed_reason, Outcome, OutcomeRecord, COMMIT_FAILED_NOTE, NO_CONDITIONS,
+};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -368,7 +370,6 @@ pub enum Skipped {
 pub enum GateExit {
     Nothing(Skipped, String),
     Verified,
-    CommitFailed(String),
     RolledBack(String),
     FailedNoRollback(String),
     RollbackFailed(String),
@@ -384,8 +385,7 @@ impl GateExit {
     pub fn exit_code(&self) -> i32 {
         match self {
             GateExit::Nothing(..) | GateExit::Verified | GateExit::RolledBack(_) => 0,
-            GateExit::CommitFailed(_)
-            | GateExit::FailedNoRollback(_)
+            GateExit::FailedNoRollback(_)
             | GateExit::RollbackFailed(_)
             | GateExit::RebootFailed(_)
             | GateExit::MarkerNotCleared(_) => 1,
@@ -399,7 +399,6 @@ impl GateExit {
                 m.clone()
             }
             GateExit::Verified => "verified: the update is committed".to_string(),
-            GateExit::CommitFailed(e) => format!("commit_failed: {e}"),
             GateExit::RolledBack(r) => format!("rolled_back: {r}; rebooting"),
             GateExit::FailedNoRollback(r) => {
                 format!("failed_no_rollback: {r}; no rollback actions, the slot keeps running")
@@ -519,38 +518,53 @@ pub fn run_gate(host: &impl GateHost) -> GateExit {
             Verdict::Fail(reason) => Some(reason),
         },
     };
-    let Some(reason) = failure else {
-        return match host.commit(&marker) {
+    // A failed commit fails the update the same way a failed condition does:
+    // every loader reverts an uncommitted slot within a few boots, and by then
+    // the runtime promoted at `EnterTrial` would be left running on the old OS.
+    // The note keeps the cause apart from a failed verification.
+    let (reason, note) = match failure {
+        Some(reason) => (reason, None),
+        None => match host.commit(&marker) {
             Ok(()) => {
                 let mut record = OutcomeRecord::for_marker(&marker, Outcome::Verified);
                 if marker.health.is_none() {
                     record.note = Some(NO_CONDITIONS.to_string());
                 }
-                finish(host, record, false, GateExit::Verified)
+                return finish(host, record, false, GateExit::Verified);
             }
-            Err(e) => {
-                let mut record = OutcomeRecord::for_marker(&marker, Outcome::CommitFailed);
-                record.reason = Some(e.clone());
-                finish(host, record, false, GateExit::CommitFailed(e))
-            }
-        };
+            Err(e) => (format!("commit failed: {e}"), Some(COMMIT_FAILED_NOTE)),
+        },
+    };
+    let with_note = |mut record: OutcomeRecord| {
+        record.note = note.map(str::to_string);
+        record
     };
     match host.rollback(&marker) {
         Ok(true) => {
             let mut record = OutcomeRecord::for_marker(&marker, Outcome::RolledBack);
             record.reason = Some(reason.clone());
-            finish(host, record, true, GateExit::RolledBack(reason))
+            finish(host, with_note(record), true, GateExit::RolledBack(reason))
         }
         Ok(false) => {
             let mut record = OutcomeRecord::for_marker(&marker, Outcome::FailedNoRollback);
             record.reason = Some(reason.clone());
-            finish(host, record, false, GateExit::FailedNoRollback(reason))
+            finish(
+                host,
+                with_note(record),
+                false,
+                GateExit::FailedNoRollback(reason),
+            )
         }
         Err(e) => {
             let reason = rollback_failed_reason(&reason, &e);
             let mut record = OutcomeRecord::for_marker(&marker, Outcome::RollbackFailed);
             record.reason = Some(reason.clone());
-            finish(host, record, false, GateExit::RollbackFailed(reason))
+            finish(
+                host,
+                with_note(record),
+                false,
+                GateExit::RollbackFailed(reason),
+            )
         }
     }
 }
@@ -1233,12 +1247,12 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
     }
 
     #[test]
-    fn health_gate_commit_error_records_commit_failed_without_rollback_or_reboot() {
+    fn health_gate_commit_error_rolls_back_records_the_note_then_reboots() {
         let mut host = present("trial", true);
         host.commit = Err("efibootmgr broke".to_string());
         assert_eq!(
             run_gate(&host),
-            GateExit::CommitFailed("efibootmgr broke".to_string())
+            GateExit::RolledBack("commit failed: efibootmgr broke".to_string())
         );
         assert_eq!(
             host.calls(),
@@ -1247,13 +1261,55 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
                 "load_marker",
                 "last_outcome",
                 "commit",
+                "rollback",
                 "record",
-                "clear_marker"
+                "clear_marker",
+                "reboot"
             ]
         );
         let r = host.record_of();
-        assert_eq!(r.outcome, Outcome::CommitFailed);
-        assert_eq!(r.reason.as_deref(), Some("efibootmgr broke"));
+        assert_eq!(r.outcome, Outcome::RolledBack);
+        assert_eq!(r.reason.as_deref(), Some("commit failed: efibootmgr broke"));
+        assert_eq!(r.note.as_deref(), Some("commit failed"));
+    }
+
+    #[test]
+    fn health_gate_commit_error_without_rollback_actions_keeps_the_note_and_does_not_reboot() {
+        let mut host = present("trial", true);
+        host.commit = Err("efibootmgr broke".to_string());
+        host.rollback = Ok(false);
+        assert!(matches!(run_gate(&host), GateExit::FailedNoRollback(_)));
+        assert!(!host.calls().contains(&"reboot"));
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::FailedNoRollback);
+        assert_eq!(r.note.as_deref(), Some("commit failed"));
+    }
+
+    #[test]
+    fn health_gate_commit_error_with_a_failed_rollback_keeps_the_note() {
+        let mut host = present("trial", true);
+        host.commit = Err("efibootmgr broke".to_string());
+        host.rollback = Err("slot write failed".to_string());
+        assert!(matches!(run_gate(&host), GateExit::RollbackFailed(_)));
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::RollbackFailed);
+        assert_eq!(r.note.as_deref(), Some("commit failed"));
+    }
+
+    #[test]
+    fn health_gate_failed_condition_records_no_commit_note() {
+        let mut host = present("trial", true);
+        host.unit = "failed";
+        run_gate(&host);
+        assert_eq!(host.record_of().note, None);
+    }
+
+    #[test]
+    fn health_gate_trial_without_health_commit_error_also_rolls_back() {
+        let mut host = present("trial", false);
+        host.commit = Err("efibootmgr broke".to_string());
+        assert!(matches!(run_gate(&host), GateExit::RolledBack(_)));
+        assert_eq!(host.record_of().note.as_deref(), Some("commit failed"));
     }
 
     #[test]
@@ -1528,7 +1584,6 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         assert_eq!(GateExit::Nothing(Skipped::Unreadable, s()).exit_code(), 0);
         assert_eq!(GateExit::Verified.exit_code(), 0);
         assert_eq!(GateExit::RolledBack(s()).exit_code(), 0);
-        assert_eq!(GateExit::CommitFailed(s()).exit_code(), 1);
         assert_eq!(GateExit::FailedNoRollback(s()).exit_code(), 1);
         assert_eq!(GateExit::RollbackFailed(s()).exit_code(), 1);
         assert_eq!(GateExit::RebootFailed(s()).exit_code(), 1);
