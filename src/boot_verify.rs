@@ -7,7 +7,8 @@ use crate::commands::image_adaptor::SystemdError;
 use crate::health_gate::recorded_decision;
 use crate::os_update::{PendingLoad, PendingUpdate, Phase};
 use crate::outcome::{
-    rollback_failed_reason, Outcome, OutcomeRecord, NO_CONDITIONS, STREAM_DIGEST_MISMATCH,
+    rollback_failed_reason, Outcome, OutcomeRecord, COMMIT_FAILED_NOTE, NO_CONDITIONS,
+    STREAM_DIGEST_MISMATCH,
 };
 use std::path::Path;
 use std::process::Command;
@@ -143,7 +144,7 @@ pub(crate) fn execute(
             let _ = host.clear_marker(base_dir);
             Ok(false)
         }
-        BootAction::Rollback => roll_back(marker, base_dir, host, IDENTITY_MISMATCH),
+        BootAction::Rollback => roll_back(marker, base_dir, host, IDENTITY_MISMATCH, None),
         // The cause the refusing apply knew; a marker an older build rejected
         // carries none, and every one of those was a digest mismatch.
         BootAction::RejectedRollback => roll_back(
@@ -154,6 +155,7 @@ pub(crate) fn execute(
                 .reject_reason
                 .as_deref()
                 .unwrap_or(STREAM_DIGEST_MISMATCH),
+            None,
         ),
     }
 }
@@ -172,7 +174,13 @@ fn commit_and_clear(
     promote: bool,
 ) -> Result<bool, SystemdError> {
     if let Err(e) = host.commit(marker) {
-        return roll_back(marker, base_dir, host, &format!("commit failed: {e}"));
+        return roll_back(
+            marker,
+            base_dir,
+            host,
+            &format!("commit failed: {e}"),
+            Some(COMMIT_FAILED_NOTE),
+        );
     }
     if promote {
         host.promote_runtime(marker);
@@ -193,6 +201,7 @@ fn roll_back(
     base_dir: &Path,
     host: &impl BootHost,
     reason: &str,
+    note: Option<&str>,
 ) -> Result<bool, SystemdError> {
     let (mut record, moved) = match host.rollback(marker) {
         Ok(true) => (OutcomeRecord::for_marker(marker, Outcome::RolledBack), true),
@@ -209,6 +218,7 @@ fn roll_back(
     if record.reason.is_none() {
         record.reason = Some(reason.to_string());
     }
+    record.note = note.map(str::to_string);
     host.record(base_dir, record);
     if let Err(e) = host.clear_marker(base_dir) {
         host.warn(&format!(
@@ -542,6 +552,7 @@ mod tests {
             rec.reason.as_deref(),
             Some("commit failed: efibootmgr exploded")
         );
+        assert_eq!(rec.note.as_deref(), Some("commit failed"));
     }
 
     #[test]
@@ -560,6 +571,7 @@ mod tests {
             rec.reason.as_deref(),
             Some("commit failed: efibootmgr exploded; rollback failed: slot write failed")
         );
+        assert_eq!(rec.note.as_deref(), Some("commit failed"));
     }
 
     #[test]

@@ -76,6 +76,10 @@ impl OutcomeRecord {
 /// Note on a commit that ran without a health trial because the marker named
 /// no conditions.
 pub const NO_CONDITIONS: &str = "no conditions";
+/// Note on an update rolled back because its commit actions failed, so a
+/// consumer can tell that cause from a failed verification without parsing
+/// the reason text.
+pub const COMMIT_FAILED_NOTE: &str = "commit failed";
 /// Reason recorded when a streamed body does not match its signed entry.
 pub const STREAM_DIGEST_MISMATCH: &str = "stream digest mismatch";
 

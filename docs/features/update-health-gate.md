@@ -102,8 +102,9 @@ slot action is stopped only by that limit, before the outcome is recorded and
 the marker removed, and the next boot finds the `trial` marker again.
 
 Exit status of `update health-check`: 0 when nothing was pending, the update is
-not in a trial, the gate verified, or the update was rolled back; 1 for
-`commit_failed`, `failed_no_rollback` and `rollback_failed`, when the reboot
+not in a trial, the gate verified, or the update was rolled back (a failed commit action rolls back too, after
+the commit actions were tried three times, two seconds apart); 1 for
+`failed_no_rollback` and `rollback_failed`, when the reboot
 after a rollback failed, and when the pending-update marker could not be
 removed. In the last two cases the outcome is already recorded. A marker that
 cannot be removed also stops the reboot: the next boot would roll back again.
@@ -212,8 +213,8 @@ null}`); an unreadable file is an error that names the file.
 | Outcome | Meaning |
 |---------|---------|
 | `verified` | The update committed. `note` is `gate unavailable`, `trial unavailable` or `no conditions` when no health trial ran. |
-| `commit_failed` | The conditions held (or none applied) but a commit action failed. The marker is cleared anyway; `reason` carries the error. |
-| `rolled_back` | The update was undone and the boot target moved; the device rebooted (a streamed refusal rolls back in the running OS and does not reboot). `reason` is the failing condition, `booted OS does not match the pending update`, `stream digest mismatch`, or `stream refused after an activating write: <error>`. |
+| `commit_failed` | Written by earlier releases when a commit action failed after the conditions held. A failed commit now rolls back and records `rolled_back` with the note `commit failed`. |
+| `rolled_back` | The update was undone and the boot target moved; the device rebooted (a streamed refusal rolls back in the running OS and does not reboot). `reason` is the failing condition, `commit failed: <error>` (with the note `commit failed`), `booted OS does not match the pending update`, `stream digest mismatch`, or `stream refused after an activating write: <error>`. |
 | `rollback_failed` | The rollback actions failed. `reason` is `<why the rollback started>; rollback failed: <error>`. |
 | `interrupted` | The update was interrupted while writing, before the slot was activated. |
 | `failed_no_rollback` | The update failed but the marker had no rollback actions, so the boot target did not move. |
