@@ -1039,21 +1039,53 @@ pub fn commit_os_update(pending: &PendingUpdate, verbose: bool) -> Result<(), Os
     if verbose {
         println!("    Committing slot: {slot}");
     }
-    commit_or_undo(&SystemEfiHost, actions, slot, pending)
+    // The integration tests run the real binary with this set, and a failing
+    // commit there should not sleep through its retries.
+    let delay = if std::env::var_os("AVOCADO_TEST_MODE").is_some() {
+        Duration::ZERO
+    } else {
+        COMMIT_RETRY_DELAY
+    };
+    commit_or_undo(&SystemEfiHost, actions, slot, pending, delay)
 }
 
-/// [`commit_slot_actions`], undone on failure. A rollback only sets the
-/// one-shot BootNext, so a BootOrder promotion made by an earlier action
-/// would bring the uncommitted slot back on the boot after next: put the
-/// previous slot first again before reporting the error.
+/// How many times the commit actions run before the update is failed. One
+/// transient error (an NVRAM write returning EIO, efivarfs busy, a lock held
+/// for a moment) must not roll back an OS that booted and verified.
+const COMMIT_ATTEMPTS: u32 = 3;
+
+/// Pause between two tries of the commit actions.
+const COMMIT_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// [`commit_slot_actions`], tried up to [`COMMIT_ATTEMPTS`] times and undone
+/// when every try failed. Running the actions again is safe: a BootOrder
+/// write, a bless and a boot-loader environment set give the same result each
+/// time. Each failed try is logged so a flaky NVRAM shows up.
+///
+/// A rollback only sets the one-shot BootNext, so a BootOrder promotion made
+/// by an earlier action would bring the uncommitted slot back on the boot
+/// after next: put the previous slot first again before reporting the error.
 fn commit_or_undo(
     host: &impl EfiBootHost,
     actions: &[SlotAction],
     slot: &str,
     pending: &PendingUpdate,
+    retry_delay: Duration,
 ) -> Result<(), OsUpdateError> {
-    let Err(e) = commit_slot_actions(host, actions, slot, pending.layout.as_ref()) else {
-        return Ok(());
+    let mut attempt = 1;
+    let e = loop {
+        match commit_slot_actions(host, actions, slot, pending.layout.as_ref()) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt >= COMMIT_ATTEMPTS => break e,
+            Err(e) => {
+                eprintln!(
+                    "warning: commit of slot {slot} failed (try {attempt} of {COMMIT_ATTEMPTS}), \
+                     trying again: {e}"
+                );
+                std::thread::sleep(retry_delay);
+                attempt += 1;
+            }
+        }
     };
     let promotions: Vec<SlotAction> = actions
         .iter()
@@ -6362,11 +6394,73 @@ PRETTY_NAME="Avocado Linux 2024.1"
         let mut pending = pending_with_rollback(None);
         pending.previous_slot = "a".to_string();
         pending.new_slot = Some("b".to_string());
-        assert!(commit_or_undo(&host, &actions, "b", &pending).is_err());
+        assert!(commit_or_undo(&host, &actions, "b", &pending, Duration::ZERO).is_err());
         assert_eq!(
             host.writes(),
             vec![w(&["-o", "0000,0001,0002"]), w(&["-o", "0001,0000,0002"])]
         );
+    }
+
+    /// A commit whose command action fails the first `failures` times it runs,
+    /// counting each run in `counter`.
+    fn flaky_commit(counter: &Path, failures: u32) -> Vec<SlotAction> {
+        let mut actions = efibootmgr_commit();
+        actions.push(SlotAction::Command {
+            command: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "n=$(cat '{0}' 2>/dev/null || echo 0); echo $((n+1)) > '{0}'; [ \"$n\" -ge {1} ]",
+                    counter.display(),
+                    failures
+                ),
+            ],
+        });
+        actions
+    }
+
+    fn promoted_listing() -> &'static str {
+        Box::leak(
+            R8000_SLOTS
+                .replace("BootOrder: 0001,0000,0002", "BootOrder: 0000,0001,0002")
+                .into_boxed_str(),
+        )
+    }
+
+    fn pending_a_to_b() -> PendingUpdate {
+        let mut pending = pending_with_rollback(None);
+        pending.previous_slot = "a".to_string();
+        pending.new_slot = Some("b".to_string());
+        pending
+    }
+
+    #[test]
+    fn a_commit_that_fails_twice_then_succeeds_is_retried_and_never_undone() {
+        let dir = TempDir::new().unwrap();
+        let counter = dir.path().join("runs");
+        let host = FakeEfiHost::new(vec![R8000_SLOTS, promoted_listing()]);
+        let actions = flaky_commit(&counter, 2);
+        commit_or_undo(&host, &actions, "b", &pending_a_to_b(), Duration::ZERO).unwrap();
+        assert_eq!(fs::read_to_string(&counter).unwrap().trim(), "3");
+        // The promotion is the only NVRAM write: no undo ran between the tries.
+        assert_eq!(host.writes(), vec![w(&["-o", "0000,0001,0002"])]);
+    }
+
+    #[test]
+    fn a_commit_that_keeps_failing_gives_up_after_three_tries_and_undoes_once() {
+        let dir = TempDir::new().unwrap();
+        let counter = dir.path().join("runs");
+        let host = FakeEfiHost::new(vec![R8000_SLOTS, promoted_listing()]);
+        let actions = flaky_commit(&counter, u32::MAX);
+        let err = commit_or_undo(&host, &actions, "b", &pending_a_to_b(), Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(fs::read_to_string(&counter).unwrap().trim(), "3");
+        assert_eq!(
+            host.writes(),
+            vec![w(&["-o", "0000,0001,0002"]), w(&["-o", "0001,0000,0002"])]
+        );
+        assert!(!err.is_empty());
     }
 
     #[test]
