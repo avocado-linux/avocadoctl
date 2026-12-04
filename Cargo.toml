@@ -28,7 +28,11 @@ thiserror = "1.0"
 termcolor = "1.4"
 toml = "0.8"
 tough = { version = "0.21", default-features = false }
-ureq = "3"
+# rustls on aws-lc-rs, not ring: its default key exchange offers the hybrid
+# post-quantum group X25519MLKEM768 first. ureq's "rustls" feature would pull
+# in ring and pick it as the provider, so its TLS features are listed without it.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 uuid = { version = "1", features = ["v4", "v5"] }
 varlink = "13"
 zstd = "0.14"
