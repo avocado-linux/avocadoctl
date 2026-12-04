@@ -17,7 +17,7 @@ pub fn handle_command(config: &Config, output: &OutputManager) {
         .join(METADATA_DIR_NAME)
         .join(ROOT_JSON_FILENAME);
 
-    let content = match std::fs::read_to_string(&root_path) {
+    let content = match crate::update::read_trusted_root(&root_path) {
         Ok(c) => c,
         Err(_) => {
             output.info(
