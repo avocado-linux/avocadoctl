@@ -2,7 +2,7 @@
 
 ## Overview
 
-avocadoctl enforces deterministic systemd-sysext/confext merge ordering based on the runtime manifest's extension array position. The first extension listed in the avocado config has the highest priority -- if the same file exists in multiple extensions, the rootfs sees the version from the first-listed extension.
+avocadoctl enforces deterministic systemd-sysext/confext merge ordering based on the runtime manifest's extension array position. The last extension listed in the avocado config has the highest priority -- if the same file exists in multiple extensions, the rootfs sees the version from the last-listed extension.
 
 ## Problem
 
@@ -22,16 +22,16 @@ The ordering flows through the entire pipeline: **Config -> Manifest -> Merge**.
 runtimes:
   dev:
     extensions:
-      - highest-layer    # wins conflicts, top of overlay stack
-      - middle-layer
       - lowest-layer     # base layer, bottom of overlay stack
+      - middle-layer
+      - highest-layer    # wins conflicts, top of overlay stack
 ```
 
 ### avocadoctl assigns prefixed names at merge time
 
 For each manifest extension at position `i` (of `N` total), avocadoctl:
 
-1. Computes an inverted merge index: `merge_index = N - 1 - i`
+1. Uses its position as the merge index: `merge_index = i`
 2. Generates a prefixed name: `{merge_index:02}-{name}` (e.g., `02-highest-layer`)
 3. Creates a staging directory on tmpfs with copies of the original `extension-release.d/` contents plus a new `extension-release.{prefixed-name}` file
 4. Bind mounts the staging directory over the extension's real `extension-release.d/` directory
@@ -45,9 +45,9 @@ For the config above (N=3):
 
 ```
 /run/extensions/
-  00-lowest-layer     <- config[2], lowest priority (base layer)
+  00-lowest-layer     <- config[0], lowest priority (base layer)
   01-middle-layer     <- config[1], middle priority
-  02-highest-layer    <- config[0], highest priority (wins conflicts)
+  02-highest-layer    <- config[2], highest priority (wins conflicts)
 ```
 
 systemd's lexicographic ordering now matches the user's declared intent.
@@ -58,9 +58,9 @@ When a HITL (Hardware-In-The-Loop) extension overrides a manifest extension, the
 
 ```
 /run/extensions/
-  00-lowest-layer     <- config[2], from manifest image
+  00-lowest-layer     <- config[0], from manifest image
   01-middle-layer     <- config[1], HITL override (same priority slot)
-  02-highest-layer    <- config[0], from manifest image
+  02-highest-layer    <- config[2], from manifest image
 ```
 
 HITL extensions that don't correspond to any manifest entry get no prefix (legacy behavior).
@@ -103,7 +103,7 @@ During `avocadoctl ext unmerge`:
 All in `src/commands/ext.rs`:
 
 - `Extension` struct -- `merge_index: Option<usize>` field
-- `scan_extensions_from_all_sources_with_verbosity()` -- assigns inverted merge indices during manifest scanning; HITL overrides inherit the manifest extension's index
+- `scan_extensions_from_all_sources_with_verbosity()` -- assigns merge indices from manifest position during manifest scanning; HITL overrides inherit the manifest extension's index
 - `compute_prefixed_name()` -- generates `"NN-name"` or plain `"name"` based on merge_index presence
 - `stage_extension_release()` -- creates staging dir, copies release files, adds prefixed release file, bind mounts over original
 - `run_bind_mount()` -- executes `mount --bind` (skipped in test mode)

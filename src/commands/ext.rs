@@ -2532,7 +2532,6 @@ fn scan_extensions_from_all_sources_with_verbosity(
         let active_dir = base_path.join(crate::manifest::ACTIVE_LINK_NAME);
         let overrides = crate::overrides::RuntimeOverrides::load(&active_dir);
 
-        let ext_count = manifest.extensions.len();
         for (index, mext) in manifest.extensions.iter().enumerate() {
             // Skip extensions the user (or the build) has marked disabled.
             // `effective_enabled` is the single policy point — never read
@@ -2548,8 +2547,7 @@ fn scan_extensions_from_all_sources_with_verbosity(
                 }
                 continue;
             }
-            // Inverted index: manifest[0] = highest priority = highest prefix number
-            let merge_idx = ext_count - 1 - index;
+            let merge_idx = index;
 
             // If HITL version exists, let it inherit the manifest's merge priority
             if let Some(existing) = extension_map.get_mut(&mext.name) {
@@ -2818,14 +2816,14 @@ fn scan_extensions_from_all_sources_with_verbosity(
 
     // Convert map to vector in a fixed order. A HashMap iterates in a random
     // order that changes from one merge to the next, and the post-merge hooks
-    // are collected in this order. Sort by merge priority (manifest order:
-    // the highest index is manifest[0]), then by name for extensions without
-    // one.
+    // are collected in this order. Sort by merge priority (top layer first:
+    // the highest index is the last manifest entry), then by name for
+    // extensions without one.
     extensions.extend(sorted_by_merge_priority(extension_map.into_values()));
     Ok(extensions)
 }
 
-/// Order extensions by merge priority, highest first (manifest order), then
+/// Order extensions by merge priority, highest first (top layer first), then
 /// by name, so that the hook scan order is the same at every merge.
 fn sorted_by_merge_priority(extensions: impl IntoIterator<Item = Extension>) -> Vec<Extension> {
     let mut sorted: Vec<Extension> = extensions.into_iter().collect();
@@ -4852,11 +4850,11 @@ mod tests {
     // --- hook scan order (avocadoctl #56) ---
 
     /// The extensions come out of a HashMap, whose order changes from one
-    /// merge to the next. The scan order must not: it is manifest order
+    /// merge to the next. The scan order must not: it is merge priority
     /// (highest merge index first), then name for extensions outside the
     /// manifest.
     #[test]
-    fn extensions_are_scanned_in_manifest_order() {
+    fn extensions_are_scanned_in_merge_priority_order() {
         let ext = |name: &str, merge_index: Option<usize>| Extension {
             name: name.to_string(),
             version: None,
@@ -5669,14 +5667,9 @@ OTHER_KEY=value
     }
 
     #[test]
-    fn test_compute_prefixed_name_inverted_ordering() {
-        // Simulate a manifest with 3 extensions: [highest, middle, lowest]
-        // manifest[0] = highest priority → merge_index = 2
-        // manifest[1] = middle → merge_index = 1
-        // manifest[2] = lowest → merge_index = 0
-        let n = 3;
-        let names = ["highest", "middle", "lowest"];
-        let expected = ["02-highest", "01-middle", "00-lowest"];
+    fn test_compute_prefixed_name_manifest_ordering() {
+        let names = ["lowest", "middle", "highest"];
+        let expected = ["00-lowest", "01-middle", "02-highest"];
 
         for (index, name) in names.iter().enumerate() {
             let ext = Extension {
@@ -5686,13 +5679,12 @@ OTHER_KEY=value
                 is_sysext: true,
                 is_confext: false,
                 image_type: ImageTypeTag::Directory,
-                merge_index: Some(n - 1 - index),
+                merge_index: Some(index),
             };
             assert_eq!(
                 compute_prefixed_name(&ext),
                 expected[index],
-                "manifest[{index}] should get prefix {:02}",
-                n - 1 - index
+                "manifest[{index}] should get prefix {index:02}"
             );
         }
     }
@@ -5712,11 +5704,8 @@ OTHER_KEY=value
         };
 
         // Simulate the manifest scanning assigning the index
-        // For a 3-extension manifest where networking is at position 1:
-        let ext_count = 3;
         let manifest_index = 1;
-        let merge_idx = ext_count - 1 - manifest_index; // = 1
-        hitl_ext.merge_index = Some(merge_idx);
+        hitl_ext.merge_index = Some(manifest_index);
 
         // The HITL extension now gets the same prefix as the manifest entry
         assert_eq!(compute_prefixed_name(&hitl_ext), "01-networking");

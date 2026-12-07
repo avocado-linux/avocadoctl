@@ -594,6 +594,68 @@ fn test_environment_preparation_with_mock_extensions() {
     let _ = fs::remove_dir_all(format!("{temp_base}/test_confexts"));
 }
 
+/// The last manifest extension gets the highest prefix, so it is the top layer.
+#[test]
+fn test_ext_merge_prefixes_follow_manifest_position() {
+    let base_dir = TempDir::new().expect("Failed to create temp dir");
+    let base = base_dir.path();
+    let names = ["kab1", "kab2", "kab3", "kab4"];
+    for name in names {
+        let root = base.join(format!("images/{name}-1.0.0.raw/{name}"));
+        for (dir, scope) in [("usr/lib", "SYSEXT_SCOPE"), ("etc", "CONFEXT_SCOPE")] {
+            let release_dir = root.join(dir).join("extension-release.d");
+            fs::create_dir_all(&release_dir).unwrap();
+            fs::write(
+                release_dir.join(format!("extension-release.{name}-1.0.0")),
+                format!("ID=_any\n{scope}=system\n"),
+            )
+            .unwrap();
+        }
+    }
+    let runtime_dir = base.join("runtimes/rt-1");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    let manifest = serde_json::json!({
+        "manifest_version": 2,
+        "id": "rt-1",
+        "built_at": "2026-12-07T00:00:00Z",
+        "runtime": { "name": "dev", "version": "0.1.0" },
+        "extensions": names
+            .iter()
+            .map(|name| serde_json::json!({ "name": name, "version": "1.0.0" }))
+            .collect::<Vec<_>>(),
+    });
+    fs::write(runtime_dir.join("manifest.json"), manifest.to_string()).unwrap();
+    std::os::unix::fs::symlink("runtimes/rt-1", base.join("active")).unwrap();
+
+    let (output, tmp) = run_avocadoctl_with_isolated_env(
+        &["ext", "merge"],
+        &[("AVOCADO_BASE_DIR", base.to_str().unwrap())],
+    );
+    assert!(
+        output.status.success(),
+        "ext merge failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for dir in ["test_extensions", "test_confexts"] {
+        let mut links: Vec<String> = fs::read_dir(tmp.path().join(dir))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        links.sort();
+        assert_eq!(
+            links,
+            [
+                "00-kab1-1.0.0",
+                "01-kab2-1.0.0",
+                "02-kab3-1.0.0",
+                "03-kab4-1.0.0"
+            ],
+            "{dir}"
+        );
+    }
+}
+
 /// Test ext unmerge help
 #[test]
 fn test_ext_unmerge_help() {
