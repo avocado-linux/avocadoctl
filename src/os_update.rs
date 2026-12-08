@@ -523,6 +523,12 @@ fn apply_os_update_in(
     fs::create_dir_all(&staging_dir).map_err(|e| {
         OsUpdateError::ExtractionFailed(format!("Failed to create staging dir: {e}"))
     })?;
+    // From here on this call owns the staging dir: drop it on every return. A
+    // failure would otherwise leave a partly unpacked bundle (hundreds of MB on
+    // a small /var, where ENOSPC is the likeliest failure) until the next
+    // attempt. Refusals above return before this point, so they never touch a
+    // dir another update may be spooling into.
+    let _staging = StagingDir(&staging_dir);
 
     // Extract .aos (tar.zst)
     println!("    Extracting OS bundle: {}", aos_path.display());
@@ -554,7 +560,6 @@ fn apply_os_update_in(
                 "  OS already up to date ({}={}), skipping write",
                 verify.field, verify.expected
             );
-            let _ = fs::remove_dir_all(&staging_dir);
             return Ok(false);
         }
         if rootfs_matches {
@@ -702,9 +707,6 @@ fn apply_os_update_in(
         bundle.layout.as_ref(),
         &base_dir.join(PENDING_UPDATE_FILENAME),
     )?;
-
-    // Clean up staging
-    let _ = fs::remove_dir_all(&staging_dir);
 
     println!(
         "  OS update applied (build_id: {}). Reboot required.",
@@ -1648,6 +1650,16 @@ fn os_update_spool_dir(base_dir: &Path) -> Result<PathBuf, OsUpdateError> {
         ))
     })?;
     Ok(dir)
+}
+
+/// The staged apply's unpack dir, removed when it goes out of scope, so a
+/// staged update leaves nothing behind on any return.
+struct StagingDir<'a>(&'a Path);
+
+impl Drop for StagingDir<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0);
+    }
 }
 
 /// A spool file removed when it goes out of scope, so a streamed update that
@@ -8204,6 +8216,12 @@ PRETTY_NAME="Avocado Linux 2024.1"
                 base.display()
             );
         }
+        // A refused update leaves no unpacked bundle behind on /var.
+        assert!(
+            !staged_base.join(OS_UPDATE_STAGING_DIR).exists(),
+            "staging left in {}",
+            staged_base.display()
+        );
         assert_eq!(
             fs::read(untouched).unwrap(),
             b"",
@@ -9977,6 +9995,43 @@ PRETTY_NAME="Avocado Linux 2024.1"
         assert!(streamed.contains("health trial"), "{streamed}");
 
         assert_eq!(fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn a_refused_staged_update_leaves_another_updates_spool_alone() {
+        // A streamed update spools boot artifacts into the same dir the staged
+        // apply unpacks into. A staged apply refused before it ever staged
+        // anything must not delete that spool.
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+
+        let base = TempDir::new().unwrap();
+        apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            base.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        enter_trial(base.path()).unwrap();
+        let spool = os_update_spool_dir(base.path()).unwrap().join("uki.spool");
+        fs::write(&spool, b"spooled").unwrap();
+
+        let staged = guard_err(apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            base.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        ));
+        assert!(staged.contains("health trial"), "{staged}");
+        assert_eq!(fs::read(&spool).unwrap(), b"spooled");
     }
 
     #[test]
