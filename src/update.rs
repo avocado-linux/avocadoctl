@@ -1,7 +1,6 @@
 use crate::config::{Config, ExpiryMode, VersionMode};
 use crate::manifest::{RuntimeManifest, IMAGES_DIR_NAME};
 use crate::staging;
-use ed25519_compact::PublicKey;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -222,36 +221,51 @@ fn run_update(
 ) -> Result<(UpdateOutcome, crate::trusted_versions::TrustedVersions), UpdateError> {
     // 1. Load the local trust anchor
     let root_path = base_dir.join("metadata").join("root.json");
-    let root_content = fs::read_to_string(&root_path).map_err(|_| UpdateError::NoTrustAnchor)?;
-
-    let signed_root: tough::schema::Signed<tough::schema::Root> =
-        serde_json::from_str(&root_content).map_err(|e| {
-            UpdateError::MetadataError(format!("Failed to parse local root.json: {e}"))
-        })?;
-
-    let root_sha256 = sha256_hex(root_content.as_bytes());
-    let root = &signed_root.signed;
+    let root_content = read_trusted_root(&root_path).map_err(|_| UpdateError::NoTrustAnchor)?;
+    let local_root = TrustedRoot::parse("local root.json", root_content)?;
 
     // One read of the store serves both the expiry clock guard and the
-    // rollback check below.
-    let stored = load_trusted_store(base_dir);
+    // rollback check below. The clock guard reads root.json's mtime, so it is
+    // built before the root walk below can rewrite the file.
+    let mut stored = load_trusted_store(base_dir);
     let expiry = ExpiryCheck::new(
         policy,
         &root_path,
         stored.as_ref().and_then(|v| v.last_update_unix),
     );
+
+    // TUF 5.3: move to any newer root the repository publishes before
+    // trusting anything else from it. Expiry is judged on the root the walk
+    // ends on, so an expired local root can still be replaced by a current one.
+    let trusted_root = walk_root_chain(
+        url,
+        auth_token,
+        base_dir,
+        &root_path,
+        local_root,
+        &mut stored,
+    );
+    let root_sha256 = sha256_hex(trusted_root.raw.as_bytes());
+    let root = &trusted_root.signed.signed;
     expiry.check(
         "root.json",
         root.expires.timestamp(),
         &root.expires.to_rfc3339(),
     )?;
-    let trusted_keys = extract_trusted_keys(root)?;
 
     println!(
         "  Trust anchor: version {}, {} trusted key(s)",
         root.version,
-        trusted_keys.len()
+        trusted_root.keys.usable_count()
     );
+    for ignored in trusted_root.keys.ignored() {
+        println!(
+            "    ignoring key {} of type {}: {}",
+            ignored.key_id.chars().take(16).collect::<String>(),
+            ignored.keytype,
+            ignored.reason
+        );
+    }
 
     // 2. Fetch and verify remote metadata (TUF order: timestamp -> snapshot -> targets)
     println!("  Fetching update metadata...");
@@ -260,12 +274,10 @@ fn run_update(
     let timestamp_raw = fetch_url(&timestamp_url, auth_token)?;
     let timestamp: tough::schema::Signed<tough::schema::Timestamp> =
         parse_metadata("timestamp.json", &timestamp_raw)?;
-    verify_signatures(
+    trusted_root.verify_role(
         "timestamp.json",
         &timestamp_raw,
         &timestamp.signatures,
-        &trusted_keys,
-        root,
         &tough::schema::RoleType::Timestamp,
     )?;
 
@@ -290,12 +302,10 @@ fn run_update(
     )?;
     let snapshot: tough::schema::Signed<tough::schema::Snapshot> =
         parse_metadata("snapshot.json", &snapshot_raw)?;
-    verify_signatures(
+    trusted_root.verify_role(
         "snapshot.json",
         &snapshot_raw,
         &snapshot.signatures,
-        &trusted_keys,
-        root,
         &tough::schema::RoleType::Snapshot,
     )?;
 
@@ -318,14 +328,12 @@ fn run_update(
         "snapshot.json",
         snapshot.signed.meta.get("targets.json"),
     )?;
-    let targets: tough::schema::Signed<tough::schema::Targets> =
-        parse_metadata("targets.json", &targets_raw)?;
-    verify_signatures(
+    let (targets, delegation_keys) =
+        parse_metadata_with_keys::<tough::schema::Targets>("targets.json", &targets_raw)?;
+    trusted_root.verify_role(
         "targets.json",
         &targets_raw,
         &targets.signatures,
-        &trusted_keys,
-        root,
         &tough::schema::RoleType::Targets,
     )?;
 
@@ -351,8 +359,9 @@ fn run_update(
     //
     // The versions only bind under the root they were recorded under: a
     // rotated root may sign a repository whose versions restart, so a store
-    // from another root is no baseline. The expiry clock guard above still
-    // reads it.
+    // from another root is no baseline. The root walk above moved the store
+    // along with any rotation that kept the timestamp and snapshot keys. The
+    // expiry clock guard above still reads it.
     let baseline = stored
         .as_ref()
         .filter(|v| v.root_sha256.as_deref() == Some(root_sha256.as_str()));
@@ -396,11 +405,11 @@ fn run_update(
             // Parse and verify signature against content key from targets.json delegations.keys
             let delegation: tough::schema::Signed<tough::schema::Targets> =
                 parse_metadata(&role_path, &delegation_raw)?;
-            verify_delegation_signatures(
+            verify_threshold(
                 &role_path,
                 &delegation_raw,
                 &delegation.signatures,
-                &delegations.keys,
+                &delegation_keys,
                 &role.keyids,
                 role.threshold,
             )?;
@@ -1468,123 +1477,293 @@ fn verify_delegation_hash(
     )
 }
 
-/// Verify signatures on a delegation file using the keys declared in the
-/// parent targets.json `delegations.keys` map.
-fn verify_delegation_signatures<K: AsRef<[u8]>>(
-    name: &str,
-    raw_json: &str,
-    signatures: &[tough::schema::Signature],
-    delegation_keys: &std::collections::HashMap<K, tough::schema::key::Key>,
-    authorized_keyids: &[K],
-    threshold: std::num::NonZeroU64,
+/// A root this device trusts: its exact bytes (whose hash binds the
+/// trusted-version store), the parsed metadata, and the keys it declares.
+struct TrustedRoot {
+    raw: String,
+    signed: tough::schema::Signed<tough::schema::Root>,
+    keys: crate::tuf_keys::KeyRing,
+}
+
+impl TrustedRoot {
+    fn parse(name: &str, raw: String) -> Result<Self, UpdateError> {
+        let (signed, keys) = crate::tuf_keys::parse_signed(&raw)
+            .map_err(|e| UpdateError::MetadataError(format!("Failed to parse {name}: {e}")))?;
+        Ok(Self { raw, signed, keys })
+    }
+
+    /// Check that `raw_json` carries a threshold of signatures from the keys
+    /// this root authorizes for `role`.
+    fn verify_role(
+        &self,
+        name: &str,
+        raw_json: &str,
+        signatures: &[tough::schema::Signature],
+        role: &tough::schema::RoleType,
+    ) -> Result<(), UpdateError> {
+        let role_def = self.signed.signed.roles.get(role).ok_or_else(|| {
+            UpdateError::MetadataError(format!("No role definition for {role:?} in root.json"))
+        })?;
+        verify_threshold(
+            name,
+            raw_json,
+            signatures,
+            &self.keys,
+            &role_def.keyids,
+            role_def.threshold,
+        )
+    }
+}
+
+/// Upper bound on root versions one update walks through, so a repository
+/// cannot keep a device fetching roots forever.
+const MAX_ROOT_ROTATIONS: u64 = 256;
+
+/// Upper bound on one `N.root.json` body. A root with many large post-quantum
+/// keys stays far below it.
+const MAX_ROOT_BYTES: u64 = 1024 * 1024;
+
+/// Walk the repository's root chain from `trusted` (TUF 5.3).
+///
+/// Fetches `metadata/<N+1>.root.json` until the repository has no next
+/// version. Each new root must carry a threshold of root-role signatures from
+/// the root before it and from itself, and must be exactly version N+1. Each
+/// accepted root replaces `root_path` at once, so a later failure in this
+/// update still leaves the device on the newest root it verified. Expiry of
+/// the intermediate roots is not checked; the caller checks the one returned.
+///
+/// A next root that cannot be fetched or does not verify ends the walk with a
+/// warning instead of failing the update: the device stays on the newest root
+/// it verified, which is where every device stood before it walked roots at
+/// all, and the rest of the update is still verified against that root. A
+/// repository whose chain does not start from this device's root (a device
+/// provisioned with its own root, then pointed at a repository that rotated a
+/// different one) so keeps updating as it did before.
+///
+/// `stored` is the trusted-version store; see [`next_root`] for how it moves.
+fn walk_root_chain(
+    url: &str,
+    auth_token: Option<&str>,
+    base_dir: &Path,
+    root_path: &Path,
+    start: TrustedRoot,
+    stored: &mut Option<crate::trusted_versions::TrustedVersions>,
+) -> TrustedRoot {
+    let mut trusted = start;
+    let mut rotations = 0;
+    loop {
+        if rotations == MAX_ROOT_ROTATIONS {
+            policy_warn(&format!(
+                "WARNING: stopped after {MAX_ROOT_ROTATIONS} root rotations in one update"
+            ));
+            break;
+        }
+        match next_root(url, auth_token, base_dir, root_path, &trusted, stored) {
+            Ok(Some(next)) => {
+                println!(
+                    "  Trust anchor rotated to version {}",
+                    next.signed.signed.version
+                );
+                trusted = next;
+                rotations += 1;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                policy_warn(&format!(
+                    "WARNING: staying on root version {}: {e}",
+                    trusted.signed.signed.version
+                ));
+                break;
+            }
+        }
+    }
+    trusted
+}
+
+/// Fetch, verify and store the root after `trusted`. `None` when the
+/// repository has no next version.
+///
+/// When the new root keeps the timestamp and snapshot roles' keys and
+/// thresholds, the versions recorded under `trusted` still bind (TUF 5.3.11
+/// only discards them when those keys rotate), so the store is moved to the
+/// new root before the root itself is stored. A pass that fails after this
+/// step therefore cannot leave a stored root the store does not bind to, which
+/// would drop the rollback floor on the next pass.
+fn next_root(
+    url: &str,
+    auth_token: Option<&str>,
+    base_dir: &Path,
+    root_path: &Path,
+    trusted: &TrustedRoot,
+    stored: &mut Option<crate::trusted_versions::TrustedVersions>,
+) -> Result<Option<TrustedRoot>, UpdateError> {
+    let next_version = trusted.signed.signed.version.get() + 1;
+    let name = format!("{next_version}.root.json");
+    let Some(raw) = fetch_url_if_present(
+        &format!("{url}/metadata/{name}"),
+        auth_token,
+        MAX_ROOT_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let next = TrustedRoot::parse(&name, raw)?;
+    let root_role = &tough::schema::RoleType::Root;
+    trusted
+        .verify_role(&name, &next.raw, &next.signed.signatures, root_role)
+        .map_err(|e| signed_by(e, "the trusted root"))?;
+    next.verify_role(&name, &next.raw, &next.signed.signatures, root_role)
+        .map_err(|e| signed_by(e, "its own root keys"))?;
+    let version = next.signed.signed.version.get();
+    if version != next_version {
+        return Err(UpdateError::MetadataError(format!(
+            "{name} declares version {version}; refusing a root that is not version {next_version}"
+        )));
+    }
+    rebind_store(base_dir, trusted, &next, stored)?;
+    store_root(root_path, &next.raw).map_err(|e| {
+        UpdateError::MetadataError(format!(
+            "could not store root version {version} in {}: {e}",
+            root_path.display()
+        ))
+    })?;
+    Ok(Some(next))
+}
+
+/// Move the trusted-version store from `from` to `to` when `to` keeps the
+/// timestamp and snapshot roles and the store is bound to `from`.
+fn rebind_store(
+    base_dir: &Path,
+    from: &TrustedRoot,
+    to: &TrustedRoot,
+    stored: &mut Option<crate::trusted_versions::TrustedVersions>,
 ) -> Result<(), UpdateError> {
-    let authorized_hex: Vec<String> = authorized_keyids
+    let from_sha = sha256_hex(from.raw.as_bytes());
+    let Some(store) = stored.as_mut().filter(|v| v.root_sha256 == Some(from_sha)) else {
+        return Ok(());
+    };
+    let online = [
+        tough::schema::RoleType::Timestamp,
+        tough::schema::RoleType::Snapshot,
+    ];
+    let keeps_online_keys = online
         .iter()
-        .map(|id| hex_encode(id.as_ref()))
-        .collect();
-
-    let threshold = threshold.get() as usize;
-
-    // Build a map of keyid-hex → PublicKey from the delegation keys
-    let mut key_map: Vec<(String, PublicKey)> = Vec::new();
-    for (key_id, key) in delegation_keys {
-        let key_id_hex = hex_encode(key_id.as_ref());
-        if let tough::schema::key::Key::Ed25519 { keyval, .. } = key {
-            let public_hex = hex_encode(keyval.public.as_ref());
-            if let Ok(public_bytes) = hex_decode(&public_hex) {
-                if let Ok(pk) = PublicKey::from_slice(&public_bytes) {
-                    key_map.push((key_id_hex, pk));
-                }
-            }
-        }
+        .all(|role| from.signed.signed.roles.get(role) == to.signed.signed.roles.get(role));
+    if !keeps_online_keys {
+        return Ok(());
     }
-
-    let canonical = extract_signed_canonical(raw_json)
-        .map_err(|e| UpdateError::SignatureVerification(name.to_string(), e))?;
-
-    // Count each public key once. A key ID hashes the whole key object, so one
-    // public key listed twice with different extra fields has two valid IDs;
-    // counting IDs would let one signature, repeated under both, meet a
-    // threshold above 1.
-    let mut valid_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-
-    for sig in signatures {
-        let sig_key_id = hex_encode(sig.keyid.as_ref());
-
-        if !authorized_hex.contains(&sig_key_id) {
-            continue;
-        }
-
-        if let Some((_, pk)) = key_map.iter().find(|(id, _)| *id == sig_key_id) {
-            if let Ok(signature) = ed25519_compact::Signature::from_slice(sig.sig.as_ref()) {
-                if pk.verify(canonical.as_bytes(), &signature).is_ok() {
-                    valid_keys.insert(pk.to_vec());
-                }
-            }
-        }
-    }
-
-    let valid_count = valid_keys.len();
-    if valid_count < threshold {
-        return Err(UpdateError::SignatureVerification(
-            name.to_string(),
-            format!("Insufficient valid signatures: got {valid_count}, need {threshold}"),
-        ));
-    }
-
+    let moved = crate::trusted_versions::TrustedVersions {
+        root_sha256: Some(sha256_hex(to.raw.as_bytes())),
+        ..store.clone()
+    };
+    let path = crate::trusted_versions::store_path(base_dir);
+    crate::trusted_versions::save(&path, &moved).map_err(|e| {
+        UpdateError::MetadataError(format!(
+            "could not move the trusted versions in {} to the new root: {e}",
+            path.display()
+        ))
+    })?;
+    *store = moved;
     Ok(())
 }
 
-fn extract_trusted_keys(
-    root: &tough::schema::Root,
-) -> Result<Vec<(String, PublicKey)>, UpdateError> {
-    let mut keys = Vec::new();
-    for (key_id, key) in &root.keys {
-        let key_id_hex = hex_encode(key_id.as_ref());
-        match key {
-            tough::schema::key::Key::Ed25519 { keyval, .. } => {
-                let public_hex = hex_encode(keyval.public.as_ref());
-                let public_bytes = hex_decode(&public_hex).map_err(|e| {
-                    UpdateError::MetadataError(format!("Invalid public key hex: {e}"))
-                })?;
-                let pk = PublicKey::from_slice(&public_bytes).map_err(|_| {
-                    UpdateError::MetadataError("Invalid ed25519 public key length".to_string())
-                })?;
-                keys.push((key_id_hex, pk));
-            }
-            _ => {
-                // Skip non-ed25519 keys for now
+/// File beside `root.json` that holds the trusted root's exact signed bytes
+/// when `root.json` itself had keys stripped (see [`store_root`]).
+const SIGNED_ROOT_FILE: &str = "root.signed.json";
+
+/// Read the trusted root from `root_path` (`metadata/root.json`), as the exact
+/// bytes it was signed as.
+///
+/// When `root.signed.json` sits beside it and is the root that `root.json` was
+/// stripped from, that copy is the trusted root. Otherwise `root.json` is: a
+/// signed copy that does not match it is left over from an interrupted write
+/// or from a root provisioned since, and is ignored.
+pub(crate) fn read_trusted_root(root_path: &Path) -> std::io::Result<String> {
+    let root = fs::read_to_string(root_path)?;
+    if let Ok(signed) = fs::read_to_string(root_path.with_file_name(SIGNED_ROOT_FILE)) {
+        if crate::tuf_keys::strip_unusable_keys(&signed)
+            .is_some_and(|stripped| same_json(&stripped, &root))
+        {
+            return Ok(signed);
+        }
+    }
+    Ok(root)
+}
+
+fn same_json(a: &str, b: &str) -> bool {
+    match (
+        serde_json::from_str::<serde_json::Value>(a),
+        serde_json::from_str::<serde_json::Value>(b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Store a newly trusted root.
+///
+/// `root.json` must stay readable by an avocadoctl that predates keytype
+/// agility, which a device can roll back to (A/B) while `/var` keeps the root
+/// this build walked to. Such a build fails to parse a root holding any key it
+/// does not know. So when `raw` has keys tough cannot represent, `root.json`
+/// gets a copy with those keys left out, and the signed bytes go to
+/// `root.signed.json`, written first so an interrupted store leaves a pair
+/// [`read_trusted_root`] does not match and the previous root stays in force.
+/// Otherwise `root.json` gets `raw` and any signed copy is removed.
+///
+/// The old `root.json`'s mtime is kept: the expiry clock guard reads it as a
+/// time this device has already seen, and stamping it with a clock that may
+/// be wrong would switch the guard off until real time caught up.
+fn store_root(root_path: &Path, raw: &str) -> std::io::Result<()> {
+    let mtime = fs::metadata(root_path).and_then(|m| m.modified()).ok();
+    let signed_path = root_path.with_file_name(SIGNED_ROOT_FILE);
+    match crate::tuf_keys::strip_unusable_keys(raw) {
+        Some(stripped) => {
+            crate::trusted_versions::write_atomic(&signed_path, raw.as_bytes())?;
+            crate::trusted_versions::write_atomic(root_path, stripped.as_bytes())?;
+        }
+        None => {
+            crate::trusted_versions::write_atomic(root_path, raw.as_bytes())?;
+            match fs::remove_file(&signed_path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
             }
         }
     }
-    if keys.is_empty() {
-        return Err(UpdateError::MetadataError(
-            "No ed25519 keys found in root.json".to_string(),
-        ));
+    if let Some(mtime) = mtime {
+        File::options()
+            .write(true)
+            .open(root_path)?
+            .set_modified(mtime)?;
     }
-    Ok(keys)
+    Ok(())
 }
 
-fn verify_signatures(
+/// Name whose keys a failed root signature check was against.
+fn signed_by(err: UpdateError, whose: &str) -> UpdateError {
+    match err {
+        UpdateError::SignatureVerification(name, msg) => {
+            UpdateError::SignatureVerification(name, format!("{msg} from {whose}"))
+        }
+        other => other,
+    }
+}
+
+/// Check that `raw_json`'s signed part carries signatures from at least
+/// `threshold` distinct keys among `authorized_keyids`. Keys the device cannot
+/// verify with are skipped; see [`crate::tuf_keys`].
+fn verify_threshold<K: AsRef<[u8]>>(
     name: &str,
     raw_json: &str,
     signatures: &[tough::schema::Signature],
-    trusted_keys: &[(String, PublicKey)],
-    root: &tough::schema::Root,
-    role_type: &tough::schema::RoleType,
+    keys: &crate::tuf_keys::KeyRing,
+    authorized_keyids: &[K],
+    threshold: std::num::NonZeroU64,
 ) -> Result<(), UpdateError> {
-    // Find which key IDs are authorized for this role
-    let role_def = root.roles.get(role_type).ok_or_else(|| {
-        UpdateError::MetadataError(format!("No role definition for {role_type:?} in root.json"))
-    })?;
-
-    let authorized_key_ids: Vec<String> = role_def
-        .keyids
+    let authorized: Vec<String> = authorized_keyids
         .iter()
         .map(|id| hex_encode(id.as_ref()))
         .collect();
-
-    let threshold = role_def.threshold.get() as usize;
 
     // Extract the raw "signed" portion from the JSON string for verification.
     // We must use the exact bytes from the original JSON to match the signature,
@@ -1592,37 +1771,13 @@ fn verify_signatures(
     let canonical = extract_signed_canonical(raw_json)
         .map_err(|e| UpdateError::SignatureVerification(name.to_string(), e))?;
 
-    // Count each public key once. A key ID hashes the whole key object, so one
-    // public key listed twice with different extra fields has two valid IDs;
-    // counting IDs would let one signature, repeated under both, meet a
-    // threshold above 1.
-    let mut valid_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-
-    for sig in signatures {
-        let sig_key_id = hex_encode(sig.keyid.as_ref());
-
-        if !authorized_key_ids.contains(&sig_key_id) {
-            continue;
-        }
-
-        if let Some((_, pk)) = trusted_keys.iter().find(|(id, _)| *id == sig_key_id) {
-            if let Ok(signature) = ed25519_compact::Signature::from_slice(sig.sig.as_ref()) {
-                if pk.verify(canonical.as_bytes(), &signature).is_ok() {
-                    valid_keys.insert(pk.to_vec());
-                }
-            }
-        }
-    }
-
-    let valid_count = valid_keys.len();
-    if valid_count < threshold {
-        return Err(UpdateError::SignatureVerification(
-            name.to_string(),
-            format!("Insufficient valid signatures: got {valid_count}, need {threshold}"),
-        ));
-    }
-
-    Ok(())
+    keys.verify_threshold(
+        canonical.as_bytes(),
+        signatures,
+        &authorized,
+        threshold.get(),
+    )
+    .map_err(|e| UpdateError::SignatureVerification(name.to_string(), e))
 }
 
 /// Extract the canonical JSON string for the "signed" field from a TUF metadata envelope.
@@ -1662,7 +1817,13 @@ fn agent() -> &'static ureq::Agent {
 /// rebuild. A missing or broken system store costs nothing: the bundled roots
 /// are always there, and ureq skips certificates it cannot parse.
 fn build_agent<C: AsRef<[u8]>>(system: &[C]) -> ureq::Agent {
+    // rustls on aws-lc-rs, named here rather than left to ureq, which would
+    // otherwise pick ring: aws-lc-rs's default key exchange offers the hybrid
+    // post-quantum group X25519MLKEM768 first and falls back to X25519 for
+    // servers without ML-KEM; ring has no post-quantum group.
     let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(tls_crypto_provider()))
         .root_certs(ureq::tls::RootCerts::new_with_certs(&trust_roots(system)))
         .build();
     ureq::Agent::config_builder()
@@ -1723,6 +1884,40 @@ fn fetch_url_bytes(url: &str, auth_token: Option<&str>) -> Result<Vec<u8>, Updat
     Ok(body)
 }
 
+/// The rustls crypto provider for update fetches.
+fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+/// Fetch a metadata file the repository may not have. `None` when the server
+/// answers that it has no such file: 404 or 410, or 403 as an object store
+/// answers for a missing key it will not list. Any other failure is an error,
+/// and so is a body over `max_bytes`.
+fn fetch_url_if_present(
+    url: &str,
+    auth_token: Option<&str>,
+    max_bytes: u64,
+) -> Result<Option<String>, UpdateError> {
+    let req = agent().get(url);
+    let response = match auth_token {
+        Some(token) => req.header("Authorization", format!("Bearer {token}")),
+        None => req,
+    }
+    .call();
+    let response = match response {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(403 | 404 | 410)) => return Ok(None),
+        Err(e) => return Err(UpdateError::FetchFailed(url.to_string(), e.to_string())),
+    };
+    response
+        .into_body()
+        .with_config()
+        .limit(max_bytes)
+        .read_to_string()
+        .map(Some)
+        .map_err(|e| UpdateError::FetchFailed(url.to_string(), e.to_string()))
+}
+
 /// Fetch a URL and return the response body for streaming.
 fn fetch_url_response(url: &str, auth_token: Option<&str>) -> Result<ureq::Body, UpdateError> {
     let req = agent().get(url);
@@ -1740,7 +1935,16 @@ fn parse_metadata<T: serde::de::DeserializeOwned>(
     name: &str,
     raw: &str,
 ) -> Result<tough::schema::Signed<T>, UpdateError> {
-    serde_json::from_str(raw)
+    parse_metadata_with_keys(name, raw).map(|(signed, _)| signed)
+}
+
+/// Parse a metadata file and the keys it declares, tolerating keytypes this
+/// build does not know (see [`crate::tuf_keys::parse_signed`]).
+fn parse_metadata_with_keys<T: serde::de::DeserializeOwned>(
+    name: &str,
+    raw: &str,
+) -> Result<(tough::schema::Signed<T>, crate::tuf_keys::KeyRing), UpdateError> {
+    crate::tuf_keys::parse_signed(raw)
         .map_err(|e| UpdateError::MetadataError(format!("Failed to parse {name}: {e}")))
 }
 
@@ -1758,19 +1962,6 @@ fn hex_encode(bytes: &[u8]) -> String {
             let _ = write!(acc, "{b:02x}");
             acc
         })
-}
-
-fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
-    if !hex.len().is_multiple_of(2) {
-        return Err("Odd-length hex string".to_string());
-    }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&hex[i..i + 2], 16)
-                .map_err(|e| format!("Invalid hex at position {i}: {e}"))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1997,13 +2188,11 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_trusted_keys() {
+    fn test_trusted_root_keys() {
         let (root_json, _kp) = make_test_root_json();
-        let signed_root: tough::schema::Signed<tough::schema::Root> =
-            serde_json::from_str(&root_json).unwrap();
-        let keys = extract_trusted_keys(&signed_root.signed).unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].1.as_ref().len(), 32);
+        let root = TrustedRoot::parse("root.json", root_json).unwrap();
+        assert_eq!(root.keys.usable_count(), 1);
+        assert!(root.keys.ignored().is_empty());
     }
 
     #[test]
@@ -2447,18 +2636,10 @@ mod tests {
     }
 
     #[test]
-    fn test_hex_roundtrip() {
+    fn test_hex_encode() {
         let data = vec![0xab, 0xcd, 0xef, 0x01, 0x23];
         let hex = hex_encode(&data);
         assert_eq!(hex, "abcdef0123");
-        let decoded = hex_decode(&hex).unwrap();
-        assert_eq!(decoded, data);
-    }
-
-    #[test]
-    fn test_hex_decode_error() {
-        assert!(hex_decode("abc").is_err());
-        assert!(hex_decode("zzzz").is_err());
     }
 
     #[test]
@@ -2481,9 +2662,7 @@ mod tests {
     fn test_verify_signatures_with_real_key() {
         let (root_json, kp) = make_test_root_json();
 
-        let signed_root: tough::schema::Signed<tough::schema::Root> =
-            serde_json::from_str(&root_json).unwrap();
-        let trusted_keys = extract_trusted_keys(&signed_root.signed).unwrap();
+        let signed_root = TrustedRoot::parse("root.json", root_json).unwrap();
 
         let pk_hex = hex_encode(kp.pk.as_ref());
         let key_id = {
@@ -2502,7 +2681,7 @@ mod tests {
         });
 
         // Build the envelope first, then extract the canonical form the same way
-        // verify_signatures does -- this avoids any key-ordering drift between
+        // verify_role does -- this avoids any key-ordering drift between
         // serde_json's Map implementation and re-serialization.
         let unsigned_envelope = serde_json::json!({
             "signatures": [],
@@ -2523,12 +2702,10 @@ mod tests {
         let parsed: tough::schema::Signed<tough::schema::Targets> =
             serde_json::from_str(&raw).unwrap();
 
-        let result = verify_signatures(
+        let result = signed_root.verify_role(
             "targets.json",
             &raw,
             &parsed.signatures,
-            &trusted_keys,
-            &signed_root.signed,
             &tough::schema::RoleType::Targets,
         );
 
@@ -2652,6 +2829,15 @@ mod tests {
     fn serve_repo(
         files: std::collections::HashMap<String, Vec<u8>>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        serve_repo_with_status(files, std::collections::HashMap::new())
+    }
+
+    /// [`serve_repo`], answering each path in `statuses` with that status
+    /// line and an empty body.
+    fn serve_repo_with_status(
+        files: std::collections::HashMap<String, Vec<u8>>,
+        statuses: std::collections::HashMap<String, &'static str>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2670,9 +2856,11 @@ mod tests {
                     .unwrap_or("")
                     .to_string();
                 record.lock().unwrap().push(path.clone());
-                let (status, body) = match files.get(path.trim_start_matches('/')) {
-                    Some(body) => ("200 OK", body.as_slice()),
-                    None => ("404 Not Found", b"not found".as_slice()),
+                let key = path.trim_start_matches('/');
+                let (status, body) = match (statuses.get(key), files.get(key)) {
+                    (Some(status), _) => (*status, b"".as_slice()),
+                    (None, Some(body)) => ("200 OK", body.as_slice()),
+                    (None, None) => ("404 Not Found", b"not found".as_slice()),
                 };
                 let head = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2997,6 +3185,7 @@ mod tests {
         assert_eq!(
             *seen.lock().unwrap(),
             [
+                "/metadata/2.root.json".to_string(),
                 "/metadata/timestamp.json".to_string(),
                 "/metadata/snapshot.json".to_string(),
                 "/metadata/targets.json".to_string(),
@@ -3328,17 +3517,17 @@ mod tests {
         // Parse from a full targets.json with delegation block to get proper tough types
         let kp = test_keypair();
         let targets_json = make_targets_with_delegation(uuid, &ckp, &kp);
-        let targets: tough::schema::Signed<tough::schema::Targets> =
-            serde_json::from_str(&targets_json).unwrap();
+        let (targets, delegation_keys) =
+            crate::tuf_keys::parse_signed::<tough::schema::Targets>(&targets_json).unwrap();
         let delegations = targets.signed.delegations.unwrap();
         let role = &delegations.roles[0];
 
         let role_path = format!("delegations/runtime-{uuid}.json");
-        let result = verify_delegation_signatures(
+        let result = verify_threshold(
             &role_path,
             &del_json,
             &del.signatures,
-            &delegations.keys,
+            &delegation_keys,
             &role.keyids,
             role.threshold,
         );
@@ -3362,17 +3551,17 @@ mod tests {
 
         // targets.json delegates to ckp, but the file is signed by wrong_kp
         let targets_json = make_targets_with_delegation(uuid, &ckp, &ckp);
-        let targets: tough::schema::Signed<tough::schema::Targets> =
-            serde_json::from_str(&targets_json).unwrap();
+        let (targets, delegation_keys) =
+            crate::tuf_keys::parse_signed::<tough::schema::Targets>(&targets_json).unwrap();
         let delegations = targets.signed.delegations.unwrap();
         let role = &delegations.roles[0];
 
         let role_path = format!("delegations/runtime-{uuid}.json");
-        let result = verify_delegation_signatures(
+        let result = verify_threshold(
             &role_path,
             &del_json,
             &del.signatures,
-            &delegations.keys,
+            &delegation_keys,
             &role.keyids,
             role.threshold,
         );
@@ -3425,7 +3614,7 @@ mod tests {
         })
     }
 
-    /// Run `verify_signatures` against a root authorizing keys A and B for
+    /// Run `verify_role` against a root authorizing keys A and B for
     /// every role with `threshold`, on a targets file signed by `signers`.
     fn top_level_verdict(
         threshold: u64,
@@ -3449,24 +3638,20 @@ mod tests {
             "version": 1
         });
         let root_raw = envelope_signed_by(&root_signed, &[&a]);
-        let root: tough::schema::Signed<tough::schema::Root> =
-            serde_json::from_str(&root_raw).unwrap();
-        let trusted_keys = extract_trusted_keys(&root.signed).unwrap();
+        let root = TrustedRoot::parse("root.json", root_raw).unwrap();
 
         let raw = envelope_signed_by(&targets_payload(), signers);
         let parsed: tough::schema::Signed<tough::schema::Targets> =
             serde_json::from_str(&raw).unwrap();
-        verify_signatures(
+        root.verify_role(
             "targets.json",
             &raw,
             &parsed.signatures,
-            &trusted_keys,
-            &root.signed,
             &tough::schema::RoleType::Targets,
         )
     }
 
-    /// Run `verify_delegation_signatures` against a parent targets file whose
+    /// Run `verify_threshold` against a parent targets file whose
     /// delegation role authorizes keys A and B with `threshold`.
     fn delegation_verdict(
         threshold: u64,
@@ -3496,19 +3681,21 @@ mod tests {
             },
             "version": 1
         });
-        let parent: tough::schema::Signed<tough::schema::Targets> =
-            serde_json::from_str(&envelope_signed_by(&parent_payload, &[&a])).unwrap();
+        let (parent, delegation_keys) = crate::tuf_keys::parse_signed::<tough::schema::Targets>(
+            &envelope_signed_by(&parent_payload, &[&a]),
+        )
+        .unwrap();
         let delegations = parent.signed.delegations.unwrap();
         let role = &delegations.roles[0];
 
         let raw = envelope_signed_by(&targets_payload(), signers);
         let del: tough::schema::Signed<tough::schema::Targets> =
             serde_json::from_str(&raw).unwrap();
-        verify_delegation_signatures(
+        verify_threshold(
             "delegations/runtime-x.json",
             &raw,
             &del.signatures,
-            &delegations.keys,
+            &delegation_keys,
             &role.keyids,
             role.threshold,
         )
@@ -3606,19 +3793,16 @@ mod tests {
             "spec_version": "1.0.0",
             "version": 1
         });
-        let root: tough::schema::Signed<tough::schema::Root> =
-            serde_json::from_str(&envelope_signed_by(&root_signed, &[&a])).unwrap();
-        let trusted_keys = extract_trusted_keys(&root.signed).unwrap();
+        let root =
+            TrustedRoot::parse("root.json", envelope_signed_by(&root_signed, &[&a])).unwrap();
 
         let raw = with_signature_under(&envelope_signed_by(&targets_payload(), &[&a]), &alias_id);
         let parsed: tough::schema::Signed<tough::schema::Targets> =
             serde_json::from_str(&raw).unwrap();
-        let msg = insufficient_message(verify_signatures(
+        let msg = insufficient_message(root.verify_role(
             "targets.json",
             &raw,
             &parsed.signatures,
-            &trusted_keys,
-            &root.signed,
             &tough::schema::RoleType::Targets,
         ));
         assert_eq!(msg, "Insufficient valid signatures: got 1, need 2");
@@ -3645,19 +3829,21 @@ mod tests {
             },
             "version": 1
         });
-        let parent: tough::schema::Signed<tough::schema::Targets> =
-            serde_json::from_str(&envelope_signed_by(&parent_payload, &[&a])).unwrap();
+        let (parent, delegation_keys) = crate::tuf_keys::parse_signed::<tough::schema::Targets>(
+            &envelope_signed_by(&parent_payload, &[&a]),
+        )
+        .unwrap();
         let delegations = parent.signed.delegations.unwrap();
         let role = &delegations.roles[0];
 
         let raw = with_signature_under(&envelope_signed_by(&targets_payload(), &[&a]), &alias_id);
         let del: tough::schema::Signed<tough::schema::Targets> =
             serde_json::from_str(&raw).unwrap();
-        let msg = insufficient_message(verify_delegation_signatures(
+        let msg = insufficient_message(verify_threshold(
             "delegations/runtime-x.json",
             &raw,
             &del.signatures,
-            &delegations.keys,
+            &delegation_keys,
             &role.keyids,
             role.threshold,
         ));
@@ -4764,5 +4950,851 @@ mod tests {
         assert!(UpdatePolicy::from_config(&config).verify_written);
         config.avocado.update.verify_written = false;
         assert!(!UpdatePolicy::from_config(&config).verify_written);
+    }
+
+    // ---- Keytype agility ----
+
+    /// A key entry of a type this build does not know, as a future hybrid
+    /// signer might publish it, under an arbitrary key ID.
+    fn unknown_keytype_entry() -> (String, serde_json::Value) {
+        (
+            "ab".repeat(32),
+            serde_json::json!({
+                "keytype": "ed25519+ml-dsa-65",
+                "scheme": "ed25519+ml-dsa-65",
+                "keyval": { "public": "00".repeat(1984) }
+            }),
+        )
+    }
+
+    /// A root whose every role authorizes the ed25519 test key and a key of an
+    /// unknown type, with `threshold`.
+    fn root_with_unknown_keytype(threshold: u64) -> String {
+        let a = test_keypair();
+        let (a_id, a_pk) = tuf_key_id(&a);
+        let (u_id, u_obj) = unknown_keytype_entry();
+        let role = serde_json::json!({ "keyids": [&a_id, &u_id], "threshold": threshold });
+        let payload = serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": "2030-01-01T00:00:00Z",
+            "keys": {
+                &a_id: { "keytype": "ed25519", "keyval": { "public": a_pk }, "scheme": "ed25519" },
+                &u_id: u_obj
+            },
+            "roles": { "root": role, "snapshot": role, "targets": role, "timestamp": role },
+            "spec_version": "1.0.0",
+            "version": 1
+        });
+        envelope_signed_by(&payload, &[&a])
+    }
+
+    /// `raw` with an extra signature, which nothing here can check, under the
+    /// unknown-type key's ID.
+    fn with_unknown_keytype_signature(raw: &str) -> String {
+        let mut env: serde_json::Value = serde_json::from_str(raw).unwrap();
+        env["signatures"].as_array_mut().unwrap().push(
+            serde_json::json!({ "keyid": unknown_keytype_entry().0, "sig": "cd".repeat(64) }),
+        );
+        serde_json::to_string(&env).unwrap()
+    }
+
+    #[test]
+    fn unknown_keytype_root_does_not_parse_as_plain_tough_metadata() {
+        // What the verifier did before keys became data: one key of a new
+        // type made the whole root unreadable.
+        let raw = root_with_unknown_keytype(1);
+        assert!(serde_json::from_str::<tough::schema::Signed<tough::schema::Root>>(&raw).is_err());
+    }
+
+    #[test]
+    fn unknown_keytype_in_root_is_ignored_when_threshold_is_met() {
+        let root = TrustedRoot::parse("root.json", root_with_unknown_keytype(1)).unwrap();
+        assert_eq!(root.keys.usable_count(), 1);
+        assert_eq!(
+            root.keys.ignored(),
+            &[crate::tuf_keys::IgnoredKey {
+                key_id: unknown_keytype_entry().0,
+                keytype: "ed25519+ml-dsa-65".to_string(),
+                reason: "keytype not supported by this version",
+            }]
+        );
+
+        let raw = with_unknown_keytype_signature(&envelope_signed_by(
+            &targets_payload(),
+            &[&test_keypair()],
+        ));
+        let parsed: tough::schema::Signed<tough::schema::Targets> =
+            parse_metadata("t", &raw).unwrap();
+        root.verify_role(
+            "targets.json",
+            &raw,
+            &parsed.signatures,
+            &tough::schema::RoleType::Targets,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unknown_keytype_counts_nothing_toward_a_threshold() {
+        let root = TrustedRoot::parse("root.json", root_with_unknown_keytype(2)).unwrap();
+        let raw = with_unknown_keytype_signature(&envelope_signed_by(
+            &targets_payload(),
+            &[&test_keypair()],
+        ));
+        let parsed: tough::schema::Signed<tough::schema::Targets> =
+            parse_metadata("t", &raw).unwrap();
+        let msg = insufficient_message(root.verify_role(
+            "targets.json",
+            &raw,
+            &parsed.signatures,
+            &tough::schema::RoleType::Targets,
+        ));
+        assert_eq!(
+            msg,
+            "Insufficient valid signatures: got 1, need 2 \
+             (1 authorized key(s) of a type this device cannot verify)"
+        );
+    }
+
+    #[test]
+    fn unknown_keytype_in_delegation_keys_is_ignored_when_threshold_is_met() {
+        let a = test_keypair();
+        let (a_id, a_pk) = tuf_key_id(&a);
+        let (u_id, u_obj) = unknown_keytype_entry();
+        let parent_payload = serde_json::json!({
+            "_type": "targets",
+            "expires": "2030-01-01T00:00:00Z",
+            "spec_version": "1.0.0",
+            "targets": {},
+            "delegations": {
+                "keys": {
+                    &a_id: { "keytype": "ed25519", "keyval": { "public": a_pk }, "scheme": "ed25519" },
+                    &u_id: u_obj
+                },
+                "roles": [{
+                    "name": "runtime-x",
+                    "keyids": [&a_id, &u_id],
+                    "threshold": 1,
+                    "paths": ["*.raw"],
+                    "terminating": true
+                }]
+            },
+            "version": 1
+        });
+        let (parent, delegation_keys) = parse_metadata_with_keys::<tough::schema::Targets>(
+            "targets.json",
+            &envelope_signed_by(&parent_payload, &[&a]),
+        )
+        .unwrap();
+        assert_eq!(delegation_keys.ignored().len(), 1);
+        let delegations = parent.signed.delegations.unwrap();
+        let role = &delegations.roles[0];
+
+        let raw = with_unknown_keytype_signature(&envelope_signed_by(&targets_payload(), &[&a]));
+        let del: tough::schema::Signed<tough::schema::Targets> = parse_metadata("d", &raw).unwrap();
+        verify_threshold(
+            "delegations/runtime-x.json",
+            &raw,
+            &del.signatures,
+            &delegation_keys,
+            &role.keyids,
+            role.threshold,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unknown_keytype_in_the_local_root_still_updates() {
+        let repo = TestRepo::new();
+        let (url, _seen) = serve_repo(repo.files());
+        let tmp = harness_base();
+        fs::write(
+            tmp.path().join("metadata").join("root.json"),
+            root_with_unknown_keytype(1),
+        )
+        .unwrap();
+
+        perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        )
+        .unwrap();
+    }
+
+    // ---- Root rotation (TUF 5.3) ----
+
+    fn seeded_keypair(seed: u8) -> ed25519_compact::KeyPair {
+        ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::from([seed; 32]))
+    }
+
+    /// A root at `version` whose root role is `root_keys` with
+    /// `root_threshold`, whose timestamp role is `timestamp_key`, and whose
+    /// snapshot and targets roles stay on the harness key, signed by `signers`.
+    fn rotated_root(
+        version: u64,
+        root_keys: &[&ed25519_compact::KeyPair],
+        root_threshold: u64,
+        timestamp_key: &ed25519_compact::KeyPair,
+        expires: &str,
+        signers: &[&ed25519_compact::KeyPair],
+    ) -> String {
+        let mut keys = serde_json::Map::new();
+        let mut add = |kp: &ed25519_compact::KeyPair| {
+            let (id, pk) = tuf_key_id(kp);
+            keys.insert(
+                id.clone(),
+                serde_json::json!({ "keytype": "ed25519", "keyval": { "public": pk }, "scheme": "ed25519" }),
+            );
+            id
+        };
+        let root_ids: Vec<String> = root_keys.iter().map(|kp| add(kp)).collect();
+        let harness_id = add(&test_keypair());
+        let timestamp_id = add(timestamp_key);
+        let payload = serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": expires,
+            "keys": keys,
+            "roles": {
+                "root": { "keyids": root_ids, "threshold": root_threshold },
+                "snapshot": { "keyids": [&harness_id], "threshold": 1 },
+                "targets": { "keyids": [&harness_id], "threshold": 1 },
+                "timestamp": { "keyids": [timestamp_id], "threshold": 1 }
+            },
+            "spec_version": "1.0.0",
+            "version": version
+        });
+        envelope_signed_by(&payload, signers)
+    }
+
+    const FUTURE: &str = "2030-01-01T00:00:00Z";
+
+    /// Update from the harness repository with `roots` (version, bytes)
+    /// published as `metadata/<version>.root.json`, starting from `local_root`
+    /// (the harness root when `None`).
+    fn update_with_roots(
+        local_root: Option<&str>,
+        roots: &[(u64, &str)],
+        policy: &UpdatePolicy,
+    ) -> (Result<UpdateOutcome, UpdateError>, tempfile::TempDir) {
+        let mut files = TestRepo::new().files();
+        for (version, raw) in roots {
+            files.insert(
+                format!("metadata/{version}.root.json"),
+                raw.as_bytes().to_vec(),
+            );
+        }
+        let (url, _seen) = serve_repo(files);
+        let tmp = harness_base();
+        if let Some(raw) = local_root {
+            fs::write(tmp.path().join("metadata").join("root.json"), raw).unwrap();
+        }
+        let result = perform_update(&url, tmp.path(), None, None, false, false, 0, policy);
+        (result, tmp)
+    }
+
+    fn local_root(tmp: &tempfile::TempDir) -> String {
+        fs::read_to_string(tmp.path().join("metadata").join("root.json")).unwrap()
+    }
+
+    #[test]
+    fn root_walk_follows_each_rotation_and_stores_the_newest_root() {
+        let k1 = test_keypair();
+        let k2 = seeded_keypair(2);
+        let k3 = seeded_keypair(3);
+        let v2 = rotated_root(2, &[&k2], 1, &k1, FUTURE, &[&k1, &k2]);
+        let v3 = rotated_root(3, &[&k3], 1, &k1, FUTURE, &[&k2, &k3]);
+
+        let (result, tmp) =
+            update_with_roots(None, &[(2, &v2), (3, &v3)], &UpdatePolicy::default());
+
+        result.unwrap();
+        assert_eq!(local_root(&tmp), v3);
+        let store = crate::trusted_versions::store_path(tmp.path());
+        let crate::trusted_versions::Loaded::Present(recorded) =
+            crate::trusted_versions::load(&store)
+        else {
+            panic!("no trusted-version store written");
+        };
+        assert_eq!(recorded.root_sha256, Some(sha256_hex(v3.as_bytes())));
+    }
+
+    /// Assert the update went ahead on the root it started from, kept
+    /// `expected_root` on disk, and warned with `warning`.
+    fn assert_stayed_on_root(
+        result: Result<UpdateOutcome, UpdateError>,
+        tmp: &tempfile::TempDir,
+        expected_root: &str,
+        warning: &str,
+    ) {
+        result.unwrap();
+        assert_eq!(local_root(tmp), expected_root);
+        let warnings = take_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("staying on root version 1") && w.contains(warning)),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn root_walk_skips_a_root_the_previous_root_did_not_sign() {
+        let k2 = seeded_keypair(2);
+        let v2 = rotated_root(2, &[&k2], 1, &test_keypair(), FUTURE, &[&k2]);
+        take_warnings();
+
+        let (result, tmp) = update_with_roots(None, &[(2, &v2)], &UpdatePolicy::default());
+
+        assert_stayed_on_root(
+            result,
+            &tmp,
+            &make_test_root_json().0,
+            "2.root.json: Insufficient valid signatures: got 0, need 1 from the trusted root",
+        );
+    }
+
+    #[test]
+    fn root_walk_skips_a_root_its_own_keys_did_not_sign() {
+        let k1 = test_keypair();
+        let k2 = seeded_keypair(2);
+        let v2 = rotated_root(2, &[&k2], 1, &k1, FUTURE, &[&k1]);
+        take_warnings();
+
+        let (result, tmp) = update_with_roots(None, &[(2, &v2)], &UpdatePolicy::default());
+
+        assert_stayed_on_root(
+            result,
+            &tmp,
+            &make_test_root_json().0,
+            "from its own root keys",
+        );
+    }
+
+    #[test]
+    fn root_walk_skips_a_root_that_skips_a_version() {
+        let k1 = test_keypair();
+        let v3_as_2 = rotated_root(3, &[&k1], 1, &k1, FUTURE, &[&k1]);
+        take_warnings();
+
+        let (result, tmp) = update_with_roots(None, &[(2, &v3_as_2)], &UpdatePolicy::default());
+
+        assert_stayed_on_root(result, &tmp, &make_test_root_json().0, "not version 2");
+    }
+
+    #[test]
+    fn root_walk_honours_a_root_threshold_above_one() {
+        let a = seeded_keypair(10);
+        let b = seeded_keypair(11);
+        let ts = test_keypair();
+        let local = rotated_root(1, &[&a, &b], 2, &ts, FUTURE, &[&a, &b]);
+        let c = seeded_keypair(12);
+        let only_a = rotated_root(2, &[&c], 1, &ts, FUTURE, &[&a, &c]);
+        let a_and_b = rotated_root(2, &[&c], 1, &ts, FUTURE, &[&a, &b, &c]);
+        take_warnings();
+
+        let (refused, tmp) =
+            update_with_roots(Some(&local), &[(2, &only_a)], &UpdatePolicy::default());
+        assert_stayed_on_root(
+            refused,
+            &tmp,
+            &local,
+            "Insufficient valid signatures: got 1, need 2 from the trusted root",
+        );
+
+        let (accepted, tmp) =
+            update_with_roots(Some(&local), &[(2, &a_and_b)], &UpdatePolicy::default());
+        accepted.unwrap();
+        assert_eq!(local_root(&tmp), a_and_b);
+    }
+
+    /// Serve the harness repository, answering `2.root.json` with `status`
+    /// and an empty body.
+    fn update_with_root_status(status: &'static str) -> Result<UpdateOutcome, UpdateError> {
+        let (url, _seen) = serve_repo_with_status(
+            TestRepo::new().files(),
+            std::collections::HashMap::from([("metadata/2.root.json".to_string(), status)]),
+        );
+        let tmp = harness_base();
+        let result = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        );
+        assert_eq!(local_root(&tmp), make_test_root_json().0);
+        result
+    }
+
+    #[test]
+    fn root_walk_reads_403_and_410_as_no_newer_root() {
+        // CloudFront in front of S3 answers 403 for a key that does not exist.
+        for status in ["403 Forbidden", "410 Gone"] {
+            take_warnings();
+            update_with_root_status(status).unwrap();
+            assert!(take_warnings().is_empty(), "{status}");
+        }
+    }
+
+    #[test]
+    fn root_walk_server_error_keeps_the_root_and_still_updates() {
+        take_warnings();
+        update_with_root_status("500 Internal Server Error").unwrap();
+        let warnings = take_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("staying on root version 1") && w.contains("500")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn root_walk_keeps_root_json_mtime() {
+        let k1 = test_keypair();
+        let k2 = seeded_keypair(2);
+        let v2 = rotated_root(2, &[&k2], 1, &k1, FUTURE, &[&k1, &k2]);
+        let mut files = TestRepo::new().files();
+        files.insert("metadata/2.root.json".to_string(), v2.clone().into_bytes());
+        let (url, _seen) = serve_repo(files);
+        let tmp = harness_base();
+        set_root_mtime(tmp.path(), 1_700_000_000);
+
+        perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        )
+        .unwrap();
+
+        assert_eq!(local_root(&tmp), v2);
+        let mtime = fs::metadata(tmp.path().join("metadata").join("root.json"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(mtime, 1_700_000_000);
+    }
+
+    #[test]
+    fn root_walk_that_keeps_timestamp_and_snapshot_keys_keeps_the_rollback_floor() {
+        // The store says timestamp version 5 was accepted under root v1. The
+        // repository serves version 1. Rotating only the root key must not
+        // reset that floor.
+        let k1 = test_keypair();
+        let k2 = seeded_keypair(2);
+        let v2 = rotated_root(2, &[&k2], 1, &k1, FUTURE, &[&k1, &k2]);
+        let mut files = TestRepo::new().files();
+        files.insert("metadata/2.root.json".to_string(), v2.into_bytes());
+        let (url, _seen) = serve_repo(files);
+        let tmp = harness_base();
+        crate::trusted_versions::save(
+            &crate::trusted_versions::store_path(tmp.path()),
+            &crate::trusted_versions::TrustedVersions {
+                timestamp: Some(5),
+                snapshot: Some(1),
+                targets: Some(1),
+                last_update_unix: None,
+                root_sha256: Some(sha256_hex(make_test_root_json().0.as_bytes())),
+            },
+        )
+        .unwrap();
+
+        let err = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &policy_with(VersionMode::Enforce),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("older than the trusted version 5"),
+            "{err}"
+        );
+    }
+
+    /// A trusted-version store bound to the harness root, holding
+    /// timestamp version `timestamp`.
+    fn store_under_harness_root(tmp: &tempfile::TempDir, timestamp: u64) {
+        crate::trusted_versions::save(
+            &crate::trusted_versions::store_path(tmp.path()),
+            &crate::trusted_versions::TrustedVersions {
+                timestamp: Some(timestamp),
+                snapshot: Some(1),
+                targets: Some(1),
+                last_update_unix: None,
+                root_sha256: Some(sha256_hex(make_test_root_json().0.as_bytes())),
+            },
+        )
+        .unwrap();
+    }
+
+    fn stored_versions(tmp: &tempfile::TempDir) -> crate::trusted_versions::TrustedVersions {
+        match crate::trusted_versions::load(&crate::trusted_versions::store_path(tmp.path())) {
+            crate::trusted_versions::Loaded::Present(v) => v,
+            _ => panic!("no trusted-version store"),
+        }
+    }
+
+    #[test]
+    fn rotation_then_failure_keeps_the_rollback_floor_for_the_next_pass() {
+        // Pass 1 rotates the root (keeping the timestamp and snapshot keys),
+        // then fails on timestamp.json. Pass 2 starts from the stored root 2
+        // and must still refuse the older timestamp.
+        let k1 = test_keypair();
+        let k2 = seeded_keypair(2);
+        let v2 = rotated_root(2, &[&k2], 1, &k1, FUTURE, &[&k1, &k2]);
+        let mut files = TestRepo::new().files();
+        files.insert("metadata/2.root.json".to_string(), v2.clone().into_bytes());
+        let (failing_url, _seen) = serve_repo_with_status(
+            files.clone(),
+            std::collections::HashMap::from([(
+                "metadata/timestamp.json".to_string(),
+                "500 Internal Server Error",
+            )]),
+        );
+        let tmp = harness_base();
+        store_under_harness_root(&tmp, 5);
+        let enforce = policy_with(VersionMode::Enforce);
+
+        assert!(perform_update(
+            &failing_url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &enforce
+        )
+        .is_err());
+        assert_eq!(local_root(&tmp), v2);
+        let moved = stored_versions(&tmp);
+        assert_eq!(moved.root_sha256, Some(sha256_hex(v2.as_bytes())));
+        assert_eq!(moved.timestamp, Some(5));
+
+        let (url, _seen) = serve_repo(files);
+        let err =
+            perform_update(&url, tmp.path(), None, None, false, false, 0, &enforce).unwrap_err();
+        assert!(
+            err.to_string().contains("older than the trusted version 5"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rotation_of_the_timestamp_key_does_not_move_the_store() {
+        let k1 = test_keypair();
+        let v2 = rotated_root(2, &[&k1], 1, &seeded_keypair(7), FUTURE, &[&k1]);
+        let (result, tmp) = {
+            let mut files = TestRepo::new().files();
+            files.insert("metadata/2.root.json".to_string(), v2.clone().into_bytes());
+            let (url, _seen) = serve_repo(files);
+            let tmp = harness_base();
+            store_under_harness_root(&tmp, 5);
+            let result = perform_update(
+                &url,
+                tmp.path(),
+                None,
+                None,
+                false,
+                false,
+                0,
+                &UpdatePolicy::default(),
+            );
+            (result, tmp)
+        };
+
+        // The repository's timestamp is signed by the old key, so the update
+        // fails, but root 2 is stored and the store stays on root 1.
+        assert!(result.is_err());
+        assert_eq!(local_root(&tmp), v2);
+        assert_eq!(
+            stored_versions(&tmp).root_sha256,
+            Some(sha256_hex(make_test_root_json().0.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn hybrid_root_with_an_ml_dsa_65_threshold_of_two_is_not_accepted_by_this_build() {
+        // The planned hybrid root: one Ed25519 and one ML-DSA-65 key, threshold
+        // 2 for every role, keytype and scheme as the signer writes them. This
+        // build cannot verify ML-DSA, so it stays on root 1 and says why.
+        let k1 = test_keypair();
+        let (k1_id, k1_pk) = tuf_key_id(&k1);
+        let mldsa_id = "ef".repeat(32);
+        let role = serde_json::json!({ "keyids": [&k1_id, &mldsa_id], "threshold": 2 });
+        let payload = serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": FUTURE,
+            "keys": {
+                &k1_id: { "keytype": "ed25519", "keyval": { "public": k1_pk }, "scheme": "ed25519" },
+                &mldsa_id: {
+                    "keytype": "ml-dsa-65",
+                    "keyval": { "public": "00".repeat(1952) },
+                    "scheme": "ml-dsa-65"
+                }
+            },
+            "roles": { "root": role, "snapshot": role, "targets": role, "timestamp": role },
+            "spec_version": "1.0.0",
+            "version": 2
+        });
+        let mut envelope: serde_json::Value =
+            serde_json::from_str(&envelope_signed_by(&payload, &[&k1])).unwrap();
+        envelope["signatures"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "keyid": &mldsa_id, "sig": "ab".repeat(3309) }));
+        let hybrid = serde_json::to_string(&envelope).unwrap();
+        take_warnings();
+
+        let (result, tmp) = update_with_roots(None, &[(2, &hybrid)], &UpdatePolicy::default());
+
+        assert_stayed_on_root(
+            result,
+            &tmp,
+            &make_test_root_json().0,
+            "got 1, need 2 (1 authorized key(s) of a type this device cannot verify) \
+             from its own root keys",
+        );
+    }
+
+    /// Root `version` that every role signs with the harness key, plus an
+    /// ML-DSA-65 key in the root role, threshold 1: what a signer may publish
+    /// once it adds a new keytype beside Ed25519.
+    fn root_with_new_keytype(version: u64) -> String {
+        let k1 = test_keypair();
+        let (k1_id, k1_pk) = tuf_key_id(&k1);
+        let (m_id, _) = unknown_keytype_entry();
+        let one = serde_json::json!({ "keyids": [&k1_id], "threshold": 1 });
+        let payload = serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": FUTURE,
+            "keys": {
+                &k1_id: { "keytype": "ed25519", "keyval": { "public": k1_pk }, "scheme": "ed25519" },
+                &m_id: {
+                    "keytype": "ml-dsa-65",
+                    "keyval": { "public": "00".repeat(1952) },
+                    "scheme": "ml-dsa-65"
+                }
+            },
+            "roles": {
+                "root": { "keyids": [&k1_id, &m_id], "threshold": 1 },
+                "snapshot": one, "targets": one, "timestamp": one
+            },
+            "spec_version": "1.0.0",
+            "version": version
+        });
+        envelope_signed_by(&payload, &[&k1])
+    }
+
+    #[test]
+    fn walked_root_with_a_new_keytype_stays_readable_by_older_builds() {
+        let v2 = root_with_new_keytype(2);
+        let (result, tmp) = update_with_roots(None, &[(2, &v2)], &UpdatePolicy::default());
+        result.unwrap();
+
+        let metadata = tmp.path().join("metadata");
+        // What an avocadoctl from before keytype agility does with root.json:
+        // parse it with tough, and use its Ed25519 keys.
+        let plain: tough::schema::Signed<tough::schema::Root> =
+            serde_json::from_str(&local_root(&tmp)).unwrap();
+        assert_eq!(plain.signed.version.get(), 2);
+        assert_eq!(plain.signed.keys.len(), 1);
+        // This build keeps the signed bytes and reads them back.
+        assert_eq!(
+            fs::read_to_string(metadata.join(SIGNED_ROOT_FILE)).unwrap(),
+            v2
+        );
+        assert_eq!(read_trusted_root(&metadata.join("root.json")).unwrap(), v2);
+        assert_eq!(
+            stored_versions(&tmp).root_sha256,
+            Some(sha256_hex(v2.as_bytes()))
+        );
+
+        // A further pass starts from the signed root 2 and walks on to a root
+        // with only known keys, which replaces both files.
+        let k1 = test_keypair();
+        let v3 = rotated_root(3, &[&k1], 1, &k1, FUTURE, &[&k1]);
+        let mut files = TestRepo::new().files();
+        files.insert("metadata/3.root.json".to_string(), v3.clone().into_bytes());
+        let (url, _seen) = serve_repo(files);
+        perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(local_root(&tmp), v3);
+        assert!(!metadata.join(SIGNED_ROOT_FILE).exists());
+    }
+
+    #[test]
+    fn signed_root_copy_that_does_not_match_root_json_is_ignored() {
+        // root.json was provisioned (or its store interrupted) after the copy
+        // was written: root.json is the trust anchor.
+        let tmp = harness_base();
+        let metadata = tmp.path().join("metadata");
+        fs::write(metadata.join(SIGNED_ROOT_FILE), root_with_new_keytype(2)).unwrap();
+        assert_eq!(
+            read_trusted_root(&metadata.join("root.json")).unwrap(),
+            make_test_root_json().0
+        );
+    }
+
+    #[test]
+    fn key_with_a_wrong_id_is_ignored_with_its_reason() {
+        let a = test_keypair();
+        let (a_id, a_pk) = tuf_key_id(&a);
+        let wrong_id = "cd".repeat(32);
+        let role = serde_json::json!({ "keyids": [&a_id], "threshold": 1 });
+        let payload = serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": FUTURE,
+            "keys": {
+                &a_id: { "keytype": "ed25519", "keyval": { "public": &a_pk }, "scheme": "ed25519" },
+                &wrong_id: { "keytype": "ed25519", "keyval": { "public": &a_pk }, "scheme": "ed25519" }
+            },
+            "roles": { "root": role, "snapshot": role, "targets": role, "timestamp": role },
+            "spec_version": "1.0.0",
+            "version": 1
+        });
+        let root = TrustedRoot::parse("root.json", envelope_signed_by(&payload, &[&a])).unwrap();
+        assert_eq!(root.keys.usable_count(), 1);
+        assert_eq!(root.keys.ignored()[0].key_id, wrong_id);
+        assert_eq!(
+            root.keys.ignored()[0].reason,
+            "key ID does not match the key"
+        );
+    }
+
+    #[test]
+    fn update_fetches_do_not_reuse_connections() {
+        // A pooled connection is never expired by ureq 3.2; reusing one that
+        // NAT dropped hours ago would hang the next update.
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { continue };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || loop {
+                    let mut req = [0u8; 4096];
+                    match sock.read(&mut req) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            // Keep-alive response: the server would let the
+                            // client reuse this connection.
+                            let _ =
+                                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(fetch_url(&url, None).unwrap(), "ok");
+        assert_eq!(fetch_url(&url, None).unwrap(), "ok");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn root_walk_applies_the_new_roots_role_keys_to_the_rest_of_the_update() {
+        // Version 2 moves the timestamp role to a new key. The repository's
+        // timestamp is still signed by the old one, so the update must fail
+        // on it, and the verified root must stay stored.
+        let k1 = test_keypair();
+        let new_timestamp_key = seeded_keypair(7);
+        let v2 = rotated_root(2, &[&k1], 1, &new_timestamp_key, FUTURE, &[&k1]);
+
+        let (result, tmp) = update_with_roots(None, &[(2, &v2)], &UpdatePolicy::default());
+
+        match result {
+            Err(UpdateError::SignatureVerification(name, _)) => {
+                assert_eq!(name, "timestamp.json");
+            }
+            other => panic!("expected a timestamp signature error, got {other:?}"),
+        }
+        assert_eq!(local_root(&tmp), v2);
+    }
+
+    #[test]
+    fn root_walk_judges_expiry_on_the_root_it_ends_on() {
+        let k1 = test_keypair();
+        let expired_local = rotated_root(1, &[&k1], 1, &k1, "2020-01-01T00:00:00Z", &[&k1]);
+        let current = rotated_root(2, &[&k1], 1, &k1, FUTURE, &[&k1]);
+        take_warnings();
+
+        let (result, _tmp) = update_with_roots(
+            Some(&expired_local),
+            &[(2, &current)],
+            &UpdatePolicy::default(),
+        );
+
+        result.unwrap();
+        let warnings = take_warnings();
+        assert!(
+            !warnings.iter().any(|w| w.contains("root.json expired")),
+            "{warnings:?}"
+        );
+
+        // Without a newer root the expired one is still reported.
+        let (result, _tmp) = update_with_roots(Some(&expired_local), &[], &UpdatePolicy::default());
+        result.unwrap();
+        assert!(
+            take_warnings()
+                .iter()
+                .any(|w| w.contains("root.json expired")),
+            "an expired root with no successor should warn"
+        );
+    }
+
+    // ---- TLS ----
+
+    #[test]
+    fn tls_offers_the_hybrid_post_quantum_group_first() {
+        let provider = tls_crypto_provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        // Classical X25519 stays available for servers without ML-KEM.
+        assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
     }
 }
