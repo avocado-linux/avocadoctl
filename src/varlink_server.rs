@@ -319,9 +319,9 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                 artifactsUrl.as_deref(),
                 &self.config,
             ) {
-                Ok(log) => {
+                Ok(result) => {
                     let rt = load_active_runtime_varlink(&self.config);
-                    call.reply(log.join("\n"), true, rt)
+                    call.reply(result.log.join("\n"), true, rt)
                 }
                 Err(e) => map_rt_error!(call, e),
             }
@@ -391,9 +391,9 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
             }
         } else {
             match service::runtime::activate_runtime(&id, &self.config) {
-                Ok(log) => {
+                Ok(result) => {
                     let rt = load_active_runtime_varlink(&self.config);
-                    call.reply(log.join("\n"), true, rt)
+                    call.reply(result.log.join("\n"), true, rt)
                 }
                 Err(e) => map_rt_error!(call, e),
             }
