@@ -208,3 +208,27 @@ fn test_top_level_aliases() {
     let refresh_help = run_avocadoctl(&["refresh", "--help"]);
     assert!(refresh_help.status.success(), "Refresh help should succeed");
 }
+
+/// Giving both reboot flags is a usage error and nothing is applied.
+#[test]
+fn test_runtime_add_reboot_and_no_reboot_conflict() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let base = temp_dir.path().to_str().unwrap();
+    let output = run_avocadoctl_with_env(
+        &[
+            "runtime",
+            "add",
+            "--manifest",
+            "/nonexistent/manifest.json",
+            "--reboot",
+            "--no-reboot",
+        ],
+        &[("AVOCADO_BASE_DIR", base)],
+    );
+    assert!(!output.status.success(), "both flags must fail");
+    assert_eq!(output.status.code(), Some(2), "clap usage error exits 2");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot be used with"), "stderr: {stderr}");
+    let entries = fs::read_dir(temp_dir.path()).unwrap().count();
+    assert_eq!(entries, 0, "nothing may be written to the base dir");
+}
