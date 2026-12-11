@@ -671,6 +671,9 @@ fn main() {
                         "Runtime: {} {} ({short_id})",
                         active.runtime.name, active.runtime.version
                     );
+                    if let Some(line) = varlink_client::pending_reboot_line(&reply.runtimes) {
+                        println!("{line}");
+                    }
                     if let Some(ref id) = active.osBuildId {
                         println!("Rootfs Build ID:    {id}");
                     }

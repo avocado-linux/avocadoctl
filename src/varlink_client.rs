@@ -365,13 +365,29 @@ pub fn print_runtimes(runtimes: &[vl_rt::Runtime], output: &OutputManager) {
     for rt in runtimes {
         let short_id = &rt.id[..rt.id.len().min(8)];
         let runtime_label = format!("{} {} ({short_id})", rt.runtime.name, rt.runtime.version);
-        let active_str = if rt.active { "* active" } else { "" };
+        let active_str = match (rt.active, rt.pendingReboot == Some(true)) {
+            (true, true) => "* active, reboot pending",
+            (true, false) => "* active",
+            (false, true) => "reboot pending",
+            (false, false) => "",
+        };
 
         println!("{:<32} {:<12} {}", runtime_label, active_str, rt.builtAt,);
     }
 
     println!();
     println!("Total: {} runtime(s)", runtimes.len());
+}
+
+/// The `Reboot pending: ...` line for the runtime flagged `pendingReboot`, or
+/// `None` when no runtime is flagged.
+pub fn pending_reboot_line(runtimes: &[vl_rt::Runtime]) -> Option<String> {
+    let rt = runtimes.iter().find(|r| r.pendingReboot == Some(true))?;
+    let short_id = &rt.id[..rt.id.len().min(8)];
+    Some(format!(
+        "Reboot pending: {} {} ({short_id})",
+        rt.runtime.name, rt.runtime.version
+    ))
 }
 
 pub fn print_runtime_detail(rt: &vl_rt::Runtime, output: &OutputManager) {
@@ -572,5 +588,43 @@ mod rpc_error_tests {
             humanize_rpc_error("Failed to fetch http://x/y: timeout"),
             "Failed to fetch http://x/y: timeout"
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_reboot_line_tests {
+    use super::*;
+
+    fn rt(id: &str, pending: Option<bool>) -> vl_rt::Runtime {
+        vl_rt::Runtime {
+            id: id.to_string(),
+            manifestVersion: 1,
+            builtAt: "2026-01-01T00:00:00Z".to_string(),
+            runtime: vl_rt::RuntimeInfo {
+                name: "avocado".to_string(),
+                version: "2.0.0".to_string(),
+            },
+            extensions: vec![],
+            active: false,
+            osBuildId: None,
+            initramfsBuildId: None,
+            pendingReboot: pending,
+        }
+    }
+
+    #[test]
+    fn pending_reboot_line_names_the_flagged_runtime() {
+        let list = vec![rt("aaaaaaaa1111", None), rt("bbbbbbbb2222", Some(true))];
+        assert_eq!(
+            pending_reboot_line(&list).as_deref(),
+            Some("Reboot pending: avocado 2.0.0 (bbbbbbbb)")
+        );
+    }
+
+    #[test]
+    fn pending_reboot_line_is_absent_when_no_runtime_is_flagged() {
+        let list = vec![rt("aaaaaaaa1111", None), rt("bbbbbbbb2222", None)];
+        assert_eq!(pending_reboot_line(&list), None);
+        assert_eq!(pending_reboot_line(&[]), None);
     }
 }
