@@ -282,3 +282,125 @@ fn test_concurrent_requests_serialised_by_daemon() {
         );
     }
 }
+
+// ── reboot policy: interface description and additive compatibility ───────────
+
+/// The generated Runtimes binding, compiled into this test so reply types can be
+/// serialized and parsed directly (the crate is binary-only, so it has no lib).
+#[allow(dead_code, unused_imports, clippy::all)]
+#[path = "../src/varlink/org_avocado_Runtimes.rs"]
+mod vl_rt;
+
+/// Ask the running daemon for its `org.avocado.Runtimes` description over the
+/// raw varlink wire protocol (NUL-terminated JSON), so the assertion is on what
+/// the compiled binding serves rather than on the `.varlink` source file.
+fn served_runtimes_description(daemon: &TestDaemon) -> String {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(&daemon.socket_path).expect("connect to daemon");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let call = r#"{"method":"org.varlink.service.GetInterfaceDescription","parameters":{"interface":"org.avocado.Runtimes"}}"#;
+    stream.write_all(call.as_bytes()).expect("write call");
+    stream.write_all(&[0]).expect("write terminator");
+
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte).expect("read reply");
+        if byte[0] == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+    let reply: serde_json::Value = serde_json::from_slice(&buf).expect("reply is JSON");
+    reply["parameters"]["description"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no description in reply: {reply}"))
+        .to_string()
+}
+
+/// The served interface description carries the reboot-policy members.
+#[test]
+fn test_served_interface_description_has_reboot_members() {
+    let daemon = TestDaemon::start();
+    let desc = served_runtimes_description(&daemon);
+
+    // Each reply type is checked by its own text, not by a file-wide contains.
+    let method_decl = |name: &str| -> String {
+        let start = desc
+            .find(&format!("method {name}("))
+            .unwrap_or_else(|| panic!("method {name} missing from description"));
+        let rest = &desc[start..];
+        let end = rest.find("\n\n").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    for method in ["AddFromUrl", "Activate"] {
+        assert!(
+            method_decl(method).contains("rebootRequired: ?bool"),
+            "{method} reply must declare rebootRequired: ?bool"
+        );
+    }
+
+    let type_start = desc.find("type Runtime (").expect("type Runtime");
+    let type_end = desc[type_start..].find(')').expect("type Runtime end") + type_start;
+    assert!(
+        desc[type_start..type_end].contains("pendingReboot: ?bool"),
+        "Runtime must declare pendingReboot: ?bool"
+    );
+
+    assert!(
+        desc.contains("error RebootPending (runtime: string)"),
+        "interface must declare the RebootPending error"
+    );
+}
+
+/// A reply from a peer that predates the reboot members still parses, and one
+/// built without them serializes without emitting them.
+#[test]
+fn test_replies_without_reboot_members_stay_compatible() {
+    // Old-peer wire shape: no rebootRequired.
+    let old_reply = r#"{"message":"done","done":true}"#;
+    for parsed in [
+        serde_json::from_str::<vl_rt::AddFromUrl_Reply>(old_reply)
+            .map(|r| (r.message, r.done, r.rebootRequired)),
+        serde_json::from_str::<vl_rt::Activate_Reply>(old_reply)
+            .map(|r| (r.message, r.done, r.rebootRequired)),
+    ] {
+        let (message, done, reboot_required) = parsed.expect("old reply must parse");
+        assert_eq!(message, "done");
+        assert!(done);
+        assert_eq!(reboot_required, None);
+    }
+
+    // Old-peer Runtime: no pendingReboot.
+    let old_runtime = r#"{"id":"abc","manifestVersion":1,"builtAt":"2026-01-01T00:00:00Z","runtime":{"name":"r","version":"1"},"extensions":[],"active":true}"#;
+    let runtime: vl_rt::Runtime = serde_json::from_str(old_runtime).expect("old Runtime parses");
+    assert_eq!(runtime.pendingReboot, None);
+
+    // A reply built without the new member serializes without it.
+    let built = vl_rt::AddFromUrl_Reply {
+        message: "ok".into(),
+        done: true,
+        runtime: None,
+        rebootRequired: None,
+    };
+    let json = serde_json::to_value(&built).expect("serialize");
+    assert!(
+        json.get("rebootRequired").is_none(),
+        "absent stays absent: {json}"
+    );
+
+    // And a set member round-trips, so the field is not silently dropped.
+    let set = vl_rt::Activate_Reply {
+        message: "ok".into(),
+        done: true,
+        runtime: None,
+        rebootRequired: Some(true),
+    };
+    let back: vl_rt::Activate_Reply =
+        serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
+    assert_eq!(back.rebootRequired, Some(true));
+}
