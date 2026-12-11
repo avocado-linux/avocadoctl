@@ -55,6 +55,10 @@ pub struct UpdateSettings {
     /// Default: true
     #[serde(default = "default_verify_written")]
     pub verify_written: bool,
+    /// Whether the device reboots by itself after an OS update: "auto" or "manual".
+    /// Default: "auto"
+    #[serde(default)]
+    pub reboot: RebootPolicy,
 }
 
 impl Default for UpdateSettings {
@@ -64,12 +68,22 @@ impl Default for UpdateSettings {
             expiry: ExpiryMode::default(),
             versions: VersionMode::default(),
             verify_written: default_verify_written(),
+            reboot: RebootPolicy::default(),
         }
     }
 }
 
 fn default_verify_written() -> bool {
     true
+}
+
+/// Whether the device reboots by itself after an OS update
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RebootPolicy {
+    #[default]
+    Auto,
+    Manual,
 }
 
 /// Expiry handling for update metadata
@@ -211,6 +225,11 @@ impl Config {
     /// Whether OS partitions are read back and hash-checked after writing (default: true)
     pub fn verify_written(&self) -> bool {
         self.avocado.update.verify_written
+    }
+
+    /// Whether the device reboots by itself after an OS update (default: auto)
+    pub fn reboot_policy(&self) -> RebootPolicy {
+        self.avocado.update.reboot
     }
 
     /// How update metadata expiry is handled (default: warn)
@@ -834,6 +853,45 @@ stream_os_to_partition = true
             err.to_string().contains("verify_written"),
             "error should name the key: {err}"
         );
+    }
+
+    #[test]
+    fn reboot_policy_defaults_to_auto_without_update_table() {
+        assert_eq!(Config::default().reboot_policy(), RebootPolicy::Auto);
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("no_update.toml");
+        fs::write(
+            &config_path,
+            "[avocado.ext]\ndir = \"/var/lib/avocado/images\"\n",
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+        assert_eq!(config.reboot_policy(), RebootPolicy::Auto);
+    }
+
+    #[test]
+    fn reboot_policy_defaults_to_auto_when_key_absent_from_table() {
+        let config = load_update_section("stream_os_to_partition = true").unwrap();
+        assert_eq!(config.reboot_policy(), RebootPolicy::Auto);
+    }
+
+    #[test]
+    fn reboot_policy_manual_when_set_manual() {
+        let config = load_update_section("reboot = \"manual\"").unwrap();
+        assert_eq!(config.reboot_policy(), RebootPolicy::Manual);
+    }
+
+    #[test]
+    fn reboot_policy_rejects_unknown_value_naming_key_and_choices() {
+        let err = load_update_section("reboot = \"later\"").unwrap_err();
+        let text = err.to_string();
+        for needle in ["reboot", "auto", "manual"] {
+            assert!(
+                text.contains(needle),
+                "error should contain {needle}: {text}"
+            );
+        }
     }
 
     fn load_update_section(body: &str) -> Result<Config, ConfigError> {
