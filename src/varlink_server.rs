@@ -229,12 +229,27 @@ macro_rules! map_rt_error {
             AvocadoError::RemoveActiveRuntime => $call.reply_remove_active_runtime(),
             AvocadoError::StagingFailed { reason } => $call.reply_staging_failed(reason),
             AvocadoError::UpdateFailed { reason } => $call.reply_update_failed(reason),
+            AvocadoError::RebootPending { runtime } => $call.reply_reboot_pending(runtime),
             AvocadoError::MetadataKeyNotFound { id, key } => {
                 $call.reply_metadata_key_not_found(id, key)
             }
             e => $call.reply_staging_failed(e.to_string()),
         }
     }};
+}
+
+/// The `rebootRequired` reply field: `Some(true)` when a reboot is needed to
+/// finish the update, otherwise `None` so a reply never claims "false" for an
+/// update that applied nothing.
+fn reboot_required_flag(required: bool) -> Option<bool> {
+    required.then_some(true)
+}
+
+/// `rebootRequired` for a streamed final reply. The stream handle carries no
+/// result, so read it from the pending-update marker an OS apply leaves behind.
+fn pending_reboot_flag(config: &Config) -> Option<bool> {
+    let base_dir = config.get_avocado_base_dir();
+    reboot_required_flag(crate::os_update::pending_reboot_runtime(Path::new(&base_dir)).is_some())
 }
 
 fn runtime_entry_to_varlink(entry: crate::service::types::RuntimeEntry) -> vl_rt::Runtime {
@@ -307,7 +322,7 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                     |c, msg| c.reply(msg, false, None, None),
                     |c| {
                         let rt = load_active_runtime_varlink(&config);
-                        c.reply(String::new(), true, rt, None)
+                        c.reply(String::new(), true, rt, pending_reboot_flag(&config))
                     },
                     |c, e| map_rt_error!(c, e),
                 ),
@@ -322,7 +337,12 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
             ) {
                 Ok(result) => {
                     let rt = load_active_runtime_varlink(&self.config);
-                    call.reply(result.log.join("\n"), true, rt, None)
+                    call.reply(
+                        result.log.join("\n"),
+                        true,
+                        rt,
+                        reboot_required_flag(result.reboot_required),
+                    )
                 }
                 Err(e) => map_rt_error!(call, e),
             }
@@ -379,7 +399,7 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                     |c, msg| c.reply(msg, false, None, None),
                     |c| {
                         let rt = load_active_runtime_varlink(&config);
-                        c.reply(String::new(), true, rt, None)
+                        c.reply(String::new(), true, rt, pending_reboot_flag(&config))
                     },
                     |c, e| map_rt_error!(c, e),
                 ),
@@ -394,7 +414,12 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
             match service::runtime::activate_runtime(&id, &self.config) {
                 Ok(result) => {
                     let rt = load_active_runtime_varlink(&self.config);
-                    call.reply(result.log.join("\n"), true, rt, None)
+                    call.reply(
+                        result.log.join("\n"),
+                        true,
+                        rt,
+                        reboot_required_flag(result.reboot_required),
+                    )
                 }
                 Err(e) => map_rt_error!(call, e),
             }
@@ -593,4 +618,19 @@ pub fn run_server(address: &str, config: Config) -> varlink::Result<()> {
     };
 
     varlink::listen(service, address, &listen_config)
+}
+
+#[cfg(test)]
+mod reboot_reply_tests {
+    use super::*;
+
+    #[test]
+    fn a_reboot_required_result_sets_the_flag() {
+        assert_eq!(reboot_required_flag(true), Some(true));
+    }
+
+    #[test]
+    fn a_result_that_needs_no_reboot_leaves_the_flag_unset_never_false() {
+        assert_eq!(reboot_required_flag(false), None);
+    }
 }

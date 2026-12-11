@@ -238,6 +238,8 @@ pub fn activate_runtime_streaming(
         return Ok(None); // Already active, nothing to do
     }
 
+    refuse_other_pending_reboot(base_path, &matched.id)?;
+
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         return Ok(Some(reboot_streaming(
             config.reboot_policy(),
@@ -368,6 +370,8 @@ pub fn activate_runtime(id_prefix: &str, config: &Config) -> Result<ApplyResult,
         });
     }
 
+    refuse_other_pending_reboot(base_path, &matched.id)?;
+
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         return Ok(request_os_reboot(
             config.reboot_policy(),
@@ -415,6 +419,19 @@ pub fn inspect_runtime(
             })?,
     };
     Ok(manifest_to_entry(matched, is_active))
+}
+
+/// Refuse to activate a runtime while an earlier OS update waits on a reboot
+/// for a different one. Covers a staged runtime that needs no OS change, which
+/// the OS apply's own pending-update check never sees. Activating the pending
+/// runtime itself stays allowed.
+fn refuse_other_pending_reboot(base_dir: &Path, target_id: &str) -> Result<(), AvocadoError> {
+    match crate::os_update::pending_reboot_runtime(base_dir) {
+        Some(pending) if pending != target_id => {
+            Err(AvocadoError::RebootPending { runtime: pending })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Check if activating a runtime requires an OS change (different os_build_id,
@@ -489,8 +506,15 @@ fn runtime_requires_os_change(
         Some(os_bundle),
         apply_options,
     )
-    .map_err(|e| AvocadoError::StagingFailed {
-        reason: format!("OS update failed: {e}"),
+    .map_err(|e| match e {
+        crate::os_update::OsUpdateError::RebootPending { runtime_id } => {
+            AvocadoError::RebootPending {
+                runtime: runtime_id.unwrap_or_default(),
+            }
+        }
+        other => AvocadoError::StagingFailed {
+            reason: format!("OS update failed: {other}"),
+        },
     })?;
 
     // Mark the runtime as pending — it will be promoted to active on next boot
@@ -828,5 +852,41 @@ mod reboot_gate_tests {
         let auto = request_os_reboot(RebootPolicy::Auto, &host, "OS change required.");
         assert!(auto.reboot_required);
         assert_eq!(host.0.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod pending_reboot_guard_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn plant_activated_marker(base: &Path, runtime_id: &str) {
+        let json = format!(
+            r#"{{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"activated","runtime_id":"{runtime_id}"}}"#
+        );
+        std::fs::write(crate::os_update::pending_update_path_in(base), json).unwrap();
+    }
+
+    #[test]
+    fn another_runtime_is_refused_with_the_typed_error_naming_the_pending_one() {
+        let base = TempDir::new().unwrap();
+        plant_activated_marker(base.path(), "rt-pending");
+        match refuse_other_pending_reboot(base.path(), "rt-other") {
+            Err(AvocadoError::RebootPending { runtime }) => assert_eq!(runtime, "rt-pending"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_pending_runtime_itself_may_be_activated() {
+        let base = TempDir::new().unwrap();
+        plant_activated_marker(base.path(), "rt-pending");
+        assert!(refuse_other_pending_reboot(base.path(), "rt-pending").is_ok());
+    }
+
+    #[test]
+    fn no_marker_means_no_refusal() {
+        let base = TempDir::new().unwrap();
+        assert!(refuse_other_pending_reboot(base.path(), "rt-any").is_ok());
     }
 }
