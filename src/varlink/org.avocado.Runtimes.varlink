@@ -22,7 +22,8 @@ type Runtime (
     extensions: []ManifestExtension,
     active: bool,
     osBuildId: ?string,
-    initramfsBuildId: ?string
+    initramfsBuildId: ?string,
+    pendingReboot: ?bool
 )
 
 # List all available runtimes
@@ -30,7 +31,9 @@ method List() -> (runtimes: []Runtime)
 
 # Add a runtime from a TUF repository URL (authToken: optional bearer token for protected endpoints)
 # Supports streaming: client may set more=true to receive per-message progress
-method AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string) -> (message: string, done: bool, runtime: ?Runtime)
+method AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string) -> (message: string, done: bool, runtime: ?Runtime,
+    # true when the update needs a reboot to take effect, whichever the reboot setting is
+    rebootRequired: ?bool)
 
 # Add a runtime from a local manifest file
 # Supports streaming: client may set more=true to receive per-message progress
@@ -41,7 +44,9 @@ method Remove(id: string) -> ()
 
 # Activate a staged runtime by ID (or prefix)
 # Supports streaming: client may set more=true to receive per-message progress
-method Activate(id: string) -> (message: string, done: bool, runtime: ?Runtime)
+method Activate(id: string) -> (message: string, done: bool, runtime: ?Runtime,
+    # true when the update needs a reboot to take effect, whichever the reboot setting is
+    rebootRequired: ?bool)
 
 # Inspect a runtime's details (omit id to inspect the active runtime)
 method Inspect(id: ?string) -> (runtime: Runtime)
@@ -77,3 +82,4 @@ error RemoveActiveRuntime ()
 error StagingFailed (reason: string)
 error UpdateFailed (reason: string)
 error MetadataKeyNotFound (id: string, key: string)
+error RebootPending (runtime: string)

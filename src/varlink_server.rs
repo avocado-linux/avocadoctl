@@ -260,6 +260,7 @@ fn runtime_entry_to_varlink(entry: crate::service::types::RuntimeEntry) -> vl_rt
         r#active: entry.active,
         r#osBuildId: entry.os_build_id,
         r#initramfsBuildId: entry.initramfs_build_id,
+        r#pendingReboot: None,
     }
 }
 
@@ -303,10 +304,10 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                     call,
                     rx,
                     handle,
-                    |c, msg| c.reply(msg, false, None),
+                    |c, msg| c.reply(msg, false, None, None),
                     |c| {
                         let rt = load_active_runtime_varlink(&config);
-                        c.reply(String::new(), true, rt)
+                        c.reply(String::new(), true, rt, None)
                     },
                     |c, e| map_rt_error!(c, e),
                 ),
@@ -321,7 +322,7 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
             ) {
                 Ok(result) => {
                     let rt = load_active_runtime_varlink(&self.config);
-                    call.reply(result.log.join("\n"), true, rt)
+                    call.reply(result.log.join("\n"), true, rt, None)
                 }
                 Err(e) => map_rt_error!(call, e),
             }
@@ -375,17 +376,17 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                     call,
                     rx,
                     handle,
-                    |c, msg| c.reply(msg, false, None),
+                    |c, msg| c.reply(msg, false, None, None),
                     |c| {
                         let rt = load_active_runtime_varlink(&config);
-                        c.reply(String::new(), true, rt)
+                        c.reply(String::new(), true, rt, None)
                     },
                     |c, e| map_rt_error!(c, e),
                 ),
                 Ok(None) => {
                     // Already active, return current runtime info
                     let rt = load_active_runtime_varlink(&self.config);
-                    call.reply(String::new(), true, rt)
+                    call.reply(String::new(), true, rt, None)
                 }
                 Err(e) => map_rt_error!(call, e),
             }
@@ -393,7 +394,7 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
             match service::runtime::activate_runtime(&id, &self.config) {
                 Ok(result) => {
                     let rt = load_active_runtime_varlink(&self.config);
-                    call.reply(result.log.join("\n"), true, rt)
+                    call.reply(result.log.join("\n"), true, rt, None)
                 }
                 Err(e) => map_rt_error!(call, e),
             }
