@@ -132,10 +132,19 @@ fn reboot_override(matches: &ArgMatches) -> Option<bool> {
     }
 }
 
-/// Decide and perform the reboot after a successful OS apply. Standard input
-/// is read only when both it and standard output are terminals.
+/// The prompt is shown only when both standard streams are terminals and the
+/// output is not JSON, whose stream the prompt text would corrupt.
+fn reboot_interactive(stdin_tty: bool, stdout_tty: bool, json: bool) -> bool {
+    stdin_tty && stdout_tty && !json
+}
+
+/// Decide and perform the reboot after a successful OS apply.
 fn finish_os_apply(matches: &ArgMatches, config: &Config, output: &OutputManager, cmd: &str) {
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let interactive = reboot_interactive(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        output.is_json(),
+    );
     let outcome = crate::reboot::finish_os_apply(
         config.reboot_policy(),
         reboot_override(matches),
@@ -335,6 +344,22 @@ fn handle_activate(matches: &ArgMatches, config: &Config, output: &OutputManager
             ),
         );
         return;
+    }
+
+    match crate::service::runtime::refuse_other_pending_reboot(base_path, &matched.id) {
+        Err(e) => {
+            output.error("Runtime Activate", &format!("{e}"));
+            std::process::exit(1);
+        }
+        Ok(true) => {
+            output.step(
+                "Runtime Activate",
+                "OS update already applied. A reboot is pending to activate this runtime.",
+            );
+            finish_os_apply(matches, config, output, "Runtime Activate");
+            return;
+        }
+        Ok(false) => {}
     }
 
     // Check if the target runtime requires a different OS
@@ -833,6 +858,14 @@ mod tests {
         let m = parse(args).unwrap();
         let (_, sub) = m.subcommand().unwrap();
         reboot_override(sub)
+    }
+
+    #[test]
+    fn reboot_flags_prompt_only_on_two_terminals_without_json() {
+        assert!(reboot_interactive(true, true, false));
+        assert!(!reboot_interactive(true, true, true));
+        assert!(!reboot_interactive(false, true, false));
+        assert!(!reboot_interactive(true, false, false));
     }
 
     #[test]

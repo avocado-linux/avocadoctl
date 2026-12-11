@@ -530,7 +530,7 @@ fn run_update(
                 if pending == manifest.id {
                     println!(
                         "  Runtime {} is already applied and waiting on a reboot, nothing to do.",
-                        &pending[..8.min(pending.len())]
+                        short_runtime_id(&pending)
                     );
                     let _ = fs::remove_dir_all(&staging_dir);
                     return Ok((UpdateOutcome::RebootRequired, accepted));
@@ -1815,10 +1815,23 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// First eight characters of a runtime id, cut on a character boundary so a
+/// hand-edited marker with a multibyte id cannot panic the slice.
+fn short_runtime_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::manifest::{ManifestExtension, RuntimeInfo};
+
+    #[test]
+    fn short_runtime_id_does_not_panic_on_a_multibyte_id() {
+        assert_eq!(short_runtime_id("ééééééééé"), "éééééééé");
+        assert_eq!(short_runtime_id("abc"), "abc");
+        assert_eq!(short_runtime_id("0123456789"), "01234567");
+    }
 
     fn already_current_manifest(id: &str) -> RuntimeManifest {
         RuntimeManifest {

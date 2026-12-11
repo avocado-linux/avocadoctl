@@ -238,7 +238,12 @@ pub fn activate_runtime_streaming(
         return Ok(None); // Already active, nothing to do
     }
 
-    refuse_other_pending_reboot(base_path, &matched.id)?;
+    if refuse_other_pending_reboot(base_path, &matched.id)? {
+        return Ok(Some(reboot_streaming(
+            config.reboot_policy(),
+            "OS update already applied.",
+        )));
+    }
 
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         return Ok(Some(reboot_streaming(
@@ -370,7 +375,13 @@ pub fn activate_runtime(id_prefix: &str, config: &Config) -> Result<ApplyResult,
         });
     }
 
-    refuse_other_pending_reboot(base_path, &matched.id)?;
+    if refuse_other_pending_reboot(base_path, &matched.id)? {
+        return Ok(request_os_reboot(
+            config.reboot_policy(),
+            &SystemReboot,
+            "OS update already applied.",
+        ));
+    }
 
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         return Ok(request_os_reboot(
@@ -421,16 +432,23 @@ pub fn inspect_runtime(
     Ok(manifest_to_entry(matched, is_active))
 }
 
-/// Refuse to activate a runtime while an earlier OS update waits on a reboot
-/// for a different one. Covers a staged runtime that needs no OS change, which
-/// the OS apply's own pending-update check never sees. Activating the pending
-/// runtime itself stays allowed.
-fn refuse_other_pending_reboot(base_dir: &Path, target_id: &str) -> Result<(), AvocadoError> {
+/// Gate activation on an earlier OS update that waits on a reboot. Returns
+/// `Ok(true)` when the target IS the pending runtime: its OS is already
+/// applied, so the caller applies nothing and answers with the reboot gate.
+/// Returns `Ok(false)` when no reboot is pending, and refuses with
+/// `RebootPending` when the pending runtime is a different one. That covers a
+/// staged runtime needing no OS change, which the OS apply's own pending-update
+/// check never sees. Shared by the daemon paths and the CLI.
+pub(crate) fn refuse_other_pending_reboot(
+    base_dir: &Path,
+    target_id: &str,
+) -> Result<bool, AvocadoError> {
     match crate::os_update::pending_reboot_runtime(base_dir) {
         Some(pending) if pending != target_id => {
             Err(AvocadoError::RebootPending { runtime: pending })
         }
-        _ => Ok(()),
+        Some(_) => Ok(true),
+        None => Ok(false),
     }
 }
 
@@ -878,15 +896,97 @@ mod pending_reboot_guard_tests {
     }
 
     #[test]
-    fn the_pending_runtime_itself_may_be_activated() {
+    fn the_pending_runtime_itself_is_reported_as_pending() {
         let base = TempDir::new().unwrap();
         plant_activated_marker(base.path(), "rt-pending");
-        assert!(refuse_other_pending_reboot(base.path(), "rt-pending").is_ok());
+        assert!(matches!(
+            refuse_other_pending_reboot(base.path(), "rt-pending"),
+            Ok(true)
+        ));
     }
 
     #[test]
     fn no_marker_means_no_refusal() {
         let base = TempDir::new().unwrap();
-        assert!(refuse_other_pending_reboot(base.path(), "rt-any").is_ok());
+        assert!(matches!(
+            refuse_other_pending_reboot(base.path(), "rt-any"),
+            Ok(false)
+        ));
+    }
+
+    fn staged_base(ids: &[&str]) -> (TempDir, Config) {
+        let tmp = TempDir::new().unwrap();
+        for id in ids {
+            let rt = tmp.path().join("runtimes").join(id);
+            std::fs::create_dir_all(&rt).unwrap();
+            std::fs::write(
+                rt.join("manifest.json"),
+                format!(
+                    r#"{{"manifest_version":1,"id":"{id}","runtime":{{"name":"dev","version":"1"}},
+                    "built_at":"2026-01-01T00:00:00Z","extensions":[]}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let mut config = Config::default();
+        config.avocado.runtimes_dir = Some(tmp.path().to_string_lossy().into_owned());
+        config.avocado.update.reboot = RebootPolicy::Manual;
+        (tmp, config)
+    }
+
+    #[test]
+    fn pending_runtime_activation_requires_reboot_and_writes_nothing() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-pending"]);
+        plant_activated_marker(tmp.path(), "rt-pending");
+        let marker = crate::os_update::pending_update_path_in(tmp.path());
+        let before = std::fs::read(&marker).unwrap();
+
+        let result = activate_runtime("rt-pending", &config).unwrap();
+
+        assert!(result.reboot_required);
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn pending_runtime_streaming_activation_requires_reboot_and_writes_nothing() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-pending"]);
+        plant_activated_marker(tmp.path(), "rt-pending");
+        let marker = crate::os_update::pending_update_path_in(tmp.path());
+        let before = std::fs::read(&marker).unwrap();
+
+        let (rx, handle) = activate_runtime_streaming("rt-pending", &config)
+            .unwrap()
+            .expect("a pending runtime must yield a reboot message");
+        let msg = rx.recv().unwrap();
+        handle.join().unwrap().unwrap();
+
+        assert!(msg.contains("reboot"), "{msg}");
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn pending_other_runtime_activation_is_refused() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-pending", "rt-other"]);
+        plant_activated_marker(tmp.path(), "rt-pending");
+        let marker = crate::os_update::pending_update_path_in(tmp.path());
+        let before = std::fs::read(&marker).unwrap();
+
+        match activate_runtime("rt-other", &config) {
+            Err(AvocadoError::RebootPending { runtime }) => assert_eq!(runtime, "rt-pending"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn pending_absent_marker_leaves_the_normal_flow() {
+        let base = TempDir::new().unwrap();
+        assert!(matches!(
+            refuse_other_pending_reboot(base.path(), "rt-any"),
+            Ok(false)
+        ));
     }
 }
