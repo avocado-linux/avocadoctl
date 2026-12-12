@@ -70,3 +70,17 @@ expiry = "warn"
 #   warn    - log it and continue
 # Default: warn
 versions = "warn"
+
+# Whether the device reboots after an OS update is applied.
+# Valid values: auto, manual
+#   auto   - request a reboot once the OS update is applied
+#   manual - apply the OS update and leave the reboot to the operator; the
+#            daemon never prompts
+# A terminal running `runtime add --url` or `runtime activate` with no
+# --reboot or --no-reboot flag asks "Reboot now? [y/N]" under either value;
+# auto reboots by itself only when there is no terminal.
+# The file is read when an update is applied, so a change needs no daemon
+# restart. Any other value is treated as manual for that update and logged
+# once in the daemon journal.
+# Default: auto (also when the file or the key is missing)
+# reboot = "auto"
