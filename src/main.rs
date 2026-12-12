@@ -430,7 +430,7 @@ fn main() {
                     if let Some(url) = add_matches.get_one::<String>("url") {
                         let auth_token = std::env::var("AVOCADO_TUF_AUTH_TOKEN").ok();
                         let mut client = vl_rt::VarlinkClient::new(conn);
-                        match client.add_from_url(url.clone(), auth_token, None).more() {
+                        match client.add_from_url(url.clone(), auth_token, None, None).more() {
                             Ok(iter) => {
                                 for reply in iter {
                                     match reply {
@@ -483,7 +483,7 @@ fn main() {
                         .expect("id is required")
                         .clone();
                     let mut client = vl_rt::VarlinkClient::new(conn);
-                    match client.activate(id).more() {
+                    match client.activate(id, None).more() {
                         Ok(iter) => {
                             for reply in iter {
                                 match reply {

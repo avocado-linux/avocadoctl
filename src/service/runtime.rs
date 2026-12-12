@@ -75,23 +75,26 @@ fn message_streaming(message: &str) -> StreamHandle {
 }
 
 /// What the daemon tells the caller once an OS apply is staged. The daemon
-/// never prompts, so the gate's decision follows the policy alone.
-fn reboot_message(policy: RebootPolicy, applied: &str) -> String {
-    match policy {
-        RebootPolicy::Auto => format!("{applied} Rebooting to activate new OS..."),
-        RebootPolicy::Manual => {
-            format!("{applied} A reboot is required to activate the new OS; reboot when ready.")
-        }
+/// never prompts, so the gate's decision follows the override, else the policy.
+fn reboot_message(policy: RebootPolicy, override_reboot: Option<bool>, applied: &str) -> String {
+    match reboot::decide(policy, override_reboot, false) {
+        reboot::Decision::Reboot => format!("{applied} Rebooting to activate new OS..."),
+        _ => format!("{applied} A reboot is required to activate the new OS; reboot when ready."),
     }
 }
 
 /// Send the reboot decision for a staged OS apply through the gate. The daemon
-/// is never interactive and has no override, so `auto` reboots and `manual`
-/// leaves the device running.
-fn request_os_reboot(policy: RebootPolicy, host: &impl RebootHost, applied: &str) -> ApplyResult {
-    reboot::finish_os_apply(policy, None, false, || false, host);
+/// is never interactive: a present override decides, otherwise `auto` reboots
+/// and `manual` leaves the device running.
+fn request_os_reboot(
+    policy: RebootPolicy,
+    override_reboot: Option<bool>,
+    host: &impl RebootHost,
+    applied: &str,
+) -> ApplyResult {
+    reboot::finish_os_apply(policy, override_reboot, false, || false, host);
     ApplyResult {
-        log: vec![reboot_message(policy, applied)],
+        log: vec![reboot_message(policy, override_reboot, applied)],
         reboot_required: true,
     }
 }
@@ -101,11 +104,17 @@ fn request_os_reboot(policy: RebootPolicy, host: &impl RebootHost, applied: &str
 fn apply_update_outcome(
     outcome: UpdateOutcome,
     policy: RebootPolicy,
+    override_reboot: Option<bool>,
     host: &impl RebootHost,
     on_activated: impl FnOnce() -> Result<Vec<String>, AvocadoError>,
 ) -> Result<ApplyResult, AvocadoError> {
     match outcome {
-        UpdateOutcome::RebootRequired => Ok(request_os_reboot(policy, host, "OS update applied.")),
+        UpdateOutcome::RebootRequired => Ok(request_os_reboot(
+            policy,
+            override_reboot,
+            host,
+            "OS update applied.",
+        )),
         // Nothing changed, so nothing to refresh. See the streaming path.
         UpdateOutcome::AlreadyCurrent => Ok(ApplyResult {
             log: vec!["Runtime already at target version, nothing to do.".to_string()],
@@ -121,12 +130,16 @@ fn apply_update_outcome(
 /// A streaming handle that sends one message, then hands the reboot decision
 /// to the gate, and completes. The message goes first so the caller sees it
 /// before an `auto` reboot takes the daemon down.
-fn reboot_streaming(policy: RebootPolicy, applied: &str) -> StreamHandle {
-    let msg = reboot_message(policy, applied);
+fn reboot_streaming(
+    policy: RebootPolicy,
+    override_reboot: Option<bool>,
+    applied: &str,
+) -> StreamHandle {
+    let msg = reboot_message(policy, override_reboot, applied);
     let (tx, rx) = mpsc::sync_channel(4);
     let handle = thread::spawn(move || {
         let _ = tx.send(msg);
-        reboot::finish_os_apply(policy, None, false, || false, &SystemReboot);
+        reboot::finish_os_apply(policy, override_reboot, false, || false, &SystemReboot);
         Ok(())
     });
     (rx, handle)
@@ -138,6 +151,7 @@ pub fn add_from_url_streaming(
     url: &str,
     auth_token: Option<&str>,
     artifacts_url: Option<&str>,
+    override_reboot: Option<bool>,
     config: &Config,
 ) -> Result<StreamHandle, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
@@ -163,6 +177,7 @@ pub fn add_from_url_streaming(
     match outcome {
         UpdateOutcome::RebootRequired => Ok(reboot_streaming(
             config.reboot_policy(),
+            override_reboot,
             "OS update applied.",
         )),
         // Nothing changed, so nothing to refresh. Refreshing here would tear down
@@ -227,6 +242,7 @@ pub fn add_from_manifest_streaming(
 /// Otherwise activates immediately and streams the refresh operation.
 pub fn activate_runtime_streaming(
     id_prefix: &str,
+    override_reboot: Option<bool>,
     config: &Config,
 ) -> Result<Option<StreamHandle>, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
@@ -241,6 +257,7 @@ pub fn activate_runtime_streaming(
     if refuse_other_pending_reboot(base_path, &matched.id)? {
         return Ok(Some(reboot_streaming(
             config.reboot_policy(),
+            override_reboot,
             "OS update already applied.",
         )));
     }
@@ -248,6 +265,7 @@ pub fn activate_runtime_streaming(
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         return Ok(Some(reboot_streaming(
             config.reboot_policy(),
+            override_reboot,
             "OS change required.",
         )));
     }
@@ -278,6 +296,7 @@ pub fn add_from_url(
     url: &str,
     auth_token: Option<&str>,
     artifacts_url: Option<&str>,
+    override_reboot: Option<bool>,
     config: &Config,
 ) -> Result<ApplyResult, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
@@ -299,13 +318,19 @@ pub fn add_from_url(
         e
     })?;
 
-    apply_update_outcome(outcome, config.reboot_policy(), &SystemReboot, || {
-        let result = super::ext::refresh_extensions_with_previous(config, previous, true);
-        if config.auto_gc() {
-            let _ = garbage_collect(config);
-        }
-        result
-    })
+    apply_update_outcome(
+        outcome,
+        config.reboot_policy(),
+        override_reboot,
+        &SystemReboot,
+        || {
+            let result = super::ext::refresh_extensions_with_previous(config, previous, true);
+            if config.auto_gc() {
+                let _ = garbage_collect(config);
+            }
+            result
+        },
+    )
 }
 
 /// Add a runtime from a local manifest file.
@@ -361,7 +386,11 @@ pub fn remove_runtime(id_prefix: &str, config: &Config) -> Result<(), AvocadoErr
 /// Activate a staged runtime by ID (or prefix).
 /// If the runtime requires a different OS, applies the OS update and asks the
 /// reboot gate what to do. Returns log messages and whether a reboot is needed.
-pub fn activate_runtime(id_prefix: &str, config: &Config) -> Result<ApplyResult, AvocadoError> {
+pub fn activate_runtime(
+    id_prefix: &str,
+    override_reboot: Option<bool>,
+    config: &Config,
+) -> Result<ApplyResult, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     let runtimes = RuntimeManifest::list_all(base_path);
@@ -378,6 +407,7 @@ pub fn activate_runtime(id_prefix: &str, config: &Config) -> Result<ApplyResult,
     if refuse_other_pending_reboot(base_path, &matched.id)? {
         return Ok(request_os_reboot(
             config.reboot_policy(),
+            override_reboot,
             &SystemReboot,
             "OS update already applied.",
         ));
@@ -386,6 +416,7 @@ pub fn activate_runtime(id_prefix: &str, config: &Config) -> Result<ApplyResult,
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         return Ok(request_os_reboot(
             config.reboot_policy(),
+            override_reboot,
             &SystemReboot,
             "OS change required.",
         ));
@@ -768,7 +799,7 @@ mod apply_options_tests {
     fn verify_written_false_reaches_the_os_apply_of_activate_runtime() {
         let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
         let (_tmp, config) = staged_runtime_needing_an_os_change();
-        assert!(activate_runtime("rt-needs-os", &config).is_err());
+        assert!(activate_runtime("rt-needs-os", None, &config).is_err());
         let options = crate::os_update::last_apply_options().expect("OS apply not reached");
         assert!(!options.verify_written);
     }
@@ -777,7 +808,7 @@ mod apply_options_tests {
     fn verify_written_false_reaches_the_os_apply_of_activate_runtime_streaming() {
         let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
         let (_tmp, config) = staged_runtime_needing_an_os_change();
-        assert!(activate_runtime_streaming("rt-needs-os", &config).is_err());
+        assert!(activate_runtime_streaming("rt-needs-os", None, &config).is_err());
         let options = crate::os_update::last_apply_options().expect("OS apply not reached");
         assert!(!options.verify_written);
     }
@@ -802,7 +833,7 @@ mod reboot_gate_tests {
     fn run(outcome: UpdateOutcome, policy: RebootPolicy) -> (ApplyResult, u32, bool) {
         let host = FakeHost(Cell::new(0));
         let refreshed = Cell::new(false);
-        let result = apply_update_outcome(outcome, policy, &host, || {
+        let result = apply_update_outcome(outcome, policy, None, &host, || {
             refreshed.set(true);
             Ok(vec!["refreshed".to_string()])
         })
@@ -861,13 +892,78 @@ mod reboot_gate_tests {
         }
     }
 
+    fn run_override(policy: RebootPolicy, override_reboot: Option<bool>) -> (ApplyResult, u32) {
+        let host = FakeHost(Cell::new(0));
+        let result = apply_update_outcome(
+            UpdateOutcome::RebootRequired,
+            policy,
+            override_reboot,
+            &host,
+            || Ok(vec![]),
+        )
+        .unwrap();
+        (result, host.0.get())
+    }
+
+    #[test]
+    fn override_false_under_auto_never_calls_the_host_and_says_reboot_required() {
+        let (result, reboots) = run_override(RebootPolicy::Auto, Some(false));
+        assert_eq!(reboots, 0);
+        assert!(result.reboot_required);
+        assert!(
+            result.log[0].contains("A reboot is required"),
+            "{:?}",
+            result.log
+        );
+        assert!(!result.log[0].contains("Rebooting"), "{:?}", result.log);
+    }
+
+    #[test]
+    fn override_true_under_manual_calls_the_host_once_and_says_rebooting() {
+        let (result, reboots) = run_override(RebootPolicy::Manual, Some(true));
+        assert_eq!(reboots, 1);
+        assert!(result.reboot_required);
+        assert!(result.log[0].contains("Rebooting"), "{:?}", result.log);
+    }
+
+    #[test]
+    fn override_absent_follows_the_setting() {
+        let (auto, auto_reboots) = run_override(RebootPolicy::Auto, None);
+        assert_eq!(auto_reboots, 1);
+        assert!(auto.log[0].contains("Rebooting"));
+        let (manual, manual_reboots) = run_override(RebootPolicy::Manual, None);
+        assert_eq!(manual_reboots, 0);
+        assert!(manual.log[0].contains("A reboot is required"));
+    }
+
+    #[test]
+    fn override_reaches_the_activate_path_gate() {
+        let host = FakeHost(Cell::new(0));
+        let r = request_os_reboot(
+            RebootPolicy::Auto,
+            Some(false),
+            &host,
+            "OS change required.",
+        );
+        assert!(r.reboot_required);
+        assert_eq!(host.0.get(), 0);
+        let r = request_os_reboot(
+            RebootPolicy::Manual,
+            Some(true),
+            &host,
+            "OS change required.",
+        );
+        assert!(r.reboot_required);
+        assert_eq!(host.0.get(), 1);
+    }
+
     #[test]
     fn activate_path_os_change_goes_through_the_same_gate() {
         let host = FakeHost(Cell::new(0));
-        let manual = request_os_reboot(RebootPolicy::Manual, &host, "OS change required.");
+        let manual = request_os_reboot(RebootPolicy::Manual, None, &host, "OS change required.");
         assert!(manual.reboot_required);
         assert_eq!(host.0.get(), 0);
-        let auto = request_os_reboot(RebootPolicy::Auto, &host, "OS change required.");
+        let auto = request_os_reboot(RebootPolicy::Auto, None, &host, "OS change required.");
         assert!(auto.reboot_required);
         assert_eq!(host.0.get(), 1);
     }
@@ -942,7 +1038,7 @@ mod pending_reboot_guard_tests {
         let marker = crate::os_update::pending_update_path_in(tmp.path());
         let before = std::fs::read(&marker).unwrap();
 
-        let result = activate_runtime("rt-pending", &config).unwrap();
+        let result = activate_runtime("rt-pending", None, &config).unwrap();
 
         assert!(result.reboot_required);
         assert_eq!(std::fs::read(&marker).unwrap(), before);
@@ -956,7 +1052,7 @@ mod pending_reboot_guard_tests {
         let marker = crate::os_update::pending_update_path_in(tmp.path());
         let before = std::fs::read(&marker).unwrap();
 
-        let (rx, handle) = activate_runtime_streaming("rt-pending", &config)
+        let (rx, handle) = activate_runtime_streaming("rt-pending", None, &config)
             .unwrap()
             .expect("a pending runtime must yield a reboot message");
         let msg = rx.recv().unwrap();
@@ -974,7 +1070,7 @@ mod pending_reboot_guard_tests {
         let marker = crate::os_update::pending_update_path_in(tmp.path());
         let before = std::fs::read(&marker).unwrap();
 
-        match activate_runtime("rt-other", &config) {
+        match activate_runtime("rt-other", None, &config) {
             Err(AvocadoError::RebootPending { runtime }) => assert_eq!(runtime, "rt-pending"),
             other => panic!("expected RebootPending, got {other:?}"),
         }
