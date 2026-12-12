@@ -684,22 +684,8 @@ fn main() {
 
             // Show active runtime OS release info
             if let Ok(reply) = rt_client.list().call() {
-                if let Some(active) = reply.runtimes.iter().find(|r| r.active) {
-                    let short_id = &active.id[..active.id.len().min(8)];
-                    println!(
-                        "Runtime: {} {} ({short_id})",
-                        active.runtime.name, active.runtime.version
-                    );
-                    if let Some(line) = varlink_client::pending_reboot_line(&reply.runtimes) {
-                        println!("{line}");
-                    }
-                    if let Some(ref id) = active.osBuildId {
-                        println!("Rootfs Build ID:    {id}");
-                    }
-                    if let Some(ref id) = active.initramfsBuildId {
-                        println!("Initramfs Build ID: {id}");
-                    }
-                    println!();
+                for line in varlink_client::runtime_status_lines(&reply.runtimes) {
+                    println!("{line}");
                 }
             }
 

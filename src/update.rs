@@ -885,12 +885,37 @@ pub(crate) fn acquire_update_lock(base_dir: &Path) -> Result<File, UpdateError> 
         .map_err(|e| UpdateError::StagingFailed(format!("Failed to create base dir: {e}")))?;
     let lock = File::create(base_dir.join(".update.lock"))
         .map_err(|e| UpdateError::StagingFailed(format!("Failed to open update lock: {e}")))?;
-    match lock.try_lock() {
+    match try_lock_for_this_build(&lock) {
         Ok(()) => Ok(lock),
         Err(std::fs::TryLockError::WouldBlock) => Err(UpdateError::UpdateInProgress),
         Err(std::fs::TryLockError::Error(e)) => Err(UpdateError::StagingFailed(format!(
             "Failed to lock update lock: {e}"
         ))),
+    }
+}
+
+#[cfg(not(test))]
+fn try_lock_for_this_build(lock: &File) -> Result<(), std::fs::TryLockError> {
+    lock.try_lock()
+}
+
+// devtool-debt: unit tests retry a held lock for up to 250 ms. A process
+// forked by a concurrently running test keeps the lock's open file alive until
+// it execs, so a lock dropped a moment ago can still read as held and fail a
+// test that did nothing wrong. Ceiling: a lock that really is held for longer
+// than the grace is refused as in a release build. Upgrade trigger: the tests
+// that spawn commands stop sharing a process with the lock tests, or the lock
+// moves to one that forked children do not inherit.
+#[cfg(test)]
+fn try_lock_for_this_build(lock: &File) -> Result<(), std::fs::TryLockError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match lock.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => return other,
+        }
     }
 }
 
@@ -2297,6 +2322,22 @@ mod tests {
             }
         });
         (url, seen)
+    }
+
+    /// A lock dropped a moment ago can still read as held while a process
+    /// forked by another test shares the open file, so the test build waits
+    /// briefly for it instead of failing a test that did nothing wrong.
+    #[test]
+    fn a_lock_released_while_a_caller_waits_is_taken_in_a_test_build() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let held = acquire_update_lock(tmp.path()).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+
+        assert!(acquire_update_lock(tmp.path()).is_ok());
+        releaser.join().unwrap();
     }
 
     /// The guard must live for the whole pass, not just `acquire_update_lock`.
