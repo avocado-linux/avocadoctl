@@ -10,12 +10,17 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/avocado/avocadoctl.conf";
 pub struct Config {
     /// Avocado extension configuration
     pub avocado: AvocadoConfig,
+    /// The file `load` read, or would have read had it existed, so a later
+    /// apply can re-read `reboot` from it. Not part of the file format.
+    #[serde(skip)]
+    source_path: Option<std::path::PathBuf>,
 }
 
 /// Avocado-specific configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AvocadoConfig {
     /// Extension configuration
+    #[serde(default)]
     pub ext: ExtConfig,
     /// Override for the avocado base directory (default: /var/lib/avocado)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,8 +62,28 @@ pub struct UpdateSettings {
     pub verify_written: bool,
     /// Whether the device reboots by itself after an OS update: "auto" or "manual".
     /// Default: "auto"
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_reboot")]
     pub reboot: RebootPolicy,
+}
+
+fn parse_reboot_value(value: &toml::Value) -> Option<RebootPolicy> {
+    match value.as_str() {
+        Some("auto") => Some(RebootPolicy::Auto),
+        Some("manual") => Some(RebootPolicy::Manual),
+        _ => None,
+    }
+}
+
+/// An unknown value must not fail the load: the confext that supplies this key
+/// can arrive after the daemon started, and a typo in it would otherwise keep
+/// the health check and the boot pass from running. The apply refuses it
+/// instead, through `Config::effective_reboot_policy`.
+fn lenient_reboot<'de, D>(deserializer: D) -> Result<RebootPolicy, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    Ok(parse_reboot_value(&value).unwrap_or_default())
 }
 
 impl Default for UpdateSettings {
@@ -159,22 +184,29 @@ fn default_spot_check_bytes() -> u64 {
     4096
 }
 
+impl Default for ExtConfig {
+    fn default() -> Self {
+        Self {
+            dir: "/var/lib/avocado/images".to_string(),
+            sysext_mutable: None,
+            confext_mutable: None,
+            mutable: None,
+            spot_check_bytes: default_spot_check_bytes(),
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             avocado: AvocadoConfig {
-                ext: ExtConfig {
-                    dir: "/var/lib/avocado/images".to_string(),
-                    sysext_mutable: None,
-                    confext_mutable: None,
-                    mutable: None,
-                    spot_check_bytes: default_spot_check_bytes(),
-                },
+                ext: ExtConfig::default(),
                 runtimes_dir: None,
                 socket: None,
                 update: UpdateSettings::default(),
                 gc: GcSettings::default(),
             },
+            source_path: None,
         }
     }
 }
@@ -185,8 +217,12 @@ impl Config {
         let path = config_path.as_ref();
 
         if !path.exists() {
-            // Return default config if file doesn't exist
-            return Ok(Self::default());
+            // Return default config if file doesn't exist. The path is still
+            // recorded: a confext can supply the file after this load.
+            return Ok(Self {
+                source_path: Some(path.to_path_buf()),
+                ..Self::default()
+            });
         }
 
         let content = fs::read_to_string(path).map_err(|e| ConfigError::FileRead {
@@ -194,10 +230,11 @@ impl Config {
             source: e,
         })?;
 
-        let config: Config = toml::from_str(&content).map_err(|e| ConfigError::Parse {
+        let mut config: Config = toml::from_str(&content).map_err(|e| ConfigError::Parse {
             path: path.to_path_buf(),
             source: e,
         })?;
+        config.source_path = Some(path.to_path_buf());
 
         Ok(config)
     }
@@ -227,9 +264,60 @@ impl Config {
         self.avocado.update.verify_written
     }
 
-    /// Whether the device reboots by itself after an OS update (default: auto)
+    /// The `reboot` value as it was when this configuration loaded (default:
+    /// auto). An OS apply must use `effective_reboot_policy` instead.
     pub fn reboot_policy(&self) -> RebootPolicy {
         self.avocado.update.reboot
+    }
+
+    /// The `reboot` setting as the configuration file holds it now.
+    ///
+    /// The daemon loads its configuration once, before the confext that
+    /// supplies `reboot` is merged, so the value stored at load can predate the
+    /// file's real content. Only this key is re-read: a file that is absent or
+    /// lacks the key is `auto`, as for a fresh load, and a broken other setting
+    /// does not stop an apply that does not depend on it. A value other than
+    /// `auto` or `manual` is an error here rather than at load, so a typo never
+    /// keeps the daemon, the boot pass or the health check from starting.
+    /// Without a recorded source file the stored value is returned.
+    pub fn effective_reboot_policy(&self) -> Result<RebootPolicy, ConfigError> {
+        let Some(path) = &self.source_path else {
+            return Ok(self.reboot_policy());
+        };
+        if !path.exists() {
+            return Ok(RebootPolicy::default());
+        }
+        let content = fs::read_to_string(path).map_err(|e| ConfigError::FileRead {
+            path: path.clone(),
+            source: e,
+        })?;
+        let table: toml::Value = toml::from_str(&content).map_err(|e| ConfigError::Parse {
+            path: path.clone(),
+            source: e,
+        })?;
+        match table
+            .get("avocado")
+            .and_then(|v| v.get("update"))
+            .and_then(|v| v.get("reboot"))
+        {
+            None => Ok(RebootPolicy::default()),
+            Some(value) => parse_reboot_value(value).ok_or_else(|| ConfigError::InvalidReboot {
+                path: path.clone(),
+                value: value.to_string(),
+            }),
+        }
+    }
+
+    /// The `reboot` setting for an apply that must go ahead whatever the file
+    /// says. The setting exists to prevent unexpected reboots, so a value that
+    /// cannot be read is decided as `manual` and the error is handed back for
+    /// the caller to report, instead of refusing an update that may not even
+    /// reach the reboot gate.
+    pub fn decision_reboot_policy(&self) -> (RebootPolicy, Option<ConfigError>) {
+        match self.effective_reboot_policy() {
+            Ok(policy) => (policy, None),
+            Err(e) => (RebootPolicy::Manual, Some(e)),
+        }
     }
 
     /// How update metadata expiry is handled (default: warn)
@@ -393,6 +481,12 @@ pub enum ConfigError {
 
     #[error("Invalid mutable value '{value}'. Must be one of: no, auto, yes, import, ephemeral, ephemeral-import")]
     InvalidMutableValue { value: String },
+
+    #[error("Invalid 'reboot' value {value} in '{path}'. Must be one of: auto, manual")]
+    InvalidReboot {
+        path: std::path::PathBuf,
+        value: String,
+    },
 }
 
 #[cfg(test)]
@@ -883,8 +977,57 @@ stream_os_to_partition = true
     }
 
     #[test]
-    fn reboot_policy_rejects_unknown_value_naming_key_and_choices() {
-        let err = load_update_section("reboot = \"later\"").unwrap_err();
+    fn reboot_policy_unknown_value_loads_and_the_apply_names_key_and_choices() {
+        let (_dir, config) = load_update_section_keeping_file("reboot = \"later\"");
+        assert_reboot_value_refused(&config);
+    }
+
+    #[test]
+    fn a_non_string_reboot_value_also_loads_and_is_refused_at_apply() {
+        let (_dir, config) = load_update_section_keeping_file("reboot = 5");
+        assert_reboot_value_refused(&config);
+    }
+
+    /// The file must outlive the load: the apply re-reads it.
+    fn load_update_section_keeping_file(body: &str) -> (TempDir, Config) {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("policy.toml");
+        fs::write(&path, format!("[avocado.update]\n{body}\n")).unwrap();
+        let config = Config::load_with_override(path.to_str()).unwrap();
+        (temp_dir, config)
+    }
+
+    fn load_only_update_table(body: &str) -> Result<Config, ConfigError> {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("partial.toml");
+        fs::write(&config_path, format!("[avocado.update]\n{body}\n")).unwrap();
+        Config::load(&config_path)
+    }
+
+    #[test]
+    fn partial_config_update_table_only_loads_with_defaults() {
+        let config = load_only_update_table("reboot = \"manual\"").unwrap();
+        let defaults = Config::default();
+        assert_eq!(config.reboot_policy(), RebootPolicy::Manual);
+        assert_eq!(
+            format!("{:?}", config.avocado.ext),
+            format!("{:?}", defaults.avocado.ext)
+        );
+        assert_eq!(config.avocado.ext.dir, "/var/lib/avocado/images");
+        assert_eq!(config.avocado.ext.spot_check_bytes, 4096);
+        assert_eq!(config.avocado.runtimes_dir, None);
+        assert_eq!(config.avocado.socket, None);
+        let mut expected = format!("{:?}", defaults.avocado.update);
+        expected = expected.replace("Auto", "Manual");
+        assert_eq!(format!("{:?}", config.avocado.update), expected);
+        assert_eq!(
+            format!("{:?}", config.avocado.gc),
+            format!("{:?}", defaults.avocado.gc)
+        );
+    }
+
+    fn assert_reboot_value_refused(config: &Config) {
+        let err = config.effective_reboot_policy().unwrap_err();
         let text = err.to_string();
         for needle in ["reboot", "auto", "manual"] {
             assert!(
@@ -892,6 +1035,172 @@ stream_os_to_partition = true
                 "error should contain {needle}: {text}"
             );
         }
+    }
+
+    fn write_reboot_file(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn effective_reboot_policy_follows_a_file_rewritten_after_load() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("avocadoctl.conf");
+        write_reboot_file(&path, "[avocado.update]\nreboot = \"auto\"\n");
+        let config = Config::load_with_override(path.to_str()).unwrap();
+        assert_eq!(
+            config.effective_reboot_policy().unwrap(),
+            RebootPolicy::Auto
+        );
+
+        write_reboot_file(&path, "[avocado.update]\nreboot = \"manual\"\n");
+
+        assert_eq!(
+            config.effective_reboot_policy().unwrap(),
+            RebootPolicy::Manual
+        );
+    }
+
+    #[test]
+    fn effective_reboot_policy_sees_a_file_created_after_load() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("avocadoctl.conf");
+        let config = Config::load_with_override(path.to_str()).unwrap();
+        assert_eq!(
+            config.effective_reboot_policy().unwrap(),
+            RebootPolicy::Auto
+        );
+
+        write_reboot_file(&path, "[avocado.update]\nreboot = \"manual\"\n");
+
+        assert_eq!(
+            config.effective_reboot_policy().unwrap(),
+            RebootPolicy::Manual
+        );
+    }
+
+    #[test]
+    fn effective_reboot_policy_returns_to_auto_when_the_key_or_file_goes_away() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("avocadoctl.conf");
+        write_reboot_file(&path, "[avocado.update]\nreboot = \"manual\"\n");
+        let config = Config::load_with_override(path.to_str()).unwrap();
+        assert_eq!(
+            config.effective_reboot_policy().unwrap(),
+            RebootPolicy::Manual
+        );
+
+        write_reboot_file(&path, "[avocado.update]\nstream_os_to_partition = true\n");
+        assert_eq!(
+            config.effective_reboot_policy().unwrap(),
+            RebootPolicy::Auto
+        );
+
+        write_reboot_file(&path, "[avocado.update]\nreboot = \"manual\"\n");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            config.effective_reboot_policy().unwrap(),
+            RebootPolicy::Auto
+        );
+    }
+
+    #[test]
+    fn effective_reboot_policy_refuses_an_unknown_value_written_after_load() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("avocadoctl.conf");
+        write_reboot_file(&path, "[avocado.update]\nreboot = \"manual\"\n");
+        let config = Config::load_with_override(path.to_str()).unwrap();
+
+        write_reboot_file(&path, "[avocado.update]\nreboot = \"Manual\"\n");
+
+        assert_reboot_value_refused(&config);
+    }
+
+    #[test]
+    fn effective_reboot_policy_ignores_errors_in_other_settings() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("avocadoctl.conf");
+        let config = Config::load_with_override(path.to_str()).unwrap();
+
+        write_reboot_file(
+            &path,
+            "[avocado.update]\nreboot = \"manual\"\nexpiry = \"bogus\"\n",
+        );
+
+        assert_eq!(
+            config.effective_reboot_policy().unwrap(),
+            RebootPolicy::Manual
+        );
+    }
+
+    #[test]
+    fn effective_reboot_policy_errors_on_an_unparsable_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("avocadoctl.conf");
+        let config = Config::load_with_override(path.to_str()).unwrap();
+
+        write_reboot_file(&path, "[avocado.update\nreboot = ");
+
+        assert!(matches!(
+            config.effective_reboot_policy().unwrap_err(),
+            ConfigError::Parse { .. }
+        ));
+    }
+
+    #[test]
+    fn effective_reboot_policy_without_a_source_returns_the_stored_value() {
+        let mut config = Config::default();
+        assert_eq!(
+            config.effective_reboot_policy().unwrap(),
+            RebootPolicy::Auto
+        );
+        config.avocado.update.reboot = RebootPolicy::Manual;
+        assert_eq!(
+            config.effective_reboot_policy().unwrap(),
+            RebootPolicy::Manual
+        );
+    }
+
+    #[test]
+    fn decision_reboot_policy_maps_an_unknown_value_to_manual_and_keeps_the_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("avocadoctl.conf");
+        let config = Config::load_with_override(path.to_str()).unwrap();
+        write_reboot_file(&path, "[avocado.update]\nreboot = \"later\"\n");
+
+        let (policy, error) = config.decision_reboot_policy();
+
+        assert_eq!(policy, RebootPolicy::Manual);
+        let text = error.expect("the unusable value is reported").to_string();
+        for needle in ["reboot", "auto", "manual", "later"] {
+            assert!(text.contains(needle), "{needle} missing: {text}");
+        }
+    }
+
+    #[test]
+    fn decision_reboot_policy_maps_an_unparsable_file_to_manual() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("avocadoctl.conf");
+        let config = Config::load_with_override(path.to_str()).unwrap();
+        write_reboot_file(&path, "[avocado.update\nreboot = ");
+
+        let (policy, error) = config.decision_reboot_policy();
+
+        assert_eq!(policy, RebootPolicy::Manual);
+        assert!(matches!(error, Some(ConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn decision_reboot_policy_is_the_setting_without_an_error_when_usable() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("avocadoctl.conf");
+        let config = Config::load_with_override(path.to_str()).unwrap();
+
+        let (missing, error) = config.decision_reboot_policy();
+        assert_eq!((missing, error.is_none()), (RebootPolicy::Auto, true));
+
+        write_reboot_file(&path, "[avocado.update]\nreboot = \"manual\"\n");
+        let (manual, error) = config.decision_reboot_policy();
+        assert_eq!((manual, error.is_none()), (RebootPolicy::Manual, true));
     }
 
     fn load_update_section(body: &str) -> Result<Config, ConfigError> {
