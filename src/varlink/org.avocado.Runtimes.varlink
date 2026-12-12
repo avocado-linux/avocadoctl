@@ -31,7 +31,9 @@ method List() -> (runtimes: []Runtime)
 
 # Add a runtime from a TUF repository URL (authToken: optional bearer token for protected endpoints)
 # Supports streaming: client may set more=true to receive per-message progress
-method AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string) -> (message: string, done: bool, runtime: ?Runtime,
+method AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string,
+    # true reboots after the update, false never does, absent follows the reboot setting
+    reboot: ?bool) -> (message: string, done: bool, runtime: ?Runtime,
     # true when the update needs a reboot to take effect, whichever the reboot setting is
     rebootRequired: ?bool)
 
@@ -44,7 +46,9 @@ method Remove(id: string) -> ()
 
 # Activate a staged runtime by ID (or prefix)
 # Supports streaming: client may set more=true to receive per-message progress
-method Activate(id: string) -> (message: string, done: bool, runtime: ?Runtime,
+method Activate(id: string,
+    # true reboots after the update, false never does, absent follows the reboot setting
+    reboot: ?bool) -> (message: string, done: bool, runtime: ?Runtime,
     # true when the update needs a reboot to take effect, whichever the reboot setting is
     rebootRequired: ?bool)
 

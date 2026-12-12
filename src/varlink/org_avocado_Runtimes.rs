@@ -368,6 +368,8 @@ impl varlink::VarlinkReply for Activate_Reply {}
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Activate_Args {
     pub r#id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#reboot: Option<bool>,
 }
 #[allow(dead_code)]
 pub trait Call_Activate: VarlinkCallError {
@@ -438,6 +440,8 @@ pub struct AddFromUrl_Args {
     pub r#authToken: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#artifactsUrl: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#reboot: Option<bool>,
 }
 #[allow(dead_code)]
 pub trait Call_AddFromUrl: VarlinkCallError {
@@ -585,7 +589,12 @@ pub trait Call_Remove: VarlinkCallError {
 impl Call_Remove for varlink::Call<'_> {}
 #[allow(dead_code)]
 pub trait VarlinkInterface {
-    fn activate(&self, call: &mut dyn Call_Activate, r#id: String) -> varlink::Result<()>;
+    fn activate(
+        &self,
+        call: &mut dyn Call_Activate,
+        r#id: String,
+        r#reboot: Option<bool>,
+    ) -> varlink::Result<()>;
     fn add_from_manifest(
         &self,
         call: &mut dyn Call_AddFromManifest,
@@ -597,6 +606,7 @@ pub trait VarlinkInterface {
         r#url: String,
         r#authToken: Option<String>,
         r#artifactsUrl: Option<String>,
+        r#reboot: Option<bool>,
     ) -> varlink::Result<()>;
     fn garbage_collect(&self, call: &mut dyn Call_GarbageCollect) -> varlink::Result<()>;
     fn inspect(&self, call: &mut dyn Call_Inspect, r#id: Option<String>) -> varlink::Result<()>;
@@ -635,6 +645,7 @@ pub trait VarlinkClientInterface {
     fn activate(
         &mut self,
         r#id: String,
+        r#reboot: Option<bool>,
     ) -> varlink::MethodCall<Activate_Args, Activate_Reply, Error>;
     fn add_from_manifest(
         &mut self,
@@ -645,6 +656,7 @@ pub trait VarlinkClientInterface {
         r#url: String,
         r#authToken: Option<String>,
         r#artifactsUrl: Option<String>,
+        r#reboot: Option<bool>,
     ) -> varlink::MethodCall<AddFromUrl_Args, AddFromUrl_Reply, Error>;
     fn garbage_collect(
         &mut self,
@@ -690,11 +702,12 @@ impl VarlinkClientInterface for VarlinkClient {
     fn activate(
         &mut self,
         r#id: String,
+        r#reboot: Option<bool>,
     ) -> varlink::MethodCall<Activate_Args, Activate_Reply, Error> {
         varlink::MethodCall::<Activate_Args, Activate_Reply, Error>::new(
             self.connection.clone(),
             "org.avocado.Runtimes.Activate",
-            Activate_Args { r#id },
+            Activate_Args { r#id, r#reboot },
         )
     }
     fn add_from_manifest(
@@ -712,6 +725,7 @@ impl VarlinkClientInterface for VarlinkClient {
         r#url: String,
         r#authToken: Option<String>,
         r#artifactsUrl: Option<String>,
+        r#reboot: Option<bool>,
     ) -> varlink::MethodCall<AddFromUrl_Args, AddFromUrl_Reply, Error> {
         varlink::MethodCall::<AddFromUrl_Args, AddFromUrl_Reply, Error>::new(
             self.connection.clone(),
@@ -720,6 +734,7 @@ impl VarlinkClientInterface for VarlinkClient {
                 r#url,
                 r#authToken,
                 r#artifactsUrl,
+                r#reboot,
             },
         )
     }
@@ -815,7 +830,7 @@ pub fn new(inner: Box<dyn VarlinkInterface + Send + Sync>) -> VarlinkInterfacePr
 }
 impl varlink::Interface for VarlinkInterfaceProxy {
     fn get_description(&self) -> &'static str {
-        "# Runtime lifecycle management for Avocado Linux\ninterface org.avocado.Runtimes\n\ntype RuntimeInfo (\n    name: string,\n    version: string\n)\n\ntype ManifestExtension (\n    name: string,\n    version: string,\n    imageId: ?string,\n    imageType: ?string,\n    sha256: ?string\n)\n\ntype Runtime (\n    id: string,\n    manifestVersion: int,\n    builtAt: string,\n    runtime: RuntimeInfo,\n    extensions: []ManifestExtension,\n    active: bool,\n    osBuildId: ?string,\n    initramfsBuildId: ?string,\n    pendingReboot: ?bool\n)\n\n# List all available runtimes\nmethod List() -> (runtimes: []Runtime)\n\n# Add a runtime from a TUF repository URL (authToken: optional bearer token for protected endpoints)\n# Supports streaming: client may set more=true to receive per-message progress\nmethod AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string) -> (message: string, done: bool, runtime: ?Runtime,\n    # true when the update needs a reboot to take effect, whichever the reboot setting is\n    rebootRequired: ?bool)\n\n# Add a runtime from a local manifest file\n# Supports streaming: client may set more=true to receive per-message progress\nmethod AddFromManifest(manifestPath: string) -> (message: string, done: bool, runtime: ?Runtime)\n\n# Remove a staged runtime by ID (or prefix)\nmethod Remove(id: string) -> ()\n\n# Activate a staged runtime by ID (or prefix)\n# Supports streaming: client may set more=true to receive per-message progress\nmethod Activate(id: string) -> (message: string, done: bool, runtime: ?Runtime,\n    # true when the update needs a reboot to take effect, whichever the reboot setting is\n    rebootRequired: ?bool)\n\n# Inspect a runtime's details (omit id to inspect the active runtime)\nmethod Inspect(id: ?string) -> (runtime: Runtime)\n\ntype MetadataEntry (\n    key: string,\n    value: string\n)\n\n# Set a metadata key-value pair on a runtime\nmethod MetadataSet(id: string, key: string, value: string) -> ()\n\n# Get a metadata value by key\nmethod MetadataGet(id: string, key: string) -> (value: string)\n\n# List all metadata for a runtime\nmethod MetadataList(id: string) -> (entries: []MetadataEntry)\n\n# Delete a metadata key\nmethod MetadataDelete(id: string, key: string) -> ()\n\ntype GcResult (\n    removedRuntimes: []string,\n    removedImages: []string\n)\n\n# Run garbage collection to remove old runtimes and unreferenced images\nmethod GarbageCollect() -> (result: GcResult)\n\nerror RuntimeNotFound (id: string)\nerror AmbiguousRuntimeId (id: string, candidates: []string)\nerror RemoveActiveRuntime ()\nerror StagingFailed (reason: string)\nerror UpdateFailed (reason: string)\nerror MetadataKeyNotFound (id: string, key: string)\nerror RebootPending (runtime: string)\n"
+        "# Runtime lifecycle management for Avocado Linux\ninterface org.avocado.Runtimes\n\ntype RuntimeInfo (\n    name: string,\n    version: string\n)\n\ntype ManifestExtension (\n    name: string,\n    version: string,\n    imageId: ?string,\n    imageType: ?string,\n    sha256: ?string\n)\n\ntype Runtime (\n    id: string,\n    manifestVersion: int,\n    builtAt: string,\n    runtime: RuntimeInfo,\n    extensions: []ManifestExtension,\n    active: bool,\n    osBuildId: ?string,\n    initramfsBuildId: ?string,\n    pendingReboot: ?bool\n)\n\n# List all available runtimes\nmethod List() -> (runtimes: []Runtime)\n\n# Add a runtime from a TUF repository URL (authToken: optional bearer token for protected endpoints)\n# Supports streaming: client may set more=true to receive per-message progress\nmethod AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string,\n    # true reboots after the update, false never does, absent follows the reboot setting\n    reboot: ?bool) -> (message: string, done: bool, runtime: ?Runtime,\n    # true when the update needs a reboot to take effect, whichever the reboot setting is\n    rebootRequired: ?bool)\n\n# Add a runtime from a local manifest file\n# Supports streaming: client may set more=true to receive per-message progress\nmethod AddFromManifest(manifestPath: string) -> (message: string, done: bool, runtime: ?Runtime)\n\n# Remove a staged runtime by ID (or prefix)\nmethod Remove(id: string) -> ()\n\n# Activate a staged runtime by ID (or prefix)\n# Supports streaming: client may set more=true to receive per-message progress\nmethod Activate(id: string,\n    # true reboots after the update, false never does, absent follows the reboot setting\n    reboot: ?bool) -> (message: string, done: bool, runtime: ?Runtime,\n    # true when the update needs a reboot to take effect, whichever the reboot setting is\n    rebootRequired: ?bool)\n\n# Inspect a runtime's details (omit id to inspect the active runtime)\nmethod Inspect(id: ?string) -> (runtime: Runtime)\n\ntype MetadataEntry (\n    key: string,\n    value: string\n)\n\n# Set a metadata key-value pair on a runtime\nmethod MetadataSet(id: string, key: string, value: string) -> ()\n\n# Get a metadata value by key\nmethod MetadataGet(id: string, key: string) -> (value: string)\n\n# List all metadata for a runtime\nmethod MetadataList(id: string) -> (entries: []MetadataEntry)\n\n# Delete a metadata key\nmethod MetadataDelete(id: string, key: string) -> ()\n\ntype GcResult (\n    removedRuntimes: []string,\n    removedImages: []string\n)\n\n# Run garbage collection to remove old runtimes and unreferenced images\nmethod GarbageCollect() -> (result: GcResult)\n\nerror RuntimeNotFound (id: string)\nerror AmbiguousRuntimeId (id: string, candidates: []string)\nerror RemoveActiveRuntime ()\nerror StagingFailed (reason: string)\nerror UpdateFailed (reason: string)\nerror MetadataKeyNotFound (id: string, key: string)\nerror RebootPending (runtime: string)\n"
     }
     fn get_name(&self) -> &'static str {
         "org.avocado.Runtimes"
@@ -841,7 +856,7 @@ impl varlink::Interface for VarlinkInterfaceProxy {
                         }
                     };
                     self.inner
-                        .activate(call as &mut dyn Call_Activate, args.r#id)
+                        .activate(call as &mut dyn Call_Activate, args.r#id, args.r#reboot)
                 } else {
                     call.reply_invalid_parameter("parameters".into())
                 }
@@ -879,6 +894,7 @@ impl varlink::Interface for VarlinkInterfaceProxy {
                         args.r#url,
                         args.r#authToken,
                         args.r#artifactsUrl,
+                        args.r#reboot,
                     )
                 } else {
                     call.reply_invalid_parameter("parameters".into())

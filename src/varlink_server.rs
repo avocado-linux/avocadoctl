@@ -245,13 +245,6 @@ fn reboot_required_flag(required: bool) -> Option<bool> {
     required.then_some(true)
 }
 
-/// `rebootRequired` for a streamed final reply. The stream handle carries no
-/// result, so read it from the pending-update marker an OS apply leaves behind.
-fn pending_reboot_flag(config: &Config) -> Option<bool> {
-    let base_dir = config.get_avocado_base_dir();
-    reboot_required_flag(crate::os_update::pending_reboot_runtime(Path::new(&base_dir)).is_some())
-}
-
 /// Convert a runtime entry, flagging it `pendingReboot` when its id is the one
 /// the pending-update marker waits to promote.
 fn runtime_entry_to_varlink(
@@ -324,6 +317,7 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
         r#url: String,
         r#authToken: Option<String>,
         r#artifactsUrl: Option<String>,
+        r#reboot: Option<bool>,
     ) -> varlink::Result<()> {
         if call.wants_more() {
             let config = self.config.clone();
@@ -331,16 +325,22 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                 &url,
                 authToken.as_deref(),
                 artifactsUrl.as_deref(),
+                reboot,
                 &self.config,
             ) {
-                Ok((rx, handle)) => drain_stream(
+                Ok((rx, handle, reboot_required)) => drain_stream(
                     call,
                     rx,
                     handle,
                     |c, msg| c.reply(msg, false, None, None),
                     |c| {
                         let rt = load_active_runtime_varlink(&config);
-                        c.reply(String::new(), true, rt, pending_reboot_flag(&config))
+                        c.reply(
+                            String::new(),
+                            true,
+                            rt,
+                            reboot_required_flag(reboot_required),
+                        )
                     },
                     |c, e| map_rt_error!(c, e),
                 ),
@@ -351,6 +351,7 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                 &url,
                 authToken.as_deref(),
                 artifactsUrl.as_deref(),
+                reboot,
                 &self.config,
             ) {
                 Ok(result) => {
@@ -406,18 +407,28 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
         }
     }
 
-    fn activate(&self, call: &mut dyn vl_rt::Call_Activate, r#id: String) -> varlink::Result<()> {
+    fn activate(
+        &self,
+        call: &mut dyn vl_rt::Call_Activate,
+        r#id: String,
+        r#reboot: Option<bool>,
+    ) -> varlink::Result<()> {
         if call.wants_more() {
             let config = self.config.clone();
-            match service::runtime::activate_runtime_streaming(&id, &self.config) {
-                Ok(Some((rx, handle))) => drain_stream(
+            match service::runtime::activate_runtime_streaming(&id, reboot, &self.config) {
+                Ok(Some((rx, handle, reboot_required))) => drain_stream(
                     call,
                     rx,
                     handle,
                     |c, msg| c.reply(msg, false, None, None),
                     |c| {
                         let rt = load_active_runtime_varlink(&config);
-                        c.reply(String::new(), true, rt, pending_reboot_flag(&config))
+                        c.reply(
+                            String::new(),
+                            true,
+                            rt,
+                            reboot_required_flag(reboot_required),
+                        )
                     },
                     |c, e| map_rt_error!(c, e),
                 ),
@@ -429,7 +440,7 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                 Err(e) => map_rt_error!(call, e),
             }
         } else {
-            match service::runtime::activate_runtime(&id, &self.config) {
+            match service::runtime::activate_runtime(&id, reboot, &self.config) {
                 Ok(result) => {
                     let rt = load_active_runtime_varlink(&self.config);
                     call.reply(

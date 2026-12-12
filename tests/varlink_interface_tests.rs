@@ -404,3 +404,47 @@ fn test_replies_without_reboot_members_stay_compatible() {
         serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
     assert_eq!(back.rebootRequired, Some(true));
 }
+
+/// The `reboot` override is an optional input of both apply methods.
+#[test]
+fn override_reboot_input_is_declared_optional_on_both_methods() {
+    let daemon = TestDaemon::start();
+    let desc = served_runtimes_description(&daemon);
+    for method in ["AddFromUrl", "Activate"] {
+        let start = desc
+            .find(&format!("method {method}("))
+            .unwrap_or_else(|| panic!("method {method} missing from description"));
+        let rest = &desc[start..];
+        let end = rest.find("->").expect("method has a reply");
+        assert!(
+            rest[..end].contains("reboot: ?bool"),
+            "{method} input must declare reboot: ?bool, got: {}",
+            &rest[..end]
+        );
+    }
+}
+
+/// A request without `reboot` (an older client) still parses, and the member is
+/// carried when present.
+#[test]
+fn override_reboot_input_is_additive_on_the_wire() {
+    let old_add = r#"{"url":"https://example.invalid/repo"}"#;
+    let args: vl_rt::AddFromUrl_Args = serde_json::from_str(old_add).expect("old request parses");
+    assert_eq!(args.reboot, None);
+    let old_activate = r#"{"id":"abc"}"#;
+    let args: vl_rt::Activate_Args =
+        serde_json::from_str(old_activate).expect("old request parses");
+    assert_eq!(args.reboot, None);
+
+    let args: vl_rt::Activate_Args =
+        serde_json::from_str(r#"{"id":"abc","reboot":false}"#).expect("new request parses");
+    assert_eq!(args.reboot, Some(false));
+    let json = serde_json::to_value(vl_rt::AddFromUrl_Args {
+        url: "u".into(),
+        authToken: None,
+        artifactsUrl: None,
+        reboot: None,
+    })
+    .unwrap();
+    assert!(json.get("reboot").is_none(), "absent stays absent: {json}");
+}
