@@ -1,0 +1,8 @@
+#!/bin/bash
+# Recording stand-in for `reboot`: appends one line per call to $REBOOT_LOG
+# and does nothing else, so a test can assert whether a reboot was requested.
+
+if [ -n "${REBOOT_LOG:-}" ]; then
+    echo "reboot $*" >> "$REBOOT_LOG"
+fi
+exit 0
