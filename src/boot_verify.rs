@@ -244,6 +244,47 @@ pub(crate) enum BootPass {
     Executed {
         moved: bool,
     },
+    /// An `Activated` marker written by the running boot: left untouched. Names
+    /// the update so the merge's log line says which one it left alone.
+    Deferred {
+        update_id: Option<String>,
+        applied_boot_id: String,
+    },
+}
+
+/// Whether `load` is an `Activated` marker written by the boot that is still
+/// running, so a merge must not decide it. An unreadable boot id, a marker
+/// without `applied_boot_id`, or a different boot is not deferred.
+pub(crate) fn deferred_same_boot(load: &PendingLoad, current_boot_id: Option<&str>) -> bool {
+    match (load, current_boot_id) {
+        (PendingLoad::Present(m), Some(current)) => {
+            m.phase.effective() == Phase::Activated && m.applied_boot_id.as_deref() == Some(current)
+        }
+        _ => false,
+    }
+}
+
+/// `boot_pass` for the merge path: a deferred marker is left alone.
+pub(crate) fn merge_boot_pass(
+    load: PendingLoad,
+    base_dir: &Path,
+    current_boot_id: Option<&str>,
+    identity_matches: impl FnOnce() -> bool,
+    gate: impl FnOnce() -> GateState,
+    in_initrd: bool,
+    host: &impl BootHost,
+) -> Result<BootPass, SystemdError> {
+    if let (true, PendingLoad::Present(m), Some(current)) = (
+        deferred_same_boot(&load, current_boot_id),
+        &load,
+        current_boot_id,
+    ) {
+        return Ok(BootPass::Deferred {
+            update_id: m.update_id.clone(),
+            applied_boot_id: current.to_string(),
+        });
+    }
+    boot_pass(load, base_dir, identity_matches, gate, in_initrd, host)
 }
 
 /// Load-decide-execute for one boot pass. `identity_matches` and `gate` are
@@ -964,5 +1005,117 @@ mod tests {
         );
         assert!(matches!(pass, Ok(BootPass::Executed { moved: true })));
         assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    // --- deferred_*: a merge in the boot that applied the update ---
+
+    fn applied_marker(phase: &str, boot: Option<&str>) -> PendingUpdate {
+        let mut m = marker(phase, false);
+        m.applied_boot_id = boot.map(str::to_string);
+        m
+    }
+
+    /// Writes `m` to a marker file, runs the merge-path boot pass on it as the
+    /// boot `current`, and returns the pass, the host and the file's bytes
+    /// before and after.
+    fn merge_pass(
+        m: &PendingUpdate,
+        current: Option<&str>,
+        identity_matches: bool,
+    ) -> (BootPass, FakeHost, Vec<u8>, Vec<u8>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = crate::os_update::pending_update_path_in(dir.path());
+        crate::os_update::write_pending_update_at(m, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let host = FakeHost::default();
+        let pass = merge_boot_pass(
+            crate::os_update::load_pending_update_from(&path),
+            dir.path(),
+            current,
+            || identity_matches,
+            || ON,
+            false,
+            &host,
+        )
+        .unwrap();
+        let after = std::fs::read(&path).unwrap();
+        (pass, host, before, after)
+    }
+
+    #[test]
+    fn deferred_same_boot_mismatching_identity_leaves_marker_and_slots_alone() {
+        let m = applied_marker("activated", Some("boot-1"));
+        let (pass, host, before, after) = merge_pass(&m, Some("boot-1"), false);
+        assert!(matches!(pass, BootPass::Deferred { .. }), "{pass:?}");
+        assert_eq!(before, after);
+        assert!(host.calls().is_empty(), "{:?}", host.calls());
+        assert!(host.records.borrow().is_empty());
+    }
+
+    #[test]
+    fn deferred_same_boot_matching_identity_is_not_committed_or_entered_into_trial() {
+        let m = applied_marker("activated", Some("boot-1"));
+        let (pass, host, before, after) = merge_pass(&m, Some("boot-1"), true);
+        assert!(matches!(pass, BootPass::Deferred { .. }), "{pass:?}");
+        assert_eq!(before, after);
+        assert!(host.calls().is_empty(), "{:?}", host.calls());
+    }
+
+    #[test]
+    fn deferred_a_different_recorded_boot_rolls_back_as_before() {
+        let m = applied_marker("activated", Some("boot-1"));
+        let (pass, host, _, _) = merge_pass(&m, Some("boot-2"), false);
+        assert!(
+            matches!(pass, BootPass::Executed { moved: true }),
+            "{pass:?}"
+        );
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    #[test]
+    fn deferred_a_different_recorded_boot_commits_as_before() {
+        let m = applied_marker("activated", Some("boot-1"));
+        let (pass, host, _, _) = merge_pass(&m, Some("boot-2"), true);
+        assert!(
+            matches!(pass, BootPass::Executed { moved: false }),
+            "{pass:?}"
+        );
+        assert_eq!(host.calls(), ["commit", "promote", "record", "clear"]);
+    }
+
+    #[test]
+    fn deferred_a_marker_without_the_field_is_decided_as_before() {
+        let m = applied_marker("activated", None);
+        let (pass, host, _, _) = merge_pass(&m, Some("boot-1"), false);
+        assert!(
+            matches!(pass, BootPass::Executed { moved: true }),
+            "{pass:?}"
+        );
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    #[test]
+    fn deferred_an_unreadable_boot_id_is_decided_as_before() {
+        let m = applied_marker("activated", Some("boot-1"));
+        let (pass, host, _, _) = merge_pass(&m, None, false);
+        assert!(
+            matches!(pass, BootPass::Executed { moved: true }),
+            "{pass:?}"
+        );
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    #[test]
+    fn deferred_only_an_activated_marker_is_skipped() {
+        for phase in ["writing", "trial", "rejected"] {
+            let m = applied_marker(phase, Some("boot-1"));
+            let (pass, _, _, _) = merge_pass(&m, Some("boot-1"), false);
+            assert!(!matches!(pass, BootPass::Deferred { .. }), "{phase}");
+        }
+    }
+
+    #[test]
+    fn deferred_a_missing_marker_is_not_deferred() {
+        assert!(!deferred_same_boot(&PendingLoad::Missing, Some("boot-1")));
     }
 }
