@@ -450,6 +450,11 @@ pub struct PendingUpdate {
     /// rollback restores the previous runtime only while this one is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoted_runtime_id: Option<String>,
+    /// The kernel boot ID of the boot that moved the marker to `Activated`. A
+    /// merge in that same boot leaves the marker alone: the reboot that
+    /// decides it has not happened yet. Absent on markers older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_boot_id: Option<String>,
 }
 
 // --- Public API ---
@@ -617,6 +622,7 @@ fn apply_os_update_in(
         update_id: Some(uuid::Uuid::new_v4().to_string()),
         reject_reason: None,
         promoted_runtime_id: None,
+        applied_boot_id: None,
     };
     write_pending_update(&pending, base_dir)?;
 
@@ -870,6 +876,9 @@ fn rewrite_marker_phase(
         PendingLoad::Unreadable(reason) => return Err(OsUpdateError::UpdateFailed(reason)),
     };
     pending.phase = phase;
+    if phase == Phase::Activated {
+        pending.applied_boot_id = crate::outcome::current_boot_id();
+    }
     if let Some(reason) = reject_reason {
         pending.reject_reason = Some(reason.to_string());
     }
@@ -1303,7 +1312,10 @@ fn write_pending_update(pending: &PendingUpdate, base_dir: &Path) -> Result<(), 
 /// longer parses - the next boot would find nothing to verify against and
 /// nothing to roll back to. Write a sibling temp file, then rename it over the
 /// old one, which is atomic within the directory.
-fn write_pending_update_at(pending: &PendingUpdate, path: &Path) -> Result<(), OsUpdateError> {
+pub(crate) fn write_pending_update_at(
+    pending: &PendingUpdate,
+    path: &Path,
+) -> Result<(), OsUpdateError> {
     let json = serde_json::to_string_pretty(pending).map_err(|e| {
         OsUpdateError::UpdateFailed(format!("Failed to serialize pending update: {e}"))
     })?;
@@ -4201,6 +4213,7 @@ fn apply_os_update_streaming_in<R: Read>(
         update_id: Some(uuid::Uuid::new_v4().to_string()),
         reject_reason: None,
         promoted_runtime_id: None,
+        applied_boot_id: None,
     };
     write_pending_update(&pending, base_dir)?;
 
@@ -5319,6 +5332,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             update_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
+            applied_boot_id: None,
         };
         assert!(commit_os_update(&pending, false).is_ok());
 
@@ -5357,6 +5371,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             update_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
+            applied_boot_id: None,
         };
         let path = tmp.path().join("pending.json");
         write_pending_update_at(&pending, &path).unwrap();
@@ -5404,6 +5419,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             update_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
+            applied_boot_id: None,
         };
 
         write_pending_update(&pending, tmp.path()).unwrap();
@@ -5447,6 +5463,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             update_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
+            applied_boot_id: None,
         }
     }
 
@@ -9928,6 +9945,30 @@ PRETTY_NAME="Avocado Linux 2024.1"
         write_pending_update_phase(work.path(), Phase::Writing);
         promote_before_boot_write(work.path(), &file, &mut promoted).unwrap();
         assert_eq!(marker_phase(&marker), Phase::Writing);
+    }
+
+    #[test]
+    fn deferred_apply_records_the_running_boot_in_the_activated_marker() {
+        let base = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let sys = booted_slot_a();
+        let aos_path = base.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+        let work = TempDir::new().unwrap();
+        apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            work.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        let marker = read_pending_update_from(&work.path().join(PENDING_UPDATE_FILENAME)).unwrap();
+        assert_eq!(marker.phase, Phase::Activated);
+        let boot = crate::outcome::current_boot_id();
+        assert!(boot.is_some(), "no readable boot id on this machine");
+        assert_eq!(marker.applied_boot_id, boot);
     }
 
     fn write_pending_update_phase(base: &Path, phase: Phase) {
