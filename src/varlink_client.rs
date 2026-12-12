@@ -195,15 +195,37 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
 /// Print a single log message from a streaming varlink reply.
 /// Re-colorizes `[INFO]` and `[SUCCESS]` prefixes for the caller's terminal.
 pub fn print_single_log(message: &str, output: &OutputManager) {
-    if message.is_empty() {
-        return;
+    match route_log(message, output.is_json()) {
+        LogRoute::Drop => {}
+        LogRoute::Info(rest) => output.log_info(rest),
+        LogRoute::Success(rest) => output.log_success(rest),
+        LogRoute::Stdout(text) => println!("{text}"),
+        LogRoute::Stderr(text) => eprintln!("{text}"),
     }
-    if let Some(rest) = message.strip_prefix("[INFO] ") {
-        output.log_info(rest);
+}
+
+#[derive(Debug, PartialEq)]
+enum LogRoute<'a> {
+    Drop,
+    Info(&'a str),
+    Success(&'a str),
+    Stdout(&'a str),
+    Stderr(&'a str),
+}
+
+/// Stdout carries exactly one JSON document in JSON mode, so an unprefixed
+/// streamed message (the daemon's reboot notice) goes to stderr there.
+fn route_log(message: &str, json: bool) -> LogRoute<'_> {
+    if message.is_empty() {
+        LogRoute::Drop
+    } else if let Some(rest) = message.strip_prefix("[INFO] ") {
+        LogRoute::Info(rest)
     } else if let Some(rest) = message.strip_prefix("[SUCCESS] ") {
-        output.log_success(rest);
+        LogRoute::Success(rest)
+    } else if json {
+        LogRoute::Stderr(message)
     } else {
-        println!("{message}");
+        LogRoute::Stdout(message)
     }
 }
 
@@ -388,6 +410,31 @@ pub fn pending_reboot_line(runtimes: &[vl_rt::Runtime]) -> Option<String> {
         "Reboot pending: {} {} ({short_id})",
         rt.runtime.name, rt.runtime.version
     ))
+}
+
+/// The lines `status` prints for the runtimes: the active runtime with its
+/// build ids, and the pending line.
+pub fn runtime_status_lines(runtimes: &[vl_rt::Runtime]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let active = runtimes.iter().find(|r| r.active);
+    if let Some(active) = active {
+        let short_id = &active.id[..active.id.len().min(8)];
+        lines.push(format!(
+            "Runtime: {} {} ({short_id})",
+            active.runtime.name, active.runtime.version
+        ));
+    }
+    lines.extend(pending_reboot_line(runtimes));
+    if let Some(active) = active {
+        if let Some(ref id) = active.osBuildId {
+            lines.push(format!("Rootfs Build ID:    {id}"));
+        }
+        if let Some(ref id) = active.initramfsBuildId {
+            lines.push(format!("Initramfs Build ID: {id}"));
+        }
+        lines.push(String::new());
+    }
+    lines
 }
 
 pub fn print_runtime_detail(rt: &vl_rt::Runtime, output: &OutputManager) {
@@ -626,5 +673,89 @@ mod pending_reboot_line_tests {
         let list = vec![rt("aaaaaaaa1111", None), rt("bbbbbbbb2222", None)];
         assert_eq!(pending_reboot_line(&list), None);
         assert_eq!(pending_reboot_line(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod guard_status_tests {
+    use super::*;
+
+    fn rt(id: &str, active: bool, pending: bool) -> vl_rt::Runtime {
+        vl_rt::Runtime {
+            id: id.to_string(),
+            manifestVersion: 1,
+            builtAt: "2026-01-01T00:00:00Z".to_string(),
+            runtime: vl_rt::RuntimeInfo {
+                name: "avocado".to_string(),
+                version: "2.0.0".to_string(),
+            },
+            extensions: vec![],
+            active,
+            osBuildId: None,
+            initramfsBuildId: None,
+            pendingReboot: pending.then_some(true),
+        }
+    }
+
+    #[test]
+    fn guard_status_prints_the_pending_line_with_no_active_runtime() {
+        let lines = runtime_status_lines(&[rt("bbbbbbbb2222", false, true)]);
+        assert_eq!(lines, vec!["Reboot pending: avocado 2.0.0 (bbbbbbbb)"]);
+    }
+
+    #[test]
+    fn guard_status_keeps_the_active_runtime_lines_and_pending_line() {
+        let lines = runtime_status_lines(&[
+            rt("aaaaaaaa1111", true, false),
+            rt("bbbbbbbb2222", false, true),
+        ]);
+        assert_eq!(
+            lines,
+            vec![
+                "Runtime: avocado 2.0.0 (aaaaaaaa)",
+                "Reboot pending: avocado 2.0.0 (bbbbbbbb)",
+                "",
+            ]
+        );
+    }
+
+    #[test]
+    fn guard_status_prints_nothing_without_active_or_pending() {
+        assert!(runtime_status_lines(&[rt("aaaaaaaa1111", false, false)]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod log_route_tests {
+    use super::*;
+
+    #[test]
+    fn unprefixed_message_goes_to_stderr_in_json_mode() {
+        assert_eq!(
+            route_log("A reboot is pending", true),
+            LogRoute::Stderr("A reboot is pending")
+        );
+    }
+
+    #[test]
+    fn unprefixed_message_goes_to_stdout_in_text_mode() {
+        assert_eq!(
+            route_log("A reboot is pending", false),
+            LogRoute::Stdout("A reboot is pending")
+        );
+    }
+
+    #[test]
+    fn prefixed_messages_keep_their_level_in_both_modes() {
+        for json in [true, false] {
+            assert_eq!(route_log("[INFO] a", json), LogRoute::Info("a"));
+            assert_eq!(route_log("[SUCCESS] b", json), LogRoute::Success("b"));
+        }
+    }
+
+    #[test]
+    fn empty_message_is_dropped() {
+        assert_eq!(route_log("", true), LogRoute::Drop);
+        assert_eq!(route_log("", false), LogRoute::Drop);
     }
 }

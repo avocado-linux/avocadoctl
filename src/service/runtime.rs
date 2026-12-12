@@ -17,6 +17,25 @@ type StreamHandle = (
     thread::JoinHandle<Result<(), AvocadoError>>,
 );
 
+/// A stream plus whether THIS call left a reboot pending. The stream's final
+/// reply reports it, so it cannot be read back from the pending-update marker
+/// afterwards: by then another caller's OS apply may have written one.
+pub type RebootStream = (
+    mpsc::Receiver<String>,
+    thread::JoinHandle<Result<(), AvocadoError>>,
+    bool,
+);
+
+/// The stream of a branch that went through the reboot gate.
+fn reboot_stream((rx, handle): StreamHandle) -> RebootStream {
+    (rx, handle, true)
+}
+
+/// The stream of a branch that finished without leaving a reboot pending.
+fn no_reboot_stream((rx, handle): StreamHandle) -> RebootStream {
+    (rx, handle, false)
+}
+
 /// Convert a RuntimeManifest + active flag to a RuntimeEntry.
 pub fn manifest_to_entry(manifest: &RuntimeManifest, active: bool) -> RuntimeEntry {
     RuntimeEntry {
@@ -72,6 +91,37 @@ fn message_streaming(message: &str) -> StreamHandle {
         Ok(())
     });
     (rx, handle)
+}
+
+/// The `reboot` setting for one call, read from the file as it is now. A value
+/// that cannot be used is decided as `manual` rather than refusing the call:
+/// the update may never reach the reboot gate, and a typo in the confext that
+/// would fix itself must stay deliverable through the update path. The problem
+/// goes to the journal here and is returned for the caller's own log.
+fn decided_policy(config: &Config) -> (RebootPolicy, Option<String>) {
+    let (policy, error) = config.decision_reboot_policy();
+    let warning = error.map(|e| unusable_reboot_message(&e));
+    if let Some(w) = &warning {
+        eprintln!("✗ {w}");
+    }
+    (policy, warning)
+}
+
+/// What an operator reads when the `reboot` setting could not be used. It names
+/// the key and both allowed values even for a parse error, whose own text does
+/// not. Shared with the CLI so both report the same words.
+pub(crate) fn unusable_reboot_message(error: &crate::config::ConfigError) -> String {
+    format!(
+        "{error}. The 'reboot' setting must be 'auto' or 'manual'; treating it as 'manual' for this call, so nothing reboots unless the request asks for it."
+    )
+}
+
+/// Put a call's policy warning first in its operator-visible log.
+fn with_policy_warning(mut result: ApplyResult, warning: Option<String>) -> ApplyResult {
+    if let Some(w) = warning {
+        result.log.insert(0, w);
+    }
+    result
 }
 
 /// What the daemon tells the caller once an OS apply is staged. The daemon
@@ -153,7 +203,9 @@ pub fn add_from_url_streaming(
     artifacts_url: Option<&str>,
     override_reboot: Option<bool>,
     config: &Config,
-) -> Result<StreamHandle, AvocadoError> {
+) -> Result<RebootStream, AvocadoError> {
+    // Read the setting as the file holds it now, before anything is written.
+    let (policy, _warning) = decided_policy(config);
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     // Capture the currently-active runtime BEFORE perform_update activates the new
@@ -175,23 +227,23 @@ pub fn add_from_url_streaming(
     })?;
 
     match outcome {
-        UpdateOutcome::RebootRequired => Ok(reboot_streaming(
-            config.reboot_policy(),
+        UpdateOutcome::RebootRequired => Ok(reboot_stream(reboot_streaming(
+            policy,
             override_reboot,
             "OS update applied.",
-        )),
+        ))),
         // Nothing changed, so nothing to refresh. Refreshing here would tear down
         // and re-merge every extension — including the one the caller is running
         // from — for no reason.
-        UpdateOutcome::AlreadyCurrent => Ok(message_streaming(
+        UpdateOutcome::AlreadyCurrent => Ok(no_reboot_stream(message_streaming(
             "Runtime already at target version, nothing to do.",
-        )),
+        ))),
         UpdateOutcome::Activated => {
             if config.auto_gc() {
                 let _ = garbage_collect(config);
             }
-            Ok(super::ext::refresh_extensions_streaming_with_previous(
-                config, previous, true,
+            Ok(no_reboot_stream(
+                super::ext::refresh_extensions_streaming_with_previous(config, previous, true),
             ))
         }
     }
@@ -216,6 +268,11 @@ pub fn add_from_manifest_streaming(
             reason: format!("Invalid manifest.json: {e}"),
         })?;
 
+    let lock = update::acquire_update_lock(base_path)?;
+    if refuse_other_pending_reboot(base_path, &manifest.id)? {
+        return Ok(message_streaming(&pending_manifest_message(&manifest.id)));
+    }
+
     staging::validate_manifest_images(&manifest, base_path)?;
     staging::stage_manifest(&manifest, &manifest_content, base_path, false)?;
 
@@ -229,6 +286,8 @@ pub fn add_from_manifest_streaming(
 
     let previous = RuntimeManifest::load_active(base_path);
     staging::activate_runtime(&manifest.id, base_path)?;
+    // The extension refresh can run long; the lock guards only staging and activation.
+    drop(lock);
     if config.auto_gc() {
         let _ = garbage_collect(config);
     }
@@ -244,30 +303,41 @@ pub fn activate_runtime_streaming(
     id_prefix: &str,
     override_reboot: Option<bool>,
     config: &Config,
-) -> Result<Option<StreamHandle>, AvocadoError> {
+) -> Result<Option<RebootStream>, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     let runtimes = RuntimeManifest::list_all(base_path);
 
     let (matched, is_active) = resolve_runtime_with_active(id_prefix, &runtimes)?;
+    // Nothing pending: the no-op touches nothing, so it needs no lock and
+    // stays an answer while an update holds it.
+    if is_active && crate::os_update::pending_reboot_runtime(base_path).is_none() {
+        return Ok(None);
+    }
+    let lock = update::acquire_update_lock(base_path)?;
+    // Before the active-runtime shortcut: a pending runtime is never the active
+    // one, so naming the active one while a reboot waits is another runtime's
+    // activation and is refused like any other.
+    let reapplies_pending = refuse_other_pending_reboot(base_path, &matched.id)?;
     if is_active {
         return Ok(None); // Already active, nothing to do
     }
-
-    if refuse_other_pending_reboot(base_path, &matched.id)? {
-        return Ok(Some(reboot_streaming(
-            config.reboot_policy(),
+    // Read the setting as the file holds it now, before the OS is written.
+    let (policy, _warning) = decided_policy(config);
+    if reapplies_pending {
+        return Ok(Some(reboot_stream(reboot_streaming(
+            policy,
             override_reboot,
             "OS update already applied.",
-        )));
+        ))));
     }
 
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
-        return Ok(Some(reboot_streaming(
-            config.reboot_policy(),
+        return Ok(Some(reboot_stream(reboot_streaming(
+            policy,
             override_reboot,
             "OS change required.",
-        )));
+        ))));
     }
 
     // Pre-flight: verify target runtime's images before tearing down current extensions
@@ -282,9 +352,11 @@ pub fn activate_runtime_streaming(
 
     let previous = RuntimeManifest::load_active(base_path);
     staging::activate_runtime(&matched.id, base_path)?;
-    Ok(Some(
+    // The extension refresh can run long; the lock guards only the activation.
+    drop(lock);
+    Ok(Some(no_reboot_stream(
         super::ext::refresh_extensions_streaming_with_previous(config, previous, true),
-    ))
+    )))
 }
 
 // ── Batch service functions ──────────────────────────────────────────────────
@@ -299,6 +371,8 @@ pub fn add_from_url(
     override_reboot: Option<bool>,
     config: &Config,
 ) -> Result<ApplyResult, AvocadoError> {
+    // Read the setting as the file holds it now, before anything is written.
+    let (policy, warning) = decided_policy(config);
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     // Capture the active runtime before activation so the refresh can diff old → new.
@@ -318,19 +392,14 @@ pub fn add_from_url(
         e
     })?;
 
-    apply_update_outcome(
-        outcome,
-        config.reboot_policy(),
-        override_reboot,
-        &SystemReboot,
-        || {
-            let result = super::ext::refresh_extensions_with_previous(config, previous, true);
-            if config.auto_gc() {
-                let _ = garbage_collect(config);
-            }
-            result
-        },
-    )
+    apply_update_outcome(outcome, policy, override_reboot, &SystemReboot, || {
+        let result = super::ext::refresh_extensions_with_previous(config, previous, true);
+        if config.auto_gc() {
+            let _ = garbage_collect(config);
+        }
+        result
+    })
+    .map(|result| with_policy_warning(result, warning))
 }
 
 /// Add a runtime from a local manifest file.
@@ -352,6 +421,11 @@ pub fn add_from_manifest(
             reason: format!("Invalid manifest.json: {e}"),
         })?;
 
+    let lock = update::acquire_update_lock(base_path)?;
+    if refuse_other_pending_reboot(base_path, &manifest.id)? {
+        return Ok(vec![pending_manifest_message(&manifest.id)]);
+    }
+
     staging::validate_manifest_images(&manifest, base_path)?;
     staging::stage_manifest(&manifest, &manifest_content, base_path, false)?;
 
@@ -365,6 +439,8 @@ pub fn add_from_manifest(
 
     let previous = RuntimeManifest::load_active(base_path);
     staging::activate_runtime(&manifest.id, base_path)?;
+    // The extension refresh can run long; the lock guards only staging and activation.
+    drop(lock);
     let result = super::ext::refresh_extensions_with_previous(config, previous, true);
     if config.auto_gc() {
         let _ = garbage_collect(config);
@@ -379,6 +455,11 @@ pub fn remove_runtime(id_prefix: &str, config: &Config) -> Result<(), AvocadoErr
     let runtimes = RuntimeManifest::list_all(base_path);
 
     let matched = resolve_runtime(id_prefix, &runtimes)?;
+    // An update stages its runtime directory before it records the runtime in
+    // the pending marker, so without the lock a removal can delete a runtime
+    // the update is about to depend on.
+    let _lock = update::acquire_update_lock(base_path)?;
+    refuse_pending_runtime_removal(base_path, &matched.id)?;
     staging::remove_runtime(&matched.id, base_path)?;
     Ok(())
 }
@@ -391,34 +472,48 @@ pub fn activate_runtime(
     override_reboot: Option<bool>,
     config: &Config,
 ) -> Result<ApplyResult, AvocadoError> {
+    activate_runtime_with_host(id_prefix, override_reboot, config, &SystemReboot)
+}
+
+fn activate_runtime_with_host(
+    id_prefix: &str,
+    override_reboot: Option<bool>,
+    config: &Config,
+    host: &impl RebootHost,
+) -> Result<ApplyResult, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     let runtimes = RuntimeManifest::list_all(base_path);
 
     let (matched, is_active) = resolve_runtime_with_active(id_prefix, &runtimes)?;
+    let no_op = || ApplyResult {
+        log: Vec::new(),
+        reboot_required: false,
+    };
+    // See the streaming path: no lock for a no-op with nothing pending.
+    if is_active && crate::os_update::pending_reboot_runtime(base_path).is_none() {
+        return Ok(no_op());
+    }
+    let lock = update::acquire_update_lock(base_path)?;
+    // See the streaming path: the pending check precedes the active shortcut.
+    let reapplies_pending = refuse_other_pending_reboot(base_path, &matched.id)?;
     if is_active {
         // Already active, nothing to do
-        return Ok(ApplyResult {
-            log: Vec::new(),
-            reboot_required: false,
-        });
+        return Ok(no_op());
     }
-
-    if refuse_other_pending_reboot(base_path, &matched.id)? {
-        return Ok(request_os_reboot(
-            config.reboot_policy(),
-            override_reboot,
-            &SystemReboot,
-            "OS update already applied.",
+    // Read the setting as the file holds it now, before the OS is written.
+    let (policy, warning) = decided_policy(config);
+    if reapplies_pending {
+        return Ok(with_policy_warning(
+            request_os_reboot(policy, override_reboot, host, "OS update already applied."),
+            warning,
         ));
     }
 
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
-        return Ok(request_os_reboot(
-            config.reboot_policy(),
-            override_reboot,
-            &SystemReboot,
-            "OS change required.",
+        return Ok(with_policy_warning(
+            request_os_reboot(policy, override_reboot, host, "OS change required."),
+            warning,
         ));
     }
 
@@ -434,10 +529,15 @@ pub fn activate_runtime(
 
     let previous = RuntimeManifest::load_active(base_path);
     staging::activate_runtime(&matched.id, base_path)?;
-    Ok(ApplyResult {
-        log: super::ext::refresh_extensions_with_previous(config, previous, true)?,
-        reboot_required: false,
-    })
+    // The extension refresh can run long; the lock guards only the activation.
+    drop(lock);
+    Ok(with_policy_warning(
+        ApplyResult {
+            log: super::ext::refresh_extensions_with_previous(config, previous, true)?,
+            reboot_required: false,
+        },
+        warning,
+    ))
 }
 
 /// Inspect a runtime's details by ID (or prefix).
@@ -481,6 +581,29 @@ pub(crate) fn refuse_other_pending_reboot(
         Some(_) => Ok(true),
         None => Ok(false),
     }
+}
+
+/// What an add from a manifest answers when the manifest is the runtime that
+/// already waits on a reboot: nothing is staged, the operator is told to reboot.
+fn pending_manifest_message(runtime_id: &str) -> String {
+    format!("Runtime {runtime_id} is already applied; a reboot is required to activate it.")
+}
+
+/// Refuse removing a runtime a pending reboot depends on: the pending one, which
+/// the boot pass promotes, and the previous one, which a rollback restores.
+/// Without the refusal `status` could silently show nothing pending.
+fn refuse_pending_runtime_removal(base_dir: &Path, target_id: &str) -> Result<(), AvocadoError> {
+    use crate::os_update::{load_pending_update_from, pending_update_path_in, PendingLoad, Phase};
+    if let PendingLoad::Present(p) = load_pending_update_from(&pending_update_path_in(base_dir)) {
+        if p.phase.effective() == Phase::Activated {
+            if let Some(pending) = p.runtime_id {
+                if pending == target_id || p.previous_runtime_id.as_deref() == Some(target_id) {
+                    return Err(AvocadoError::RebootPending { runtime: pending });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check if activating a runtime requires an OS change (different os_build_id,
@@ -1052,7 +1175,7 @@ mod pending_reboot_guard_tests {
         let marker = crate::os_update::pending_update_path_in(tmp.path());
         let before = std::fs::read(&marker).unwrap();
 
-        let (rx, handle) = activate_runtime_streaming("rt-pending", None, &config)
+        let (rx, handle, _) = activate_runtime_streaming("rt-pending", None, &config)
             .unwrap()
             .expect("a pending runtime must yield a reboot message");
         let msg = rx.recv().unwrap();
@@ -1077,6 +1200,119 @@ mod pending_reboot_guard_tests {
         assert_eq!(std::fs::read(&marker).unwrap(), before);
     }
 
+    /// An active runtime `rt-active`, a staged `rt-pending`, and nothing
+    /// pending yet.
+    fn base_with_an_active_runtime() -> (TempDir, Config) {
+        let (tmp, config) = staged_base(&["rt-active", "rt-pending"]);
+        staging::activate_runtime("rt-active", tmp.path()).unwrap();
+        (tmp, config)
+    }
+
+    #[test]
+    fn activating_the_active_runtime_with_nothing_pending_is_a_no_op() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+
+        let result = activate_runtime("rt-active", None, &config).unwrap();
+        assert!(!result.reboot_required);
+        assert!(result.log.is_empty());
+        assert!(activate_runtime_streaming("rt-active", None, &config)
+            .unwrap()
+            .is_none());
+        assert!(!crate::os_update::pending_update_path_in(tmp.path()).exists());
+    }
+
+    #[test]
+    fn activating_the_active_runtime_while_another_is_pending_is_refused() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        plant_activated_marker(tmp.path(), "rt-pending");
+        let marker = crate::os_update::pending_update_path_in(tmp.path());
+        let before = std::fs::read(&marker).unwrap();
+
+        match activate_runtime("rt-active", None, &config) {
+            Err(AvocadoError::RebootPending { runtime }) => assert_eq!(runtime, "rt-pending"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+        match activate_runtime_streaming("rt-active", None, &config) {
+            Err(AvocadoError::RebootPending { runtime }) => assert_eq!(runtime, "rt-pending"),
+            other => panic!("expected RebootPending, got {:?}", other.map(|_| ())),
+        }
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn a_streamed_pending_runtime_reapply_reports_a_reboot_is_required() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        plant_activated_marker(tmp.path(), "rt-pending");
+
+        let (rx, handle, reboot_required) = activate_runtime_streaming("rt-pending", None, &config)
+            .unwrap()
+            .expect("a pending runtime must yield a reboot message");
+        for _ in rx {}
+        handle.join().unwrap().unwrap();
+
+        assert!(reboot_required);
+    }
+
+    #[test]
+    fn a_streamed_extension_only_activation_reports_no_reboot() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        // A manifest version this build refuses keeps the streamed refresh from
+        // touching the host's extensions, whatever the test runs as.
+        std::fs::write(
+            tmp.path()
+                .join("runtimes")
+                .join("rt-pending")
+                .join("manifest.json"),
+            r#"{"manifest_version":999,"id":"rt-pending","runtime":{"name":"dev","version":"1"},
+                "built_at":"2026-01-01T00:00:00Z","extensions":[]}"#,
+        )
+        .unwrap();
+
+        let (rx, handle, reboot_required) = activate_runtime_streaming("rt-pending", None, &config)
+            .unwrap()
+            .expect("an inactive runtime must stream");
+        for _ in rx {}
+        let _ = handle.join();
+
+        assert!(!reboot_required);
+    }
+
+    #[test]
+    fn activating_the_active_runtime_with_nothing_pending_does_not_wait_for_the_update_lock() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        // Held for the whole test, like guard_removal_while_the_update_lock_is_held_is_refused.
+        let _held = update::acquire_update_lock(tmp.path()).unwrap();
+
+        let result = activate_runtime("rt-active", None, &config).unwrap();
+        assert!(!result.reboot_required);
+        assert!(result.log.is_empty());
+        assert!(activate_runtime_streaming("rt-active", None, &config)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn activating_the_active_runtime_while_one_is_pending_still_takes_the_update_lock_first() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        plant_activated_marker(tmp.path(), "rt-pending");
+        let _held = update::acquire_update_lock(tmp.path()).unwrap();
+
+        assert!(matches!(
+            activate_runtime("rt-active", None, &config),
+            Err(AvocadoError::UpdateFailed { .. })
+        ));
+        assert!(matches!(
+            activate_runtime_streaming("rt-active", None, &config),
+            Err(AvocadoError::UpdateFailed { .. })
+        ));
+    }
+
     #[test]
     fn pending_absent_marker_leaves_the_normal_flow() {
         let base = TempDir::new().unwrap();
@@ -1084,5 +1320,297 @@ mod pending_reboot_guard_tests {
             refuse_other_pending_reboot(base.path(), "rt-any"),
             Ok(false)
         ));
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    // The base comes from the config only while no other test has
+    // AVOCADO_BASE_DIR set, and these tests write into that base, so each
+    // holds the shared env lock.
+
+    fn plant_marker(base: &Path, runtime_id: &str, previous: Option<&str>) {
+        let previous = previous
+            .map(|p| format!(r#","previous_runtime_id":"{p}""#))
+            .unwrap_or_default();
+        let json = format!(
+            r#"{{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"activated","runtime_id":"{runtime_id}"{previous}}}"#
+        );
+        std::fs::write(crate::os_update::pending_update_path_in(base), json).unwrap();
+    }
+
+    fn staged_base(ids: &[&str]) -> (TempDir, Config) {
+        let tmp = TempDir::new().unwrap();
+        for id in ids {
+            let rt = tmp.path().join("runtimes").join(id);
+            std::fs::create_dir_all(&rt).unwrap();
+            std::fs::write(rt.join("manifest.json"), manifest_json(id)).unwrap();
+        }
+        let mut config = Config::default();
+        config.avocado.runtimes_dir = Some(tmp.path().to_string_lossy().into_owned());
+        config.avocado.update.reboot = RebootPolicy::Manual;
+        (tmp, config)
+    }
+
+    fn manifest_json(id: &str) -> String {
+        format!(
+            r#"{{"manifest_version":1,"id":"{id}","runtime":{{"name":"dev","version":"1"}},
+            "built_at":"2026-01-01T00:00:00Z","extensions":[]}}"#
+        )
+    }
+
+    fn manifest_file(dir: &Path, id: &str) -> String {
+        let path = dir.join(format!("{id}.json"));
+        std::fs::write(&path, manifest_json(id)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn guard_manifest_add_of_another_runtime_is_refused_and_not_staged() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-pending"]);
+        plant_marker(tmp.path(), "rt-pending", None);
+        let src = TempDir::new().unwrap();
+        let path = manifest_file(src.path(), "rt-new");
+
+        match add_from_manifest(&path, &config) {
+            Err(AvocadoError::RebootPending { runtime }) => assert_eq!(runtime, "rt-pending"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+        assert!(!tmp.path().join("runtimes").join("rt-new").exists());
+
+        match add_from_manifest_streaming(&path, &config) {
+            Err(AvocadoError::RebootPending { runtime }) => assert_eq!(runtime, "rt-pending"),
+            other => panic!("expected RebootPending, got {:?}", other.map(|_| ())),
+        }
+        assert!(!tmp.path().join("runtimes").join("rt-new").exists());
+    }
+
+    #[test]
+    fn guard_manifest_add_of_the_pending_runtime_changes_nothing() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-pending"]);
+        plant_marker(tmp.path(), "rt-pending", None);
+        let marker = crate::os_update::pending_update_path_in(tmp.path());
+        let before = std::fs::read(&marker).unwrap();
+        let src = TempDir::new().unwrap();
+        let path = manifest_file(src.path(), "rt-pending");
+
+        let log = add_from_manifest(&path, &config).unwrap();
+        assert!(log.iter().any(|l| l.contains("reboot")), "{log:?}");
+        assert!(!tmp.path().join("active").exists());
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+
+        let (rx, handle) = add_from_manifest_streaming(&path, &config).unwrap();
+        let msg = rx.recv().unwrap();
+        handle.join().unwrap().unwrap();
+        assert!(msg.contains("reboot"), "{msg}");
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn guard_removing_the_pending_or_previous_runtime_is_refused() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-pending", "rt-prev", "rt-free"]);
+        plant_marker(tmp.path(), "rt-pending", Some("rt-prev"));
+
+        for id in ["rt-pending", "rt-prev"] {
+            match remove_runtime(id, &config) {
+                Err(AvocadoError::RebootPending { runtime }) => assert_eq!(runtime, "rt-pending"),
+                other => panic!("expected RebootPending for {id}, got {other:?}"),
+            }
+            assert!(tmp.path().join("runtimes").join(id).exists(), "{id}");
+        }
+        remove_runtime("rt-free", &config).unwrap();
+        assert!(!tmp.path().join("runtimes").join("rt-free").exists());
+    }
+
+    #[test]
+    fn guard_activation_while_the_update_lock_is_held_is_refused() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-a"]);
+        let _held = update::acquire_update_lock(tmp.path()).unwrap();
+
+        assert!(matches!(
+            activate_runtime("rt-a", None, &config),
+            Err(AvocadoError::UpdateFailed { .. })
+        ));
+        assert!(matches!(
+            activate_runtime_streaming("rt-a", None, &config),
+            Err(AvocadoError::UpdateFailed { .. })
+        ));
+        let src = TempDir::new().unwrap();
+        let path = manifest_file(src.path(), "rt-b");
+        assert!(matches!(
+            add_from_manifest(&path, &config),
+            Err(AvocadoError::UpdateFailed { .. })
+        ));
+        assert!(matches!(
+            add_from_manifest_streaming(&path, &config),
+            Err(AvocadoError::UpdateFailed { .. })
+        ));
+        assert!(!tmp.path().join("runtimes").join("rt-b").exists());
+    }
+
+    #[test]
+    fn guard_removal_while_the_update_lock_is_held_is_refused() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-a"]);
+        // Held for the whole test: a flock outlives the closing of its file
+        // for as long as a forked child still shares the open file, and other
+        // tests spawn processes, so a removal right after a drop is not
+        // reliably unlocked.
+        let _held = update::acquire_update_lock(tmp.path()).unwrap();
+
+        assert!(matches!(
+            remove_runtime("rt-a", &config),
+            Err(AvocadoError::UpdateFailed { .. })
+        ));
+        assert!(tmp.path().join("runtimes").join("rt-a").exists());
+    }
+}
+
+#[cfg(test)]
+mod effective_reboot_policy_tests {
+    use super::*;
+    use std::cell::Cell;
+    use tempfile::TempDir;
+
+    /// Counts reboot requests; never runs a real `reboot`.
+    struct FakeHost(Cell<u32>);
+
+    impl RebootHost for FakeHost {
+        fn reboot(&self) -> std::io::Result<std::process::ExitStatus> {
+            use std::os::unix::process::ExitStatusExt;
+            self.0.set(self.0.get() + 1);
+            Ok(std::process::ExitStatus::from_raw(0))
+        }
+    }
+
+    /// A base holding a staged runtime `rt-pending` that an OS apply already
+    /// marked, and a configuration read from `conf` (written with `initial`).
+    fn pending_base_with_config_file(initial: &str) -> (TempDir, std::path::PathBuf, Config) {
+        let tmp = TempDir::new().unwrap();
+        let rt = tmp.path().join("runtimes").join("rt-pending");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::write(
+            rt.join("manifest.json"),
+            r#"{"manifest_version":1,"id":"rt-pending","runtime":{"name":"dev","version":"1"},
+            "built_at":"2026-01-01T00:00:00Z","extensions":[]}"#,
+        )
+        .unwrap();
+        let marker = r#"{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"activated","runtime_id":"rt-pending"}"#;
+        std::fs::write(crate::os_update::pending_update_path_in(tmp.path()), marker).unwrap();
+
+        let conf = tmp.path().join("avocadoctl.conf");
+        std::fs::write(&conf, initial).unwrap();
+        let mut config = Config::load_with_override(conf.to_str()).unwrap();
+        config.avocado.runtimes_dir = Some(tmp.path().to_string_lossy().into_owned());
+        (tmp, conf, config)
+    }
+
+    #[test]
+    fn a_file_rewritten_from_auto_to_manual_after_load_defers_instead_of_rebooting() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (_tmp, conf, config) =
+            pending_base_with_config_file("[avocado.update]\nreboot = \"auto\"\n");
+        std::fs::write(&conf, "[avocado.update]\nreboot = \"manual\"\n").unwrap();
+        let host = FakeHost(Cell::new(0));
+
+        let result = activate_runtime_with_host("rt-pending", None, &config, &host).unwrap();
+
+        assert!(result.reboot_required);
+        assert_eq!(host.0.get(), 0);
+        assert!(
+            result.log[0].contains("reboot when ready"),
+            "{:?}",
+            result.log
+        );
+    }
+
+    #[test]
+    fn an_unknown_reboot_value_defers_the_apply_and_reports_the_error() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, _conf, config) =
+            pending_base_with_config_file("[avocado.update]\nreboot = \"later\"\n");
+        let marker = crate::os_update::pending_update_path_in(tmp.path());
+        let before = std::fs::read(&marker).unwrap();
+        let host = FakeHost(Cell::new(0));
+
+        let result = activate_runtime_with_host("rt-pending", None, &config, &host).unwrap();
+
+        assert!(result.reboot_required);
+        assert_eq!(host.0.get(), 0, "an unusable value must never reboot");
+        let reported = result.log.join("\n");
+        for needle in ["reboot", "auto", "manual", "later"] {
+            assert!(reported.contains(needle), "{needle} missing: {reported}");
+        }
+        assert!(reported.contains("reboot when ready"), "{reported}");
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+
+        let (rx, handle, reboot_required) = activate_runtime_streaming("rt-pending", None, &config)
+            .unwrap()
+            .expect("a pending runtime must yield a reboot message");
+        let msg = rx.recv().unwrap();
+        handle.join().unwrap().unwrap();
+        assert!(reboot_required);
+        assert!(msg.contains("reboot when ready"), "{msg}");
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn the_override_still_wins_over_an_unknown_reboot_value() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (_tmp, _conf, config) =
+            pending_base_with_config_file("[avocado.update]\nreboot = \"later\"\n");
+        let host = FakeHost(Cell::new(0));
+
+        activate_runtime_with_host("rt-pending", Some(true), &config, &host).unwrap();
+        assert_eq!(host.0.get(), 1, "reboot: true reboots");
+
+        activate_runtime_with_host("rt-pending", Some(false), &config, &host).unwrap();
+        assert_eq!(host.0.get(), 1, "reboot: false defers");
+    }
+
+    #[test]
+    fn an_extension_only_activation_succeeds_under_an_unknown_reboot_value() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        for id in ["rt-active", "rt-next"] {
+            let rt = tmp.path().join("runtimes").join(id);
+            std::fs::create_dir_all(&rt).unwrap();
+            // A manifest version this build refuses keeps the streamed refresh
+            // from touching the host's extensions, whatever the test runs as.
+            let version = if id == "rt-next" { 999 } else { 1 };
+            std::fs::write(
+                rt.join("manifest.json"),
+                format!(
+                    r#"{{"manifest_version":{version},"id":"{id}","runtime":{{"name":"dev","version":"1"}},
+                    "built_at":"2026-01-01T00:00:00Z","extensions":[]}}"#
+                ),
+            )
+            .unwrap();
+        }
+        staging::activate_runtime("rt-active", tmp.path()).unwrap();
+        let conf = tmp.path().join("avocadoctl.conf");
+        std::fs::write(&conf, "[avocado.update]\nreboot = \"later\"\n").unwrap();
+        let mut config = Config::load_with_override(conf.to_str()).unwrap();
+        config.avocado.runtimes_dir = Some(tmp.path().to_string_lossy().into_owned());
+
+        let (rx, handle, reboot_required) = activate_runtime_streaming("rt-next", None, &config)
+            .expect("an unusable reboot value must not refuse an extension-only activation")
+            .expect("an inactive runtime must stream");
+        for _ in rx {}
+        let _ = handle.join();
+
+        assert!(!reboot_required);
+        assert_eq!(
+            RuntimeManifest::load_active(tmp.path()).map(|m| m.id),
+            Some("rt-next".to_string())
+        );
+        assert!(!crate::os_update::pending_update_path_in(tmp.path()).exists());
     }
 }
