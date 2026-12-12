@@ -1,8 +1,10 @@
 use crate::config::Config;
+use crate::config::RebootPolicy;
 use crate::gc;
 use crate::manifest::{RuntimeManifest, IMAGES_DIR_NAME};
+use crate::reboot::{self, RebootHost, SystemReboot};
 use crate::service::error::AvocadoError;
-use crate::service::types::{RuntimeEntry, RuntimeExtensionInfo};
+use crate::service::types::{ApplyResult, RuntimeEntry, RuntimeExtensionInfo};
 use crate::update::UpdateOutcome;
 use crate::{staging, update};
 use std::path::Path;
@@ -72,13 +74,59 @@ fn message_streaming(message: &str) -> StreamHandle {
     (rx, handle)
 }
 
-/// A streaming handle that sends one message, triggers a reboot, and completes.
-fn reboot_streaming(message: &str) -> StreamHandle {
-    let msg = message.to_string();
+/// What the daemon tells the caller once an OS apply is staged. The daemon
+/// never prompts, so the gate's decision follows the policy alone.
+fn reboot_message(policy: RebootPolicy, applied: &str) -> String {
+    match policy {
+        RebootPolicy::Auto => format!("{applied} Rebooting to activate new OS..."),
+        RebootPolicy::Manual => {
+            format!("{applied} A reboot is required to activate the new OS; reboot when ready.")
+        }
+    }
+}
+
+/// Send the reboot decision for a staged OS apply through the gate. The daemon
+/// is never interactive and has no override, so `auto` reboots and `manual`
+/// leaves the device running.
+fn request_os_reboot(policy: RebootPolicy, host: &impl RebootHost, applied: &str) -> ApplyResult {
+    reboot::finish_os_apply(policy, None, false, || false, host);
+    ApplyResult {
+        log: vec![reboot_message(policy, applied)],
+        reboot_required: true,
+    }
+}
+
+/// Turn the outcome of a TUF update into the batch result. `on_activated`
+/// runs the extension refresh, which only an activated runtime needs.
+fn apply_update_outcome(
+    outcome: UpdateOutcome,
+    policy: RebootPolicy,
+    host: &impl RebootHost,
+    on_activated: impl FnOnce() -> Result<Vec<String>, AvocadoError>,
+) -> Result<ApplyResult, AvocadoError> {
+    match outcome {
+        UpdateOutcome::RebootRequired => Ok(request_os_reboot(policy, host, "OS update applied.")),
+        // Nothing changed, so nothing to refresh. See the streaming path.
+        UpdateOutcome::AlreadyCurrent => Ok(ApplyResult {
+            log: vec!["Runtime already at target version, nothing to do.".to_string()],
+            reboot_required: false,
+        }),
+        UpdateOutcome::Activated => Ok(ApplyResult {
+            log: on_activated()?,
+            reboot_required: false,
+        }),
+    }
+}
+
+/// A streaming handle that sends one message, then hands the reboot decision
+/// to the gate, and completes. The message goes first so the caller sees it
+/// before an `auto` reboot takes the daemon down.
+fn reboot_streaming(policy: RebootPolicy, applied: &str) -> StreamHandle {
+    let msg = reboot_message(policy, applied);
     let (tx, rx) = mpsc::sync_channel(4);
     let handle = thread::spawn(move || {
         let _ = tx.send(msg);
-        let _ = std::process::Command::new("reboot").status();
+        reboot::finish_os_apply(policy, None, false, || false, &SystemReboot);
         Ok(())
     });
     (rx, handle)
@@ -114,7 +162,8 @@ pub fn add_from_url_streaming(
 
     match outcome {
         UpdateOutcome::RebootRequired => Ok(reboot_streaming(
-            "OS update applied. Rebooting to activate new OS...",
+            config.reboot_policy(),
+            "OS update applied.",
         )),
         // Nothing changed, so nothing to refresh. Refreshing here would tear down
         // and re-merge every extension — including the one the caller is running
@@ -189,9 +238,17 @@ pub fn activate_runtime_streaming(
         return Ok(None); // Already active, nothing to do
     }
 
+    if refuse_other_pending_reboot(base_path, &matched.id)? {
+        return Ok(Some(reboot_streaming(
+            config.reboot_policy(),
+            "OS update already applied.",
+        )));
+    }
+
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         return Ok(Some(reboot_streaming(
-            "OS change required. Rebooting to activate new OS...",
+            config.reboot_policy(),
+            "OS change required.",
         )));
     }
 
@@ -215,13 +272,14 @@ pub fn activate_runtime_streaming(
 // ── Batch service functions ──────────────────────────────────────────────────
 
 /// Add a runtime from a TUF repository URL.
-/// Returns log messages from the refresh operation.
+/// Returns log messages from the refresh operation and whether a reboot is
+/// still needed to finish the update.
 pub fn add_from_url(
     url: &str,
     auth_token: Option<&str>,
     artifacts_url: Option<&str>,
     config: &Config,
-) -> Result<Vec<String>, AvocadoError> {
+) -> Result<ApplyResult, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     // Capture the active runtime before activation so the refresh can diff old → new.
@@ -241,26 +299,13 @@ pub fn add_from_url(
         e
     })?;
 
-    match outcome {
-        UpdateOutcome::RebootRequired => {
-            println!("  OS update applied. Rebooting to activate new OS...");
-            let _ = std::process::Command::new("reboot").status();
-            Ok(vec![
-                "OS update applied. Rebooting to activate new OS.".to_string()
-            ])
+    apply_update_outcome(outcome, config.reboot_policy(), &SystemReboot, || {
+        let result = super::ext::refresh_extensions_with_previous(config, previous, true);
+        if config.auto_gc() {
+            let _ = garbage_collect(config);
         }
-        // Nothing changed, so nothing to refresh. See the streaming path above.
-        UpdateOutcome::AlreadyCurrent => Ok(vec![
-            "Runtime already at target version, nothing to do.".to_string(),
-        ]),
-        UpdateOutcome::Activated => {
-            let result = super::ext::refresh_extensions_with_previous(config, previous, true);
-            if config.auto_gc() {
-                let _ = garbage_collect(config);
-            }
-            result
-        }
-    }
+        result
+    })
 }
 
 /// Add a runtime from a local manifest file.
@@ -314,25 +359,36 @@ pub fn remove_runtime(id_prefix: &str, config: &Config) -> Result<(), AvocadoErr
 }
 
 /// Activate a staged runtime by ID (or prefix).
-/// Activate a staged runtime by ID (or prefix).
-/// If the runtime requires a different OS, applies the OS update and reboots.
-/// Returns log messages from the refresh operation.
-pub fn activate_runtime(id_prefix: &str, config: &Config) -> Result<Vec<String>, AvocadoError> {
+/// If the runtime requires a different OS, applies the OS update and asks the
+/// reboot gate what to do. Returns log messages and whether a reboot is needed.
+pub fn activate_runtime(id_prefix: &str, config: &Config) -> Result<ApplyResult, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     let runtimes = RuntimeManifest::list_all(base_path);
 
     let (matched, is_active) = resolve_runtime_with_active(id_prefix, &runtimes)?;
     if is_active {
-        return Ok(Vec::new()); // Already active, nothing to do
+        // Already active, nothing to do
+        return Ok(ApplyResult {
+            log: Vec::new(),
+            reboot_required: false,
+        });
+    }
+
+    if refuse_other_pending_reboot(base_path, &matched.id)? {
+        return Ok(request_os_reboot(
+            config.reboot_policy(),
+            &SystemReboot,
+            "OS update already applied.",
+        ));
     }
 
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
-        println!("  OS change required. Rebooting to activate new OS...");
-        let _ = std::process::Command::new("reboot").status();
-        return Ok(vec![
-            "OS change required. Rebooting to activate new OS.".to_string()
-        ]);
+        return Ok(request_os_reboot(
+            config.reboot_policy(),
+            &SystemReboot,
+            "OS change required.",
+        ));
     }
 
     // Pre-flight: verify target runtime's images before tearing down current extensions
@@ -347,7 +403,10 @@ pub fn activate_runtime(id_prefix: &str, config: &Config) -> Result<Vec<String>,
 
     let previous = RuntimeManifest::load_active(base_path);
     staging::activate_runtime(&matched.id, base_path)?;
-    super::ext::refresh_extensions_with_previous(config, previous, true)
+    Ok(ApplyResult {
+        log: super::ext::refresh_extensions_with_previous(config, previous, true)?,
+        reboot_required: false,
+    })
 }
 
 /// Inspect a runtime's details by ID (or prefix).
@@ -371,6 +430,26 @@ pub fn inspect_runtime(
             })?,
     };
     Ok(manifest_to_entry(matched, is_active))
+}
+
+/// Gate activation on an earlier OS update that waits on a reboot. Returns
+/// `Ok(true)` when the target IS the pending runtime: its OS is already
+/// applied, so the caller applies nothing and answers with the reboot gate.
+/// Returns `Ok(false)` when no reboot is pending, and refuses with
+/// `RebootPending` when the pending runtime is a different one. That covers a
+/// staged runtime needing no OS change, which the OS apply's own pending-update
+/// check never sees. Shared by the daemon paths and the CLI.
+pub(crate) fn refuse_other_pending_reboot(
+    base_dir: &Path,
+    target_id: &str,
+) -> Result<bool, AvocadoError> {
+    match crate::os_update::pending_reboot_runtime(base_dir) {
+        Some(pending) if pending != target_id => {
+            Err(AvocadoError::RebootPending { runtime: pending })
+        }
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
 }
 
 /// Check if activating a runtime requires an OS change (different os_build_id,
@@ -445,8 +524,15 @@ fn runtime_requires_os_change(
         Some(os_bundle),
         apply_options,
     )
-    .map_err(|e| AvocadoError::StagingFailed {
-        reason: format!("OS update failed: {e}"),
+    .map_err(|e| match e {
+        crate::os_update::OsUpdateError::RebootPending { runtime_id } => {
+            AvocadoError::RebootPending {
+                runtime: runtime_id.unwrap_or_default(),
+            }
+        }
+        other => AvocadoError::StagingFailed {
+            reason: format!("OS update failed: {other}"),
+        },
     })?;
 
     // Mark the runtime as pending — it will be promoted to active on next boot
@@ -694,5 +780,213 @@ mod apply_options_tests {
         assert!(activate_runtime_streaming("rt-needs-os", &config).is_err());
         let options = crate::os_update::last_apply_options().expect("OS apply not reached");
         assert!(!options.verify_written);
+    }
+}
+
+#[cfg(test)]
+mod reboot_gate_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// Counts reboot requests; never runs a real `reboot`.
+    struct FakeHost(Cell<u32>);
+
+    impl RebootHost for FakeHost {
+        fn reboot(&self) -> std::io::Result<std::process::ExitStatus> {
+            use std::os::unix::process::ExitStatusExt;
+            self.0.set(self.0.get() + 1);
+            Ok(std::process::ExitStatus::from_raw(0))
+        }
+    }
+
+    fn run(outcome: UpdateOutcome, policy: RebootPolicy) -> (ApplyResult, u32, bool) {
+        let host = FakeHost(Cell::new(0));
+        let refreshed = Cell::new(false);
+        let result = apply_update_outcome(outcome, policy, &host, || {
+            refreshed.set(true);
+            Ok(vec!["refreshed".to_string()])
+        })
+        .unwrap();
+        (result, host.0.get(), refreshed.get())
+    }
+
+    #[test]
+    fn reboot_required_under_auto_requests_the_reboot() {
+        let (result, reboots, refreshed) = run(UpdateOutcome::RebootRequired, RebootPolicy::Auto);
+        assert!(result.reboot_required);
+        assert_eq!(reboots, 1);
+        assert!(!refreshed);
+        assert_eq!(
+            result.log,
+            vec!["OS update applied. Rebooting to activate new OS...".to_string()]
+        );
+    }
+
+    #[test]
+    fn reboot_required_under_manual_leaves_the_device_running_and_says_so() {
+        let (result, reboots, refreshed) = run(UpdateOutcome::RebootRequired, RebootPolicy::Manual);
+        assert!(result.reboot_required);
+        assert_eq!(reboots, 0);
+        assert!(!refreshed);
+        assert_eq!(result.log.len(), 1);
+        assert!(
+            result.log[0].contains("A reboot is required"),
+            "{:?}",
+            result.log
+        );
+    }
+
+    #[test]
+    fn activated_refreshes_and_never_touches_the_host() {
+        for policy in [RebootPolicy::Auto, RebootPolicy::Manual] {
+            let (result, reboots, refreshed) = run(UpdateOutcome::Activated, policy);
+            assert!(!result.reboot_required);
+            assert_eq!(reboots, 0);
+            assert!(refreshed);
+            assert_eq!(result.log, vec!["refreshed".to_string()]);
+        }
+    }
+
+    #[test]
+    fn already_current_does_not_refresh_or_touch_the_host() {
+        for policy in [RebootPolicy::Auto, RebootPolicy::Manual] {
+            let (result, reboots, refreshed) = run(UpdateOutcome::AlreadyCurrent, policy);
+            assert!(!result.reboot_required);
+            assert_eq!(reboots, 0);
+            assert!(!refreshed);
+            assert_eq!(
+                result.log,
+                vec!["Runtime already at target version, nothing to do.".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn activate_path_os_change_goes_through_the_same_gate() {
+        let host = FakeHost(Cell::new(0));
+        let manual = request_os_reboot(RebootPolicy::Manual, &host, "OS change required.");
+        assert!(manual.reboot_required);
+        assert_eq!(host.0.get(), 0);
+        let auto = request_os_reboot(RebootPolicy::Auto, &host, "OS change required.");
+        assert!(auto.reboot_required);
+        assert_eq!(host.0.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod pending_reboot_guard_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn plant_activated_marker(base: &Path, runtime_id: &str) {
+        let json = format!(
+            r#"{{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"activated","runtime_id":"{runtime_id}"}}"#
+        );
+        std::fs::write(crate::os_update::pending_update_path_in(base), json).unwrap();
+    }
+
+    #[test]
+    fn another_runtime_is_refused_with_the_typed_error_naming_the_pending_one() {
+        let base = TempDir::new().unwrap();
+        plant_activated_marker(base.path(), "rt-pending");
+        match refuse_other_pending_reboot(base.path(), "rt-other") {
+            Err(AvocadoError::RebootPending { runtime }) => assert_eq!(runtime, "rt-pending"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_pending_runtime_itself_is_reported_as_pending() {
+        let base = TempDir::new().unwrap();
+        plant_activated_marker(base.path(), "rt-pending");
+        assert!(matches!(
+            refuse_other_pending_reboot(base.path(), "rt-pending"),
+            Ok(true)
+        ));
+    }
+
+    #[test]
+    fn no_marker_means_no_refusal() {
+        let base = TempDir::new().unwrap();
+        assert!(matches!(
+            refuse_other_pending_reboot(base.path(), "rt-any"),
+            Ok(false)
+        ));
+    }
+
+    fn staged_base(ids: &[&str]) -> (TempDir, Config) {
+        let tmp = TempDir::new().unwrap();
+        for id in ids {
+            let rt = tmp.path().join("runtimes").join(id);
+            std::fs::create_dir_all(&rt).unwrap();
+            std::fs::write(
+                rt.join("manifest.json"),
+                format!(
+                    r#"{{"manifest_version":1,"id":"{id}","runtime":{{"name":"dev","version":"1"}},
+                    "built_at":"2026-01-01T00:00:00Z","extensions":[]}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let mut config = Config::default();
+        config.avocado.runtimes_dir = Some(tmp.path().to_string_lossy().into_owned());
+        config.avocado.update.reboot = RebootPolicy::Manual;
+        (tmp, config)
+    }
+
+    #[test]
+    fn pending_runtime_activation_requires_reboot_and_writes_nothing() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-pending"]);
+        plant_activated_marker(tmp.path(), "rt-pending");
+        let marker = crate::os_update::pending_update_path_in(tmp.path());
+        let before = std::fs::read(&marker).unwrap();
+
+        let result = activate_runtime("rt-pending", &config).unwrap();
+
+        assert!(result.reboot_required);
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn pending_runtime_streaming_activation_requires_reboot_and_writes_nothing() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-pending"]);
+        plant_activated_marker(tmp.path(), "rt-pending");
+        let marker = crate::os_update::pending_update_path_in(tmp.path());
+        let before = std::fs::read(&marker).unwrap();
+
+        let (rx, handle) = activate_runtime_streaming("rt-pending", &config)
+            .unwrap()
+            .expect("a pending runtime must yield a reboot message");
+        let msg = rx.recv().unwrap();
+        handle.join().unwrap().unwrap();
+
+        assert!(msg.contains("reboot"), "{msg}");
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn pending_other_runtime_activation_is_refused() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&["rt-pending", "rt-other"]);
+        plant_activated_marker(tmp.path(), "rt-pending");
+        let marker = crate::os_update::pending_update_path_in(tmp.path());
+        let before = std::fs::read(&marker).unwrap();
+
+        match activate_runtime("rt-other", &config) {
+            Err(AvocadoError::RebootPending { runtime }) => assert_eq!(runtime, "rt-pending"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn pending_absent_marker_leaves_the_normal_flow() {
+        let base = TempDir::new().unwrap();
+        assert!(matches!(
+            refuse_other_pending_reboot(base.path(), "rt-any"),
+            Ok(false)
+        ));
     }
 }

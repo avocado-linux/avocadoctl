@@ -229,6 +229,7 @@ macro_rules! map_rt_error {
             AvocadoError::RemoveActiveRuntime => $call.reply_remove_active_runtime(),
             AvocadoError::StagingFailed { reason } => $call.reply_staging_failed(reason),
             AvocadoError::UpdateFailed { reason } => $call.reply_update_failed(reason),
+            AvocadoError::RebootPending { runtime } => $call.reply_reboot_pending(runtime),
             AvocadoError::MetadataKeyNotFound { id, key } => {
                 $call.reply_metadata_key_not_found(id, key)
             }
@@ -237,7 +238,27 @@ macro_rules! map_rt_error {
     }};
 }
 
-fn runtime_entry_to_varlink(entry: crate::service::types::RuntimeEntry) -> vl_rt::Runtime {
+/// The `rebootRequired` reply field: `Some(true)` when a reboot is needed to
+/// finish the update, otherwise `None` so a reply never claims "false" for an
+/// update that applied nothing.
+fn reboot_required_flag(required: bool) -> Option<bool> {
+    required.then_some(true)
+}
+
+/// `rebootRequired` for a streamed final reply. The stream handle carries no
+/// result, so read it from the pending-update marker an OS apply leaves behind.
+fn pending_reboot_flag(config: &Config) -> Option<bool> {
+    let base_dir = config.get_avocado_base_dir();
+    reboot_required_flag(crate::os_update::pending_reboot_runtime(Path::new(&base_dir)).is_some())
+}
+
+/// Convert a runtime entry, flagging it `pendingReboot` when its id is the one
+/// the pending-update marker waits to promote.
+fn runtime_entry_to_varlink(
+    entry: crate::service::types::RuntimeEntry,
+    pending: Option<&str>,
+) -> vl_rt::Runtime {
+    let pending_reboot = (pending == Some(entry.id.as_str())).then_some(true);
     vl_rt::Runtime {
         r#id: entry.id,
         r#manifestVersion: entry.manifest_version as i64,
@@ -260,7 +281,21 @@ fn runtime_entry_to_varlink(entry: crate::service::types::RuntimeEntry) -> vl_rt
         r#active: entry.active,
         r#osBuildId: entry.os_build_id,
         r#initramfsBuildId: entry.initramfs_build_id,
+        r#pendingReboot: pending_reboot,
     }
+}
+
+/// Convert a runtime listing, reading the marker on this call so a pending
+/// reboot never outlives the marker and survives a daemon restart.
+fn runtimes_to_varlink(
+    entries: Vec<crate::service::types::RuntimeEntry>,
+    base_dir: &Path,
+) -> Vec<vl_rt::Runtime> {
+    let pending = crate::os_update::pending_reboot_runtime(base_dir);
+    entries
+        .into_iter()
+        .map(|e| runtime_entry_to_varlink(e, pending.as_deref()))
+        .collect()
 }
 
 /// Load the active runtime and convert it to a varlink Runtime type.
@@ -269,16 +304,15 @@ fn load_active_runtime_varlink(config: &Config) -> Option<vl_rt::Runtime> {
     let base_path = Path::new(&base_dir);
     let manifest = RuntimeManifest::load_active(base_path)?;
     let entry = service::runtime::manifest_to_entry(&manifest, true);
-    Some(runtime_entry_to_varlink(entry))
+    Some(runtime_entry_to_varlink(entry, None))
 }
 
 impl vl_rt::VarlinkInterface for RuntimesHandler {
     fn list(&self, call: &mut dyn vl_rt::Call_List) -> varlink::Result<()> {
         match service::runtime::list_runtimes(&self.config) {
             Ok(runtimes) => {
-                let vl: Vec<vl_rt::Runtime> =
-                    runtimes.into_iter().map(runtime_entry_to_varlink).collect();
-                call.reply(vl)
+                let base_dir = self.config.get_avocado_base_dir();
+                call.reply(runtimes_to_varlink(runtimes, Path::new(&base_dir)))
             }
             Err(e) => map_rt_error!(call, e),
         }
@@ -303,10 +337,10 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                     call,
                     rx,
                     handle,
-                    |c, msg| c.reply(msg, false, None),
+                    |c, msg| c.reply(msg, false, None, None),
                     |c| {
                         let rt = load_active_runtime_varlink(&config);
-                        c.reply(String::new(), true, rt)
+                        c.reply(String::new(), true, rt, pending_reboot_flag(&config))
                     },
                     |c, e| map_rt_error!(c, e),
                 ),
@@ -319,9 +353,14 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                 artifactsUrl.as_deref(),
                 &self.config,
             ) {
-                Ok(log) => {
+                Ok(result) => {
                     let rt = load_active_runtime_varlink(&self.config);
-                    call.reply(log.join("\n"), true, rt)
+                    call.reply(
+                        result.log.join("\n"),
+                        true,
+                        rt,
+                        reboot_required_flag(result.reboot_required),
+                    )
                 }
                 Err(e) => map_rt_error!(call, e),
             }
@@ -375,25 +414,30 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                     call,
                     rx,
                     handle,
-                    |c, msg| c.reply(msg, false, None),
+                    |c, msg| c.reply(msg, false, None, None),
                     |c| {
                         let rt = load_active_runtime_varlink(&config);
-                        c.reply(String::new(), true, rt)
+                        c.reply(String::new(), true, rt, pending_reboot_flag(&config))
                     },
                     |c, e| map_rt_error!(c, e),
                 ),
                 Ok(None) => {
                     // Already active, return current runtime info
                     let rt = load_active_runtime_varlink(&self.config);
-                    call.reply(String::new(), true, rt)
+                    call.reply(String::new(), true, rt, None)
                 }
                 Err(e) => map_rt_error!(call, e),
             }
         } else {
             match service::runtime::activate_runtime(&id, &self.config) {
-                Ok(log) => {
+                Ok(result) => {
                     let rt = load_active_runtime_varlink(&self.config);
-                    call.reply(log.join("\n"), true, rt)
+                    call.reply(
+                        result.log.join("\n"),
+                        true,
+                        rt,
+                        reboot_required_flag(result.reboot_required),
+                    )
                 }
                 Err(e) => map_rt_error!(call, e),
             }
@@ -406,7 +450,11 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
         r#id: Option<String>,
     ) -> varlink::Result<()> {
         match service::runtime::inspect_runtime(id.as_deref(), &self.config) {
-            Ok(entry) => call.reply(runtime_entry_to_varlink(entry)),
+            Ok(entry) => {
+                let base_dir = self.config.get_avocado_base_dir();
+                let pending = crate::os_update::pending_reboot_runtime(Path::new(&base_dir));
+                call.reply(runtime_entry_to_varlink(entry, pending.as_deref()))
+            }
             Err(e) => map_rt_error!(call, e),
         }
     }
@@ -592,4 +640,104 @@ pub fn run_server(address: &str, config: Config) -> varlink::Result<()> {
     };
 
     varlink::listen(service, address, &listen_config)
+}
+
+#[cfg(test)]
+mod reboot_reply_tests {
+    use super::*;
+
+    #[test]
+    fn a_reboot_required_result_sets_the_flag() {
+        assert_eq!(reboot_required_flag(true), Some(true));
+    }
+
+    #[test]
+    fn a_result_that_needs_no_reboot_leaves_the_flag_unset_never_false() {
+        assert_eq!(reboot_required_flag(false), None);
+    }
+}
+
+#[cfg(test)]
+mod pending_reboot_flag_tests {
+    use super::*;
+    use crate::service::types::RuntimeEntry;
+    use tempfile::TempDir;
+
+    fn entry(id: &str) -> RuntimeEntry {
+        RuntimeEntry {
+            id: id.to_string(),
+            manifest_version: 1,
+            built_at: "2026-01-01T00:00:00Z".to_string(),
+            name: "rt".to_string(),
+            version: "1.0.0".to_string(),
+            extensions: vec![],
+            active: false,
+            os_build_id: None,
+            initramfs_build_id: None,
+        }
+    }
+
+    fn write_marker(base: &Path, phase: &str, runtime_id: &str) {
+        std::fs::write(
+            base.join("pending-update.json"),
+            format!(
+                r#"{{"os_build_id":"x","verify":null,"rollback":null,"previous_slot":"a","phase":"{phase}","runtime_id":"{runtime_id}"}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn flagged(list: &[vl_rt::Runtime]) -> Vec<String> {
+        list.iter()
+            .filter(|r| r.pendingReboot == Some(true))
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn pending_reboot_flags_exactly_the_runtime_in_an_activated_marker() {
+        let base = TempDir::new().unwrap();
+        write_marker(base.path(), "activated", "rt-b");
+        let list = runtimes_to_varlink(
+            vec![entry("rt-a"), entry("rt-b"), entry("rt-c")],
+            base.path(),
+        );
+        assert_eq!(flagged(&list), vec!["rt-b".to_string()]);
+        assert!(list
+            .iter()
+            .filter(|r| r.id != "rt-b")
+            .all(|r| r.pendingReboot.is_none()));
+    }
+
+    #[test]
+    fn pending_reboot_flags_none_without_a_marker() {
+        let base = TempDir::new().unwrap();
+        let list = runtimes_to_varlink(vec![entry("rt-a"), entry("rt-b")], base.path());
+        assert!(flagged(&list).is_empty());
+        assert!(list.iter().all(|r| r.pendingReboot.is_none()));
+    }
+
+    #[test]
+    fn pending_reboot_flags_none_for_a_marker_that_is_not_activated() {
+        let base = TempDir::new().unwrap();
+        write_marker(base.path(), "trial", "rt-a");
+        let list = runtimes_to_varlink(vec![entry("rt-a")], base.path());
+        assert!(flagged(&list).is_empty());
+    }
+
+    #[test]
+    fn pending_reboot_follows_a_rewritten_marker_on_the_next_call() {
+        let base = TempDir::new().unwrap();
+        let entries = || vec![entry("rt-a"), entry("rt-b")];
+        write_marker(base.path(), "activated", "rt-a");
+        assert_eq!(
+            flagged(&runtimes_to_varlink(entries(), base.path())),
+            vec!["rt-a".to_string()]
+        );
+        write_marker(base.path(), "activated", "rt-b");
+        assert_eq!(
+            flagged(&runtimes_to_varlink(entries(), base.path())),
+            vec!["rt-b".to_string()]
+        );
+    }
 }

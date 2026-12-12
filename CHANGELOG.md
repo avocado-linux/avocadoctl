@@ -12,6 +12,27 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ### Added
 
+- **Reboot policy for OS updates.** The new `reboot` setting under
+  `[avocado.update]` takes `auto` or `manual` and defaults to `auto`, which
+  keeps today's behavior (`reboot = "auto"`). With `reboot = "manual"`,
+  `avocadoctl` applies the OS update and leaves the reboot to the operator: the
+  device keeps running, and `avocadoctl status` prints
+  `Reboot pending: <name> <version> (<short id>)`. `avocadoctl runtime add` and
+  `avocadoctl runtime activate` take `--reboot` and `--no-reboot` (mutually
+  exclusive) to override the setting for one command. With neither flag, when
+  stdin and stdout are both terminals, the command asks `Reboot now? [y/N]`
+  (an empty answer means no). The prompt also appears under `auto`, not only
+  under `manual`. Without a terminal the setting decides and stdin is never
+  read; the daemon never prompts. While a reboot is pending, re-applying the
+  pending runtime is a no-op, and adding a runtime from a TUF URL or
+  activating any other runtime is refused. The runtime list marks the pending
+  entry. In the varlink Runtimes
+  interface, `AddFromUrl` and `Activate` replies gain `rebootRequired`,
+  `Runtime` gains `pendingReboot`, and the new typed error
+  `RebootPending (runtime: string)` carries the pending runtime. Every new
+  field is optional, so older clients keep working. A client that waits for
+  the device to reboot after an update must read `rebootRequired`, because
+  under `reboot = "manual"` the device stays up.
 - **OS update health gate and outcome record.** A bundle whose `update` section
   carries `health` (units, commands, a default-route check, a settle delay and
   a deadline) is no longer committed at the first merge. The boot pass moves
