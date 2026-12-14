@@ -230,6 +230,9 @@ macro_rules! map_rt_error {
             AvocadoError::StagingFailed { reason } => $call.reply_staging_failed(reason),
             AvocadoError::UpdateFailed { reason } => $call.reply_update_failed(reason),
             AvocadoError::RebootPending { runtime } => $call.reply_reboot_pending(runtime),
+            AvocadoError::RuntimeRejected { runtime, reason } => {
+                $call.reply_runtime_rejected(runtime, reason)
+            }
             AvocadoError::MetadataKeyNotFound { id, key } => {
                 $call.reply_metadata_key_not_found(id, key)
             }
