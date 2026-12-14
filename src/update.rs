@@ -530,11 +530,9 @@ fn run_update(
     // runtime is not refused: re-sending it is the already-current no-op.
     if let Ok(content) = fs::read_to_string(staging_dir.join("manifest.json")) {
         if let Ok(manifest) = serde_json::from_str::<RuntimeManifest>(&content) {
-            let is_active = RuntimeManifest::load_active(base_dir)
-                .is_some_and(|active| active.id == manifest.id);
-            if let Some(entry) = crate::rejected::load(base_dir)
-                .into_iter()
-                .find(|e| !is_active && e.runtime_id == manifest.id)
+            let active_id = RuntimeManifest::load_active(base_dir).map(|active| active.id);
+            if let Some(entry) =
+                crate::rejected::refusing_entry(base_dir, &manifest.id, active_id.as_deref())
             {
                 let _ = fs::remove_dir_all(&staging_dir);
                 return Err(UpdateError::RuntimeRejected {
@@ -775,6 +773,9 @@ fn run_update(
     // activating a runtime whose hash tree is about to be deleted with it.
     new_manifest
         .preflight(base_dir)
+        .map_err(UpdateError::StagingFailed)?;
+    new_manifest
+        .check_health(&manifest_content)
         .map_err(UpdateError::StagingFailed)?;
 
     // A runtime directory that was already on disk may be the one a rollback
@@ -1143,6 +1144,7 @@ fn finish_update(
             }
             return Err(UpdateError::StagingFailed(e.to_string()));
         }
+        began.record_after_activation(base_dir);
         if began == crate::runtime_trial::Begin::Started {
             crate::runtime_trial::start_gate(host);
         }
@@ -5374,6 +5376,46 @@ mod tests {
         assert_eq!(result.unwrap(), UpdateOutcome::Activated);
         assert!(!tmp.path().join("pending-update.json").exists());
         assert_eq!(host.calls.borrow().len(), 1, "{:?}", host.calls);
+    }
+
+    #[test]
+    fn runtime_trial_add_with_an_unavailable_gate_records_verified_after_the_activation() {
+        let repo = TestRepo::new().with_health();
+        let tmp = harness_base();
+        let mut host = TrialHost::new(tmp.path());
+        host.gate = crate::boot_verify::GateState::Unavailable;
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+        match crate::outcome::load(&crate::outcome::outcome_path(tmp.path())) {
+            crate::outcome::Loaded::Present(rec) => {
+                assert_eq!(rec.outcome, crate::outcome::Outcome::Verified);
+                assert_eq!(rec.runtime_id.as_deref(), Some(repo.runtime_id()));
+                assert_eq!(rec.note.as_deref(), Some("gate unavailable"));
+            }
+            _ => panic!("no outcome recorded"),
+        }
+    }
+
+    #[test]
+    fn runtime_trial_add_failed_activation_with_an_unavailable_gate_records_nothing() {
+        let repo = TestRepo::new().with_health();
+        let tmp = harness_base();
+        fs::create_dir_all(tmp.path().join("active").join("in-the-way")).unwrap();
+        let mut host = TrialHost::new(tmp.path());
+        host.gate = crate::boot_verify::GateState::Unavailable;
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        assert!(
+            matches!(result, Err(UpdateError::StagingFailed(_))),
+            "{result:?}"
+        );
+        assert!(matches!(
+            crate::outcome::load(&crate::outcome::outcome_path(tmp.path())),
+            crate::outcome::Loaded::Missing
+        ));
     }
 
     #[test]

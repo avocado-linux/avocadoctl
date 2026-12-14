@@ -18,14 +18,25 @@ const GATE_UNIT: &str = "avocado-update-health.service";
 const GATE_UNAVAILABLE: &str = "gate unavailable";
 
 /// What `begin` decided for a runtime about to be activated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Begin {
     /// The manifest declares no health: activate as before, nothing written.
     Skipped,
     /// A runtime-kind marker in phase `trial` was written.
     Started,
-    /// The gate unit cannot run: activate without a trial, `verified` recorded.
-    GateUnavailable,
+    /// The gate unit cannot run: activate without a trial. Carries the
+    /// `verified` record to write once the activation has succeeded, so a
+    /// failed activation leaves no record for a runtime that never went live.
+    GateUnavailable(Box<OutcomeRecord>),
+}
+
+impl Begin {
+    /// Record the untried activation. Call only after the runtime is active.
+    pub fn record_after_activation(&self, base: &Path) {
+        if let Begin::GateUnavailable(rec) = self {
+            outcome::record_best_effort(base, rec);
+        }
+    }
 }
 
 pub trait RuntimeTrialHost {
@@ -57,9 +68,10 @@ impl RuntimeTrialHost for SystemHost {
 /// Decide how `manifest` is activated and, for a trial, write its marker.
 ///
 /// Call before the active runtime changes. A marker that cannot be written is
-/// treated like an unavailable gate: the runtime is activated untried and a
-/// `verified` outcome is recorded with the same note, because activating it
-/// under a trial nothing can decide would leave the update refused forever.
+/// treated like an unavailable gate: the runtime is activated untried and the
+/// caller records `verified` with the same note once the activation succeeded
+/// ([`Begin::record_after_activation`]), because activating it under a trial
+/// nothing can decide would leave the update refused forever.
 pub fn begin(
     base: &Path,
     manifest: &RuntimeManifest,
@@ -69,22 +81,21 @@ pub fn begin(
     let Some(health) = &manifest.health else {
         return Begin::Skipped;
     };
-    let record = |note: &str| {
+    let unavailable_record = || {
         let mut rec = OutcomeRecord::new(Outcome::Verified).with_runtime(
             UpdateKind::Runtime,
             Some(manifest.id.clone()),
             previous_runtime_id.map(str::to_string),
         );
-        rec.note = Some(note.to_string());
-        outcome::record_best_effort(base, &rec);
+        rec.note = Some(GATE_UNAVAILABLE.to_string());
+        Box::new(rec)
     };
     if host.gate_state() != GateState::Enabled {
         eprintln!(
             "warning: {GATE_UNIT} is not enabled; runtime {} is activated without a health trial",
             manifest.id
         );
-        record(GATE_UNAVAILABLE);
-        return Begin::GateUnavailable;
+        return Begin::GateUnavailable(unavailable_record());
     }
     let marker = PendingUpdate {
         os_build_id: manifest
@@ -116,8 +127,7 @@ pub fn begin(
             "warning: could not write the runtime trial marker for {}: {e}",
             manifest.id
         );
-        record(GATE_UNAVAILABLE);
-        return Begin::GateUnavailable;
+        return Begin::GateUnavailable(unavailable_record());
     }
     Begin::Started
 }
@@ -258,12 +268,14 @@ mod tests {
     }
 
     #[test]
-    fn runtime_trial_begin_with_unavailable_gate_records_verified_and_no_marker() {
+    fn runtime_trial_begin_with_unavailable_gate_writes_nothing_until_activation_is_recorded() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Unavailable);
         let result = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
-        assert_eq!(result, Begin::GateUnavailable);
+        assert!(matches!(result, Begin::GateUnavailable(_)), "{result:?}");
         assert!(matches!(marker(dir.path()), PendingLoad::Missing));
+        assert!(matches!(outcome_of(dir.path()), Loaded::Missing));
+        result.record_after_activation(dir.path());
         let Loaded::Present(rec) = outcome_of(dir.path()) else {
             panic!("outcome missing");
         };
@@ -279,7 +291,7 @@ mod tests {
         let missing = dir.path().join("no-such-dir");
         let host = FakeHost::new(GateState::Enabled);
         let result = begin(&missing, &manifest("r2", true), Some("r1"), &host);
-        assert_eq!(result, Begin::GateUnavailable);
+        assert!(matches!(result, Begin::GateUnavailable(_)), "{result:?}");
         assert!(matches!(marker(&missing), PendingLoad::Missing));
     }
 
