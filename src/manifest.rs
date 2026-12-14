@@ -57,6 +57,10 @@ pub struct RuntimeManifest {
     pub extensions: Vec<ManifestExtension>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_bundle: Option<OsBundleRef>,
+    /// Health gate this runtime asks for after activation. Checked in
+    /// [`RuntimeManifest::preflight`] with the same bounds as a bundle's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<crate::os_update::HealthConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +179,10 @@ impl RuntimeManifest {
                  this build cannot enforce. Update avocadoctl.",
                 self.manifest_version
             ));
+        }
+        if let Some(health) = &self.health {
+            crate::os_update::validate_health(health)
+                .map_err(|e| format!("runtime manifest health: {e}"))?;
         }
         let missing: Vec<String> = self
             .extensions
@@ -543,6 +551,7 @@ mod tests {
                 enabled: true,
             }],
             os_bundle: None,
+            health: None,
         }
     }
 
@@ -961,5 +970,55 @@ mod tests {
             assert_eq!(bundle.image_id, "deadbeef");
             assert_eq!(bundle.sha256, "ab");
         }
+    }
+
+    fn manifest_with_health(health: &str) -> RuntimeManifest {
+        let json = format!(
+            r#"{{
+                "manifest_version": 1,
+                "id": "test-id",
+                "built_at": "2026-03-01T00:00:00Z",
+                "runtime": {{ "name": "dev", "version": "0.1.0" }},
+                "extensions": [],
+                "health": {health}
+            }}"#
+        );
+        serde_json::from_str(&json).expect("manifest parses")
+    }
+
+    #[test]
+    fn manifest_health_unit_condition_parses_with_defaults() {
+        let m = manifest_with_health(r#"{ "units": ["app.service"] }"#);
+        let h = m.health.as_ref().expect("health present");
+        assert_eq!(h.units, vec!["app.service".to_string()]);
+        assert_eq!(h.settle_seconds, 10);
+        assert_eq!(h.deadline_seconds, 300);
+        assert!(m.preflight(Path::new("/nonexistent")).is_ok());
+    }
+
+    #[test]
+    fn manifest_health_deadline_below_bound_is_refused_naming_the_key() {
+        let m = manifest_with_health(r#"{ "units": ["app.service"], "deadline_seconds": 5 }"#);
+        let err = m.preflight(Path::new("/nonexistent")).unwrap_err();
+        assert!(err.contains("health"), "{err}");
+        assert!(err.contains("deadline_seconds"), "{err}");
+    }
+
+    #[test]
+    fn manifest_health_seventeen_commands_are_refused_naming_the_key() {
+        let cmds = vec!["[\"/bin/true\"]"; 17].join(",");
+        let m = manifest_with_health(&format!(r#"{{ "commands": [{cmds}] }}"#));
+        let err = m.preflight(Path::new("/nonexistent")).unwrap_err();
+        assert!(err.contains("health"), "{err}");
+        assert!(err.contains("commands"), "{err}");
+    }
+
+    #[test]
+    fn manifest_health_none_leaves_the_manifest_unchanged() {
+        let m = make_manifest("a", "dev", "1", "2026-01-01T00:00:00Z");
+        assert!(m.health.is_none());
+        assert!(m.preflight(Path::new("/nonexistent")).is_ok());
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(!json.contains("health"), "{json}");
     }
 }
