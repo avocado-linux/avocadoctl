@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::manifest::{RuntimeManifest, IMAGES_DIR_NAME};
+use crate::outcome::{self, Outcome, OutcomeRecord, UpdateKind};
 use crate::output::OutputManager;
 use crate::update::UpdateOutcome;
 use crate::{staging, update};
@@ -41,6 +42,29 @@ pub fn create_command() -> Command {
                     .required(true)
                     .help("Runtime build ID (full or prefix)"),
             ),
+        )
+        .subcommand(
+            Command::new("reject")
+                .about("Refuse a runtime so a re-send of it is not applied")
+                .arg(
+                    Arg::new("id")
+                        .required(true)
+                        .help("Runtime build ID (full or prefix)"),
+                )
+                .arg(
+                    Arg::new("reason")
+                        .long("reason")
+                        .help("Why the runtime is rejected (default: rejected by operator)"),
+                ),
+        )
+        .subcommand(
+            Command::new("unreject")
+                .about("Clear the rejection of a runtime")
+                .arg(
+                    Arg::new("id")
+                        .required(true)
+                        .help("Runtime build ID (full or prefix)"),
+                ),
         )
         .subcommand(
             Command::new("activate")
@@ -282,6 +306,12 @@ pub fn handle_command(matches: &ArgMatches, config: &Config, output: &OutputMana
         }
         Some(("remove", remove_matches)) => {
             handle_remove(remove_matches, config, output);
+        }
+        Some(("reject", reject_matches)) => {
+            handle_reject(reject_matches, config, output);
+        }
+        Some(("unreject", unreject_matches)) => {
+            handle_unreject(unreject_matches, config, output);
         }
         Some(("activate", activate_matches)) => {
             handle_activate(activate_matches, config, output);
@@ -742,6 +772,164 @@ fn resolve_runtime_id<'a>(
     }
 }
 
+/// Reason recorded when the operator gives none.
+const DEFAULT_REJECT_REASON: &str = "rejected by operator";
+/// Longest reason kept, in characters.
+const MAX_REJECT_REASON_CHARS: usize = 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RejectError {
+    #[error("another update is in progress; nothing was changed")]
+    UpdateInProgress,
+    #[error("no runtime found with ID starting with '{0}'")]
+    NotFound(String),
+    #[error("ambiguous runtime ID '{0}', matches: {}", .1.join(", "))]
+    Ambiguous(String, Vec<String>),
+    #[error("{0}")]
+    Failed(String),
+}
+
+fn lock_error(e: update::UpdateError) -> RejectError {
+    match e {
+        update::UpdateError::UpdateInProgress => RejectError::UpdateInProgress,
+        other => RejectError::Failed(other.to_string()),
+    }
+}
+
+/// A runtime that `reject_runtime` added to the rejected record.
+#[derive(Debug)]
+pub(crate) struct RejectedRuntime {
+    pub runtime_id: String,
+    pub was_active: bool,
+}
+
+fn clean_reason(reason: Option<&str>) -> String {
+    let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+    reason
+        .unwrap_or(DEFAULT_REJECT_REASON)
+        .chars()
+        .take(MAX_REJECT_REASON_CHARS)
+        .collect()
+}
+
+/// Reject the runtime named by `id_prefix` (a full id, or a prefix matching
+/// exactly one runtime on disk) under the update lock, and record the outcome.
+/// The active runtime is not touched.
+pub(crate) fn reject_runtime(
+    base_dir: &Path,
+    id_prefix: &str,
+    reason: Option<&str>,
+) -> Result<RejectedRuntime, RejectError> {
+    let _lock = update::acquire_update_lock(base_dir).map_err(lock_error)?;
+
+    let runtimes = RuntimeManifest::list_all(base_dir);
+    let (matched, was_active) = match runtimes.iter().find(|(m, _)| m.id == id_prefix) {
+        Some((m, active)) => (m, *active),
+        None => {
+            let candidates: Vec<&(RuntimeManifest, bool)> = runtimes
+                .iter()
+                .filter(|(m, _)| m.id.starts_with(id_prefix))
+                .collect();
+            match candidates.as_slice() {
+                [] => return Err(RejectError::NotFound(id_prefix.to_string())),
+                [(m, active)] => (m, *active),
+                many => {
+                    return Err(RejectError::Ambiguous(
+                        id_prefix.to_string(),
+                        many.iter().map(|(m, _)| m.id.clone()).collect(),
+                    ))
+                }
+            }
+        }
+    };
+
+    let reason = clean_reason(reason);
+    crate::rejected::add(
+        base_dir,
+        crate::rejected::RejectedEntry::new(&matched.id, &reason, None),
+    )
+    .map_err(|e| RejectError::Failed(format!("could not record the rejection: {e}")))?;
+
+    let mut record = OutcomeRecord::new(Outcome::Rejected).with_runtime(
+        UpdateKind::Runtime,
+        Some(matched.id.clone()),
+        None,
+    );
+    record.reason = Some(reason);
+    outcome::record_best_effort(base_dir, &record);
+
+    Ok(RejectedRuntime {
+        runtime_id: matched.id.clone(),
+        was_active,
+    })
+}
+
+/// Remove `id_prefix` (a full id, or a prefix matching one rejected runtime)
+/// from the rejected record under the update lock. False when it was not
+/// rejected.
+pub(crate) fn unreject_runtime(base_dir: &Path, id_prefix: &str) -> Result<bool, RejectError> {
+    let _lock = update::acquire_update_lock(base_dir).map_err(lock_error)?;
+
+    let rejected = crate::rejected::load(base_dir);
+    let ids: Vec<&str> = rejected.iter().map(|e| e.runtime_id.as_str()).collect();
+    let target = if ids.contains(&id_prefix) {
+        id_prefix
+    } else {
+        let candidates: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| id.starts_with(id_prefix))
+            .collect();
+        match candidates.as_slice() {
+            [] => return Ok(false),
+            [one] => *one,
+            many => {
+                return Err(RejectError::Ambiguous(
+                    id_prefix.to_string(),
+                    many.iter().map(|s| s.to_string()).collect(),
+                ))
+            }
+        }
+    };
+    crate::rejected::remove(base_dir, target)
+        .map_err(|e| RejectError::Failed(format!("could not update the rejected record: {e}")))
+}
+
+fn handle_reject(matches: &ArgMatches, config: &Config, output: &OutputManager) {
+    let id = matches.get_one::<String>("id").expect("id is required");
+    let reason = matches.get_one::<String>("reason").map(String::as_str);
+    let base_dir = config.get_avocado_base_dir();
+    match reject_runtime(Path::new(&base_dir), id, reason) {
+        Ok(done) => {
+            let short_id = &done.runtime_id[..8.min(done.runtime_id.len())];
+            if done.was_active {
+                output.info(
+                    "Runtime Reject",
+                    &format!("Warning: {short_id} is the active runtime and stays active."),
+                );
+            }
+            output.success("Runtime Reject", &format!("Rejected runtime {short_id}."));
+        }
+        Err(e) => {
+            output.error("Runtime Reject", &e.to_string());
+            std::process::exit(1);
+        }
+    }
+}
+
+fn handle_unreject(matches: &ArgMatches, config: &Config, output: &OutputManager) {
+    let id = matches.get_one::<String>("id").expect("id is required");
+    let base_dir = config.get_avocado_base_dir();
+    match unreject_runtime(Path::new(&base_dir), id) {
+        Ok(true) => output.success("Runtime Unreject", &format!("Cleared rejection of {id}.")),
+        Ok(false) => output.info("Runtime Unreject", &format!("{id} was not rejected.")),
+        Err(e) => {
+            output.error("Runtime Unreject", &e.to_string());
+            std::process::exit(1);
+        }
+    }
+}
+
 fn handle_gc(config: &Config, output: &OutputManager) {
     match crate::service::runtime::garbage_collect(config) {
         Ok(result) => {
@@ -1146,5 +1334,255 @@ mod tests {
         let result = resolve_runtime_id("abcd", &runtimes, &output);
         assert!(result.is_some());
         assert_eq!(result.unwrap().0.id, "abcd1234-5678");
+    }
+
+    fn install_runtime(base: &Path, id: &str) {
+        let dir = base.join("runtimes").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = make_runtime(id, "dev", "0.1.0", "2026-02-19T00:00:00Z");
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&m).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn activate(base: &Path, id: &str) {
+        std::os::unix::fs::symlink(format!("runtimes/{id}"), base.join("active")).unwrap();
+    }
+
+    fn last_outcome(base: &Path) -> Option<crate::outcome::OutcomeRecord> {
+        match crate::outcome::load(&crate::outcome::outcome_path(base)) {
+            crate::outcome::Loaded::Present(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn runtime_reject_stores_the_runtime_and_records_the_outcome_with_the_reason() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r1-aaaa");
+        install_runtime(tmp.path(), "r2-bbbb");
+        activate(tmp.path(), "r1-aaaa");
+
+        let done = reject_runtime(tmp.path(), "r2-bbbb", Some("camera check failed")).unwrap();
+
+        assert_eq!(done.runtime_id, "r2-bbbb");
+        let stored = crate::rejected::load(tmp.path());
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].runtime_id, "r2-bbbb");
+        assert_eq!(stored[0].reason, "camera check failed");
+        let rec = last_outcome(tmp.path()).expect("outcome recorded");
+        assert_eq!(rec.outcome, crate::outcome::Outcome::Rejected);
+        assert_eq!(rec.kind, Some(crate::outcome::UpdateKind::Runtime));
+        assert_eq!(rec.runtime_id.as_deref(), Some("r2-bbbb"));
+        assert_eq!(rec.reason.as_deref(), Some("camera check failed"));
+    }
+
+    #[test]
+    fn runtime_reject_without_a_reason_uses_the_default() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r2-bbbb");
+
+        reject_runtime(tmp.path(), "r2-bbbb", None).unwrap();
+
+        assert_eq!(
+            crate::rejected::load(tmp.path())[0].reason,
+            "rejected by operator"
+        );
+        assert_eq!(
+            last_outcome(tmp.path()).unwrap().reason.as_deref(),
+            Some("rejected by operator")
+        );
+    }
+
+    #[test]
+    fn runtime_reject_with_a_blank_reason_uses_the_default() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r2-bbbb");
+
+        reject_runtime(tmp.path(), "r2-bbbb", Some("   ")).unwrap();
+
+        assert_eq!(
+            crate::rejected::load(tmp.path())[0].reason,
+            "rejected by operator"
+        );
+    }
+
+    #[test]
+    fn runtime_reject_cuts_a_long_reason_to_1024_characters() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r2-bbbb");
+        let long = "\u{e9}".repeat(1500);
+
+        reject_runtime(tmp.path(), "r2-bbbb", Some(&long)).unwrap();
+
+        let reason = crate::rejected::load(tmp.path())[0].reason.clone();
+        assert_eq!(reason.chars().count(), 1024);
+        assert_eq!(
+            last_outcome(tmp.path())
+                .unwrap()
+                .reason
+                .unwrap()
+                .chars()
+                .count(),
+            1024
+        );
+    }
+
+    #[test]
+    fn runtime_reject_leaves_the_active_runtime_alone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r1-aaaa");
+        install_runtime(tmp.path(), "r2-bbbb");
+        activate(tmp.path(), "r1-aaaa");
+
+        let done = reject_runtime(tmp.path(), "r2-bbbb", None).unwrap();
+
+        assert!(!done.was_active);
+        assert_eq!(
+            std::fs::read_link(tmp.path().join("active")).unwrap(),
+            Path::new("runtimes/r1-aaaa")
+        );
+    }
+
+    #[test]
+    fn runtime_reject_of_the_active_runtime_keeps_it_active_and_says_so() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r2-bbbb");
+        activate(tmp.path(), "r2-bbbb");
+
+        let done = reject_runtime(tmp.path(), "r2-bbbb", None).unwrap();
+
+        assert!(done.was_active);
+        assert!(crate::rejected::is_rejected(tmp.path(), "r2-bbbb"));
+        assert_eq!(
+            std::fs::read_link(tmp.path().join("active")).unwrap(),
+            Path::new("runtimes/r2-bbbb")
+        );
+    }
+
+    #[test]
+    fn runtime_reject_accepts_a_prefix_matching_one_runtime() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r1-aaaa");
+        install_runtime(tmp.path(), "r2-bbbb");
+
+        let done = reject_runtime(tmp.path(), "r2", None).unwrap();
+
+        assert_eq!(done.runtime_id, "r2-bbbb");
+        assert!(crate::rejected::is_rejected(tmp.path(), "r2-bbbb"));
+    }
+
+    #[test]
+    fn runtime_reject_with_an_ambiguous_prefix_names_both_and_rejects_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r2-aaaa");
+        install_runtime(tmp.path(), "r2-bbbb");
+
+        let err = reject_runtime(tmp.path(), "r2", None).unwrap_err();
+
+        match err {
+            RejectError::Ambiguous(_, mut ids) => {
+                ids.sort();
+                assert_eq!(ids, vec!["r2-aaaa".to_string(), "r2-bbbb".to_string()]);
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+        assert!(crate::rejected::load(tmp.path()).is_empty());
+        assert!(last_outcome(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn runtime_reject_of_an_exact_id_that_prefixes_another_picks_the_exact_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r2");
+        install_runtime(tmp.path(), "r2-bbbb");
+
+        let done = reject_runtime(tmp.path(), "r2", None).unwrap();
+
+        assert_eq!(done.runtime_id, "r2");
+    }
+
+    #[test]
+    fn runtime_reject_of_an_unknown_runtime_fails_and_writes_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r1-aaaa");
+
+        let err = reject_runtime(tmp.path(), "zz", None).unwrap_err();
+
+        assert!(matches!(err, RejectError::NotFound(_)));
+        assert!(crate::rejected::load(tmp.path()).is_empty());
+        assert!(last_outcome(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn runtime_reject_while_the_update_lock_is_held_writes_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r2-bbbb");
+        let _held = update::acquire_update_lock(tmp.path()).unwrap();
+
+        let err = reject_runtime(tmp.path(), "r2-bbbb", None).unwrap_err();
+
+        assert!(matches!(err, RejectError::UpdateInProgress));
+        assert!(crate::rejected::load(tmp.path()).is_empty());
+        assert!(last_outcome(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn runtime_reject_unreject_removes_the_entry_and_records_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r2-bbbb");
+        reject_runtime(tmp.path(), "r2-bbbb", None).unwrap();
+        let before = last_outcome(tmp.path());
+
+        let was = unreject_runtime(tmp.path(), "r2-bbbb").unwrap();
+
+        assert!(was);
+        assert!(!crate::rejected::is_rejected(tmp.path(), "r2-bbbb"));
+        assert_eq!(last_outcome(tmp.path()), before);
+    }
+
+    #[test]
+    fn runtime_reject_unreject_of_a_runtime_that_was_not_rejected_is_not_an_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        let was = unreject_runtime(tmp.path(), "r9").unwrap();
+
+        assert!(!was);
+    }
+
+    #[test]
+    fn runtime_reject_unreject_while_the_update_lock_is_held_changes_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r2-bbbb");
+        reject_runtime(tmp.path(), "r2-bbbb", None).unwrap();
+        let _held = update::acquire_update_lock(tmp.path()).unwrap();
+
+        let err = unreject_runtime(tmp.path(), "r2-bbbb").unwrap_err();
+
+        assert!(matches!(err, RejectError::UpdateInProgress));
+        assert!(crate::rejected::is_rejected(tmp.path(), "r2-bbbb"));
+    }
+
+    #[test]
+    fn runtime_reject_subcommands_parse_with_and_without_a_reason() {
+        let m = parse(&["runtime", "reject", "r2", "--reason", "bad"]).unwrap();
+        let (name, sub) = m.subcommand().unwrap();
+        assert_eq!(name, "reject");
+        assert_eq!(sub.get_one::<String>("id").map(String::as_str), Some("r2"));
+        assert_eq!(
+            sub.get_one::<String>("reason").map(String::as_str),
+            Some("bad")
+        );
+        let m = parse(&["runtime", "reject", "r2"]).unwrap();
+        assert!(m
+            .subcommand()
+            .unwrap()
+            .1
+            .get_one::<String>("reason")
+            .is_none());
+        let m = parse(&["runtime", "unreject", "r2"]).unwrap();
+        assert_eq!(m.subcommand().unwrap().0, "unreject");
     }
 }
