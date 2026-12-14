@@ -176,6 +176,7 @@ mod tests {
                 })
                 .collect(),
             os_bundle: None,
+            health: None,
         }
     }
 

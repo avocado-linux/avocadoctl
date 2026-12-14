@@ -255,6 +255,14 @@ pub fn add_from_manifest_streaming(
     manifest_path: &str,
     config: &Config,
 ) -> Result<StreamHandle, AvocadoError> {
+    add_from_manifest_streaming_with(manifest_path, config, &crate::runtime_trial::SystemHost)
+}
+
+fn add_from_manifest_streaming_with(
+    manifest_path: &str,
+    config: &Config,
+    trial_host: &impl crate::runtime_trial::RuntimeTrialHost,
+) -> Result<StreamHandle, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
 
@@ -268,9 +276,15 @@ pub fn add_from_manifest_streaming(
             reason: format!("Invalid manifest.json: {e}"),
         })?;
 
+    check_manifest_health(&manifest, &manifest_content)?;
+
     let lock = update::acquire_update_lock(base_path)?;
     if refuse_other_pending_reboot(base_path, &manifest.id)? {
         return Ok(message_streaming(&pending_manifest_message(&manifest.id)));
+    }
+    refuse_rejected_runtime(base_path, &manifest.id)?;
+    if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, &manifest)? {
+        return Ok(message_streaming(&trial_runtime_message(&manifest.id)));
     }
 
     staging::validate_manifest_images(&manifest, base_path)?;
@@ -285,7 +299,7 @@ pub fn add_from_manifest_streaming(
     }
 
     let previous = RuntimeManifest::load_active(base_path);
-    staging::activate_runtime(&manifest.id, base_path)?;
+    activate_with_trial(&manifest, base_path, trial_host)?;
     // The extension refresh can run long; the lock guards only staging and activation.
     drop(lock);
     if config.auto_gc() {
@@ -304,6 +318,20 @@ pub fn activate_runtime_streaming(
     override_reboot: Option<bool>,
     config: &Config,
 ) -> Result<Option<RebootStream>, AvocadoError> {
+    activate_runtime_streaming_with(
+        id_prefix,
+        override_reboot,
+        config,
+        &crate::runtime_trial::SystemHost,
+    )
+}
+
+fn activate_runtime_streaming_with(
+    id_prefix: &str,
+    override_reboot: Option<bool>,
+    config: &Config,
+    trial_host: &impl crate::runtime_trial::RuntimeTrialHost,
+) -> Result<Option<RebootStream>, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     let runtimes = RuntimeManifest::list_all(base_path);
@@ -321,6 +349,10 @@ pub fn activate_runtime_streaming(
     let reapplies_pending = refuse_other_pending_reboot(base_path, &matched.id)?;
     if is_active {
         return Ok(None); // Already active, nothing to do
+    }
+    refuse_rejected_runtime(base_path, &matched.id)?;
+    if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, matched)? {
+        return Ok(None);
     }
     // Read the setting as the file holds it now, before the OS is written.
     let (policy, _warning) = decided_policy(config);
@@ -351,7 +383,7 @@ pub fn activate_runtime_streaming(
     )?;
 
     let previous = RuntimeManifest::load_active(base_path);
-    staging::activate_runtime(&matched.id, base_path)?;
+    activate_with_trial(matched, base_path, trial_host)?;
     // The extension refresh can run long; the lock guards only the activation.
     drop(lock);
     Ok(Some(no_reboot_stream(
@@ -408,6 +440,14 @@ pub fn add_from_manifest(
     manifest_path: &str,
     config: &Config,
 ) -> Result<Vec<String>, AvocadoError> {
+    add_from_manifest_with(manifest_path, config, &crate::runtime_trial::SystemHost)
+}
+
+fn add_from_manifest_with(
+    manifest_path: &str,
+    config: &Config,
+    trial_host: &impl crate::runtime_trial::RuntimeTrialHost,
+) -> Result<Vec<String>, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
 
@@ -421,9 +461,15 @@ pub fn add_from_manifest(
             reason: format!("Invalid manifest.json: {e}"),
         })?;
 
+    check_manifest_health(&manifest, &manifest_content)?;
+
     let lock = update::acquire_update_lock(base_path)?;
     if refuse_other_pending_reboot(base_path, &manifest.id)? {
         return Ok(vec![pending_manifest_message(&manifest.id)]);
+    }
+    refuse_rejected_runtime(base_path, &manifest.id)?;
+    if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, &manifest)? {
+        return Ok(vec![trial_runtime_message(&manifest.id)]);
     }
 
     staging::validate_manifest_images(&manifest, base_path)?;
@@ -438,7 +484,7 @@ pub fn add_from_manifest(
     }
 
     let previous = RuntimeManifest::load_active(base_path);
-    staging::activate_runtime(&manifest.id, base_path)?;
+    activate_with_trial(&manifest, base_path, trial_host)?;
     // The extension refresh can run long; the lock guards only staging and activation.
     drop(lock);
     let result = super::ext::refresh_extensions_with_previous(config, previous, true);
@@ -481,6 +527,22 @@ fn activate_runtime_with_host(
     config: &Config,
     host: &impl RebootHost,
 ) -> Result<ApplyResult, AvocadoError> {
+    activate_runtime_with_hosts(
+        id_prefix,
+        override_reboot,
+        config,
+        host,
+        &crate::runtime_trial::SystemHost,
+    )
+}
+
+fn activate_runtime_with_hosts(
+    id_prefix: &str,
+    override_reboot: Option<bool>,
+    config: &Config,
+    host: &impl RebootHost,
+    trial_host: &impl crate::runtime_trial::RuntimeTrialHost,
+) -> Result<ApplyResult, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     let runtimes = RuntimeManifest::list_all(base_path);
@@ -499,6 +561,10 @@ fn activate_runtime_with_host(
     let reapplies_pending = refuse_other_pending_reboot(base_path, &matched.id)?;
     if is_active {
         // Already active, nothing to do
+        return Ok(no_op());
+    }
+    refuse_rejected_runtime(base_path, &matched.id)?;
+    if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, matched)? {
         return Ok(no_op());
     }
     // Read the setting as the file holds it now, before the OS is written.
@@ -528,7 +594,7 @@ fn activate_runtime_with_host(
     )?;
 
     let previous = RuntimeManifest::load_active(base_path);
-    staging::activate_runtime(&matched.id, base_path)?;
+    activate_with_trial(matched, base_path, trial_host)?;
     // The extension refresh can run long; the lock guards only the activation.
     drop(lock);
     Ok(with_policy_warning(
@@ -580,6 +646,116 @@ pub(crate) fn refuse_other_pending_reboot(
         }
         Some(_) => Ok(true),
         None => Ok(false),
+    }
+}
+
+/// How an add or activation of a runtime stands against an open runtime trial.
+enum TrialStanding {
+    Proceed,
+    /// The runtime is the one in its trial: answer success, write nothing.
+    TrialRuntime,
+}
+
+/// While a runtime is in its health trial, another runtime is refused and the
+/// trial runtime itself is a no-op; a runtime declaring health is also refused
+/// while an OS trial or a rejected OS update holds the marker. Called before
+/// anything is staged, fetched or switched. The messages are the ones the TUF
+/// update path uses.
+fn runtime_trial_standing(
+    base_dir: &Path,
+    manifest: &RuntimeManifest,
+) -> Result<TrialStanding, AvocadoError> {
+    if let Some(reason) = crate::runtime_trial::refusal(base_dir) {
+        let trial_runtime = match crate::os_update::load_pending_update_from(
+            &crate::os_update::pending_update_path_in(base_dir),
+        ) {
+            crate::os_update::PendingLoad::Present(m) => m.runtime_id,
+            _ => None,
+        };
+        if trial_runtime.as_deref() == Some(manifest.id.as_str()) {
+            return Ok(TrialStanding::TrialRuntime);
+        }
+        return Err(AvocadoError::StagingFailed { reason });
+    }
+    if manifest.health.is_some() {
+        crate::os_update::ensure_no_pending_update(base_dir).map_err(|e| match e {
+            crate::os_update::OsUpdateError::RebootPending { runtime_id } => {
+                AvocadoError::RebootPending {
+                    runtime: runtime_id.unwrap_or_default(),
+                }
+            }
+            other => AvocadoError::StagingFailed {
+                reason: format!("OS update failed: {other}"),
+            },
+        })?;
+    }
+    Ok(TrialStanding::Proceed)
+}
+
+fn trial_runtime_message(runtime_id: &str) -> String {
+    format!("Runtime {runtime_id} is in its health trial, nothing to do.")
+}
+
+/// Activate a runtime that needs no OS change. One that declares health goes
+/// live under a trial: the marker is written before the active runtime
+/// switches and the gate is started after. A failed switch removes the marker
+/// again so it never names a trial no gate will decide.
+fn activate_with_trial(
+    manifest: &RuntimeManifest,
+    base_dir: &Path,
+    host: &impl crate::runtime_trial::RuntimeTrialHost,
+) -> Result<(), AvocadoError> {
+    use crate::runtime_trial::{begin, start_gate, Begin};
+    // The marker `begin` writes is evaluated as root, so the health it carries
+    // is checked here whichever path got the runtime staged.
+    let staged_json = std::fs::read_to_string(
+        base_dir
+            .join("runtimes")
+            .join(&manifest.id)
+            .join(crate::manifest::MANIFEST_FILENAME),
+    )
+    .unwrap_or_default();
+    check_manifest_health(manifest, &staged_json)?;
+    let previous_runtime_id = RuntimeManifest::load_active(base_dir)
+        .map(|active| active.id)
+        .filter(|id| *id != manifest.id);
+    let began = begin(base_dir, manifest, previous_runtime_id.as_deref(), host);
+    if let Err(e) = staging::activate_runtime(&manifest.id, base_dir) {
+        if began == Begin::Started {
+            let _ = crate::os_update::clear_pending_update_at(
+                &crate::os_update::pending_update_path_in(base_dir),
+            );
+        }
+        return Err(e.into());
+    }
+    began.record_after_activation(base_dir);
+    if began == Begin::Started {
+        start_gate(host);
+    }
+    Ok(())
+}
+
+/// Refuse a manifest whose `health` section is out of bounds or carries a key
+/// this build does not know, the same check the TUF path applies.
+fn check_manifest_health(
+    manifest: &RuntimeManifest,
+    manifest_json: &str,
+) -> Result<(), AvocadoError> {
+    manifest
+        .check_health(manifest_json)
+        .map_err(|reason| AvocadoError::StagingFailed { reason })
+}
+
+/// Refuse a runtime that is in the rejected store, before any work is done. A
+/// damaged store loads as empty, so it never blocks an update.
+fn refuse_rejected_runtime(base_dir: &Path, runtime_id: &str) -> Result<(), AvocadoError> {
+    let active_id = RuntimeManifest::load_active(base_dir).map(|active| active.id);
+    match crate::rejected::refusing_entry(base_dir, runtime_id, active_id.as_deref()) {
+        Some(entry) => Err(AvocadoError::RuntimeRejected {
+            runtime: entry.runtime_id,
+            reason: entry.reason,
+        }),
+        None => Ok(()),
     }
 }
 
@@ -1411,6 +1587,113 @@ mod guard_tests {
         assert_eq!(std::fs::read(&marker).unwrap(), before);
     }
 
+    fn base_with_an_active_runtime() -> (TempDir, Config) {
+        let (tmp, config) = staged_base(&["rt-active", "rt-pending"]);
+        staging::activate_runtime("rt-active", tmp.path()).unwrap();
+        (tmp, config)
+    }
+
+    fn reject(base: &Path, id: &str) {
+        crate::rejected::add(
+            base,
+            crate::rejected::RejectedEntry::new(id, "health trial failed", None),
+        )
+        .unwrap();
+    }
+
+    fn assert_rejected_err<T: std::fmt::Debug>(result: Result<T, AvocadoError>, id: &str) {
+        match result {
+            Err(AvocadoError::RuntimeRejected { runtime, reason }) => {
+                assert_eq!(runtime, id);
+                assert_eq!(reason, "health trial failed");
+            }
+            other => panic!("expected RuntimeRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejected_service_activating_a_rejected_runtime_fails_typed_and_keeps_the_active_one() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        reject(tmp.path(), "rt-pending");
+
+        assert_rejected_err(
+            activate_runtime_with_host("rt-pending", None, &config, &SystemReboot),
+            "rt-pending",
+        );
+        assert_rejected_err(
+            activate_runtime_streaming("rt-pending", None, &config).map(|_| ()),
+            "rt-pending",
+        );
+        assert_eq!(
+            RuntimeManifest::load_active(tmp.path()).map(|m| m.id),
+            Some("rt-active".to_string())
+        );
+    }
+
+    #[test]
+    fn rejected_service_activating_another_runtime_still_works() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        reject(tmp.path(), "rt-active");
+
+        // The extension refresh after the switch needs privileges the test
+        // lacks, so only the refusal and the switch itself are asserted.
+        let result = activate_runtime_with_host("rt-pending", None, &config, &SystemReboot);
+        assert!(
+            !matches!(result, Err(AvocadoError::RuntimeRejected { .. })),
+            "an unrejected runtime must not be refused: {result:?}"
+        );
+        assert_eq!(
+            RuntimeManifest::load_active(tmp.path()).map(|m| m.id),
+            Some("rt-pending".to_string())
+        );
+    }
+
+    #[test]
+    fn rejected_service_adding_a_rejected_manifest_fails_typed_and_stages_nothing() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&[]);
+        reject(tmp.path(), "rt-new");
+        let src = TempDir::new().unwrap();
+        let path = manifest_file(src.path(), "rt-new");
+
+        assert_rejected_err(add_from_manifest(&path, &config), "rt-new");
+        assert_rejected_err(
+            add_from_manifest_streaming(&path, &config).map(|_| ()),
+            "rt-new",
+        );
+        assert!(!tmp.path().join("runtimes").join("rt-new").exists());
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn rejected_service_adding_the_active_rejected_manifest_is_not_refused() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        reject(tmp.path(), "rt-active");
+        let src = TempDir::new().unwrap();
+        let path = manifest_file(src.path(), "rt-active");
+
+        // The extension refresh needs privileges the test lacks, so only the
+        // absence of the refusal is asserted.
+        let added = add_from_manifest(&path, &config);
+        assert!(
+            !matches!(added, Err(AvocadoError::RuntimeRejected { .. })),
+            "{added:?}"
+        );
+        let streamed = add_from_manifest_streaming(&path, &config);
+        assert!(
+            !matches!(streamed, Err(AvocadoError::RuntimeRejected { .. })),
+            "{:?}",
+            streamed.map(|_| ())
+        );
+        assert_eq!(
+            RuntimeManifest::load_active(tmp.path()).map(|m| m.id),
+            Some("rt-active".to_string())
+        );
+    }
+
     #[test]
     fn guard_removing_the_pending_or_previous_runtime_is_refused() {
         let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
@@ -1612,5 +1895,477 @@ mod effective_reboot_policy_tests {
             Some("rt-next".to_string())
         );
         assert!(!crate::os_update::pending_update_path_in(tmp.path()).exists());
+    }
+}
+
+#[cfg(test)]
+mod runtime_trial_tests {
+    use super::*;
+    use crate::boot_verify::GateState;
+    use crate::runtime_trial::RuntimeTrialHost;
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    /// A gate host that records what it saw when asked: whether the marker was
+    /// on disk and which runtime was active.
+    struct Host {
+        base: PathBuf,
+        gate: GateState,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl Host {
+        fn new(base: &Path) -> Self {
+            Self {
+                base: base.to_path_buf(),
+                gate: GateState::Enabled,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn snapshot(&self, what: &str) {
+            let marker = crate::os_update::pending_update_path_in(&self.base).exists();
+            let active = RuntimeManifest::load_active(&self.base).map(|m| m.id);
+            self.calls
+                .borrow_mut()
+                .push(format!("{what} marker={marker} active={active:?}"));
+        }
+    }
+
+    impl RuntimeTrialHost for Host {
+        fn gate_state(&self) -> GateState {
+            self.snapshot("gate_state");
+            self.gate
+        }
+
+        fn start_gate_unit(&self) -> Result<(), String> {
+            self.snapshot("start");
+            Ok(())
+        }
+    }
+
+    fn manifest_json(id: &str, health: bool) -> String {
+        let health = if health {
+            r#","health":{"units":["app.service"]}"#
+        } else {
+            ""
+        };
+        format!(
+            r#"{{"manifest_version":1,"id":"{id}","runtime":{{"name":"dev","version":"1"}},
+            "built_at":"2026-01-01T00:00:00Z","extensions":[]{health}}}"#
+        )
+    }
+
+    /// A base with each `(id, health)` runtime staged and `active` switched on.
+    fn base(runtimes: &[(&str, bool)], active: Option<&str>) -> (TempDir, Config) {
+        let tmp = TempDir::new().unwrap();
+        for (id, health) in runtimes {
+            let rt = tmp.path().join("runtimes").join(id);
+            std::fs::create_dir_all(&rt).unwrap();
+            std::fs::write(rt.join("manifest.json"), manifest_json(id, *health)).unwrap();
+        }
+        if let Some(active) = active {
+            staging::activate_runtime(active, tmp.path()).unwrap();
+        }
+        let mut config = Config::default();
+        config.avocado.runtimes_dir = Some(tmp.path().to_string_lossy().into_owned());
+        config.avocado.update.reboot = RebootPolicy::Manual;
+        (tmp, config)
+    }
+
+    fn manifest_file(dir: &Path, id: &str, health: bool) -> String {
+        let path = dir.join(format!("{id}.json"));
+        std::fs::write(&path, manifest_json(id, health)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn plant_marker(base: &Path, kind: &str, phase: &str, runtime_id: &str) {
+        std::fs::write(
+            crate::os_update::pending_update_path_in(base),
+            format!(
+                r#"{{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"{phase}","runtime_id":"{runtime_id}","kind":"{kind}","update_id":"u-1"}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn marker_path(base: &Path) -> PathBuf {
+        crate::os_update::pending_update_path_in(base)
+    }
+
+    fn marker_json(base: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(marker_path(base)).unwrap()).unwrap()
+    }
+
+    fn active_id(base: &Path) -> Option<String> {
+        RuntimeManifest::load_active(base).map(|m| m.id)
+    }
+
+    // The extension refresh after the switch needs privileges the test lacks,
+    // so each call's result is ignored: the marker, the switch and the host
+    // calls are what these tests assert.
+    type Call = fn(&Path, &Config, &Host) -> Result<(), AvocadoError>;
+
+    fn via_activate(_: &Path, config: &Config, host: &Host) -> Result<(), AvocadoError> {
+        activate_runtime_with_hosts("rt-new", None, config, &SystemReboot, host).map(|_| ())
+    }
+
+    fn via_activate_streaming(_: &Path, config: &Config, host: &Host) -> Result<(), AvocadoError> {
+        drain_opt(activate_runtime_streaming_with(
+            "rt-new", None, config, host,
+        )?);
+        Ok(())
+    }
+
+    fn drain_opt(stream: Option<RebootStream>) {
+        if let Some((rx, handle, _)) = stream {
+            for _ in rx {}
+            let _ = handle.join();
+        }
+    }
+
+    fn via_add(src: &Path, config: &Config, host: &Host) -> Result<(), AvocadoError> {
+        let path = manifest_file(src, "rt-new", true);
+        add_from_manifest_with(&path, config, host).map(|_| ())
+    }
+
+    fn via_add_streaming(src: &Path, config: &Config, host: &Host) -> Result<(), AvocadoError> {
+        let path = manifest_file(src, "rt-new", true);
+        let (rx, handle) = add_from_manifest_streaming_with(&path, config, host)?;
+        for _ in rx {}
+        let _ = handle.join();
+        Ok(())
+    }
+
+    const PATHS: [(&str, Call); 4] = [
+        ("activate", via_activate),
+        ("activate_streaming", via_activate_streaming),
+        ("add", via_add),
+        ("add_streaming", via_add_streaming),
+    ];
+
+    /// The base for an activation of a health-declaring `rt-new` over `rt-old`.
+    /// The add paths stage `rt-new` themselves, so it is staged here only for
+    /// the activation paths; staging it for both is harmless to the add.
+    fn health_base() -> (TempDir, Config) {
+        base(&[("rt-old", false), ("rt-new", true)], Some("rt-old"))
+    }
+
+    #[test]
+    fn runtime_trial_activate_with_health_writes_the_marker_then_switches_then_starts_the_gate() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS {
+            let (tmp, config) = health_base();
+            let src = TempDir::new().unwrap();
+            let host = Host::new(tmp.path());
+
+            let _ = call(src.path(), &config, &host);
+
+            assert_eq!(
+                *host.calls.borrow(),
+                vec![
+                    "gate_state marker=false active=Some(\"rt-old\")".to_string(),
+                    "start marker=true active=Some(\"rt-new\")".to_string(),
+                ],
+                "{name}"
+            );
+            let marker = marker_json(tmp.path());
+            assert_eq!(marker["kind"], "runtime", "{name}");
+            assert_eq!(marker["phase"], "trial", "{name}");
+            assert_eq!(marker["runtime_id"], "rt-new", "{name}");
+            assert_eq!(marker["previous_runtime_id"], "rt-old", "{name}");
+            assert_eq!(
+                marker["health"]["units"],
+                serde_json::json!(["app.service"]),
+                "{name}"
+            );
+            assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-new"), "{name}");
+        }
+    }
+
+    #[test]
+    fn runtime_trial_activate_without_health_starts_no_gate_and_writes_no_marker() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base(&[("rt-old", false), ("rt-new", false)], Some("rt-old"));
+        let host = Host::new(tmp.path());
+
+        let _ = activate_runtime_with_hosts("rt-new", None, &config, &SystemReboot, &host);
+        assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-new"));
+        drain_opt(activate_runtime_streaming_with("rt-old", None, &config, &host).unwrap());
+        assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-old"));
+
+        let src = TempDir::new().unwrap();
+        let path = manifest_file(src.path(), "rt-added", false);
+        let _ = add_from_manifest_with(&path, &config, &host);
+        assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-added"));
+        let path = manifest_file(src.path(), "rt-added-2", false);
+        let _ = add_from_manifest_streaming_with(&path, &config, &host).map(|(rx, h)| {
+            for _ in rx {}
+            let _ = h.join();
+        });
+        assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-added-2"));
+
+        assert!(host.calls.borrow().is_empty(), "{:?}", host.calls.borrow());
+        assert!(!marker_path(tmp.path()).exists());
+    }
+
+    #[test]
+    fn runtime_trial_activate_failed_switch_removes_the_marker_and_starts_no_gate() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS {
+            let (tmp, config) = health_base();
+            // A directory where the staged link goes makes the switch fail.
+            std::fs::create_dir(tmp.path().join(".active.new")).unwrap();
+            let src = TempDir::new().unwrap();
+            let host = Host::new(tmp.path());
+
+            let result = call(src.path(), &config, &host);
+
+            assert!(result.is_err(), "{name}: the switch must fail");
+            assert!(!marker_path(tmp.path()).exists(), "{name}");
+            assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-old"), "{name}");
+            assert_eq!(host.calls.borrow().len(), 1, "{name}: only the gate probe");
+        }
+    }
+
+    #[test]
+    fn runtime_trial_activate_another_runtime_is_refused_while_a_runtime_trial_is_open() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS {
+            let (tmp, config) = base(
+                &[("rt-old", false), ("rt-trial", true), ("rt-new", true)],
+                Some("rt-trial"),
+            );
+            plant_marker(tmp.path(), "runtime", "trial", "rt-trial");
+            let before = std::fs::read(marker_path(tmp.path())).unwrap();
+            let src = TempDir::new().unwrap();
+            let host = Host::new(tmp.path());
+
+            let result = call(src.path(), &config, &host);
+
+            match result {
+                Err(AvocadoError::StagingFailed { reason }) => {
+                    assert_eq!(reason, "runtime rt-trial is in its health trial", "{name}")
+                }
+                other => panic!("{name}: expected the trial refusal, got {other:?}"),
+            }
+            assert_eq!(
+                std::fs::read(marker_path(tmp.path())).unwrap(),
+                before,
+                "{name}"
+            );
+            assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-trial"), "{name}");
+            assert!(host.calls.borrow().is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn runtime_trial_activate_a_runtime_without_health_is_refused_during_a_runtime_trial() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base(&[("rt-trial", true), ("rt-new", false)], Some("rt-trial"));
+        plant_marker(tmp.path(), "runtime", "trial", "rt-trial");
+        let host = Host::new(tmp.path());
+
+        assert!(matches!(
+            activate_runtime_with_hosts("rt-new", None, &config, &SystemReboot, &host),
+            Err(AvocadoError::StagingFailed { .. })
+        ));
+        assert!(activate_runtime_streaming_with("rt-new", None, &config, &host).is_err());
+        assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-trial"));
+    }
+
+    #[test]
+    fn runtime_trial_activate_the_trial_runtime_itself_succeeds_and_writes_nothing() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        // The trial runtime is staged but another one is active, so the
+        // already-active shortcut does not answer for it.
+        let (tmp, config) = base(&[("rt-old", false), ("rt-trial", true)], Some("rt-old"));
+        plant_marker(tmp.path(), "runtime", "trial", "rt-trial");
+        let before = std::fs::read(marker_path(tmp.path())).unwrap();
+        let host = Host::new(tmp.path());
+        let src = TempDir::new().unwrap();
+
+        let result =
+            activate_runtime_with_hosts("rt-trial", None, &config, &SystemReboot, &host).unwrap();
+        assert!(!result.reboot_required);
+        let streamed = activate_runtime_streaming_with("rt-trial", None, &config, &host).unwrap();
+        assert!(streamed.is_none());
+        let path = manifest_file(src.path(), "rt-trial", true);
+        let log = add_from_manifest_with(&path, &config, &host).unwrap();
+        assert_eq!(
+            log,
+            vec!["Runtime rt-trial is in its health trial, nothing to do.".to_string()]
+        );
+        let (rx, handle) = add_from_manifest_streaming_with(&path, &config, &host).unwrap();
+        let messages: Vec<String> = rx.iter().collect();
+        handle.join().unwrap().unwrap();
+        assert_eq!(
+            messages,
+            vec!["Runtime rt-trial is in its health trial, nothing to do.".to_string()]
+        );
+
+        assert_eq!(std::fs::read(marker_path(tmp.path())).unwrap(), before);
+        assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-old"));
+        assert!(host.calls.borrow().is_empty());
+        assert!(!src.path().join("runtimes").exists());
+    }
+
+    #[test]
+    fn runtime_trial_activate_a_health_runtime_is_refused_during_an_os_trial() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS {
+            let (tmp, config) = health_base();
+            plant_marker(tmp.path(), "os", "trial", "rt-old");
+            let before = std::fs::read(marker_path(tmp.path())).unwrap();
+            let src = TempDir::new().unwrap();
+            let host = Host::new(tmp.path());
+
+            let result = call(src.path(), &config, &host);
+
+            match result {
+                Err(AvocadoError::StagingFailed { reason }) => assert!(
+                    reason.contains("the running OS is in its health trial"),
+                    "{name}: {reason}"
+                ),
+                other => panic!("{name}: expected the OS trial refusal, got {other:?}"),
+            }
+            assert_eq!(
+                std::fs::read(marker_path(tmp.path())).unwrap(),
+                before,
+                "{name}"
+            );
+            assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-old"), "{name}");
+            assert!(host.calls.borrow().is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn runtime_trial_activate_a_runtime_without_health_proceeds_during_an_os_trial() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base(&[("rt-old", false), ("rt-new", false)], Some("rt-old"));
+        plant_marker(tmp.path(), "os", "trial", "rt-old");
+        let before = std::fs::read(marker_path(tmp.path())).unwrap();
+        let host = Host::new(tmp.path());
+
+        let result = activate_runtime_with_hosts("rt-new", None, &config, &SystemReboot, &host);
+
+        assert!(
+            !matches!(result, Err(AvocadoError::StagingFailed { .. })),
+            "{result:?}"
+        );
+        assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-new"));
+        assert_eq!(std::fs::read(marker_path(tmp.path())).unwrap(), before);
+        assert!(host.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn runtime_trial_failed_switch_with_an_unavailable_gate_records_nothing() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS {
+            let (tmp, config) = health_base();
+            std::fs::create_dir(tmp.path().join(".active.new")).unwrap();
+            let src = TempDir::new().unwrap();
+            let mut host = Host::new(tmp.path());
+            host.gate = GateState::Unavailable;
+
+            let result = call(src.path(), &config, &host);
+
+            assert!(result.is_err(), "{name}: the switch must fail");
+            assert!(
+                matches!(
+                    crate::outcome::load(&crate::outcome::outcome_path(tmp.path())),
+                    crate::outcome::Loaded::Missing
+                ),
+                "{name}: an outcome was recorded for a runtime that never went live"
+            );
+        }
+    }
+
+    fn manifest_with_health(id: &str, health: &str) -> String {
+        format!(
+            r#"{{"manifest_version":1,"id":"{id}","runtime":{{"name":"dev","version":"1"}},
+            "built_at":"2026-01-01T00:00:00Z","extensions":[],"health":{health}}}"#
+        )
+    }
+
+    #[test]
+    fn runtime_trial_an_invalid_health_section_is_refused_on_every_path_and_writes_no_marker() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let bad = [
+            r#"{"units":["app.service"],"deadline_seconds":5}"#,
+            r#"{"units":["app.service"],"deadline_seconds":99999}"#,
+            r#"{"units":["app.service"],"future_condition":true}"#,
+        ];
+        for health in bad {
+            for (name, call) in PATHS {
+                let (tmp, config) = health_base();
+                // The activation paths read the staged copy; the add paths the file.
+                let staged = tmp
+                    .path()
+                    .join("runtimes")
+                    .join("rt-new")
+                    .join("manifest.json");
+                std::fs::write(&staged, manifest_with_health("rt-new", health)).unwrap();
+                let src = TempDir::new().unwrap();
+                std::fs::write(
+                    src.path().join("rt-new.json"),
+                    manifest_with_health("rt-new", health),
+                )
+                .unwrap();
+                let host = Host::new(tmp.path());
+
+                let result = match name {
+                    "add" => add_from_manifest_with(
+                        &src.path().join("rt-new.json").to_string_lossy(),
+                        &config,
+                        &host,
+                    )
+                    .map(|_| ()),
+                    "add_streaming" => add_from_manifest_streaming_with(
+                        &src.path().join("rt-new.json").to_string_lossy(),
+                        &config,
+                        &host,
+                    )
+                    .map(|_| ()),
+                    _ => call(src.path(), &config, &host),
+                };
+
+                match result {
+                    Err(AvocadoError::StagingFailed { reason }) => {
+                        assert!(reason.contains("health"), "{name} {health}: {reason}")
+                    }
+                    other => panic!("{name} {health}: expected StagingFailed, got {other:?}"),
+                }
+                assert!(!marker_path(tmp.path()).exists(), "{name} {health}");
+                assert_eq!(
+                    active_id(tmp.path()).as_deref(),
+                    Some("rt-old"),
+                    "{name} {health}"
+                );
+                assert!(host.calls.borrow().is_empty(), "{name} {health}");
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_trial_activate_without_a_gate_unit_activates_untried_and_records_verified() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = health_base();
+        let mut host = Host::new(tmp.path());
+        host.gate = GateState::Unavailable;
+
+        let _ = activate_runtime_with_hosts("rt-new", None, &config, &SystemReboot, &host);
+
+        assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-new"));
+        assert!(!marker_path(tmp.path()).exists());
+        assert_eq!(host.calls.borrow().len(), 1, "no gate start");
+        match crate::outcome::load(&crate::outcome::outcome_path(tmp.path())) {
+            crate::outcome::Loaded::Present(rec) => {
+                assert_eq!(rec.outcome, crate::outcome::Outcome::Verified);
+                assert_eq!(rec.note.as_deref(), Some("gate unavailable"));
+            }
+            _ => panic!("no outcome recorded"),
+        }
     }
 }
