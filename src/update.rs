@@ -52,18 +52,8 @@ pub enum UpdateError {
 
     /// The runtime is in the rejected store: an earlier update of it failed its
     /// health trial or an operator rejected it.
-    #[error("{}", rejected_refusal(.runtime, .reason))]
+    #[error("{}", crate::rejected::refusal(.runtime, .reason))]
     RuntimeRejected { runtime: String, reason: String },
-}
-
-/// The refusal text for a rejected runtime, shared by every refusal site so the
-/// message names the runtime, the reason and the way out.
-// Task 18.1's runtime_trial module owns the shared refusal messages; this local
-// copy stands in until it exposes one for rejected runtimes.
-pub(crate) fn rejected_refusal(runtime: &str, reason: &str) -> String {
-    format!(
-        "runtime {runtime} is rejected ({reason}); run 'avocadoctl runtime unreject {runtime}' to allow it again"
-    )
 }
 
 /// An OS-update failure as an `UpdateError`: a pending reboot keeps its typed
@@ -536,12 +526,15 @@ fn run_update(
     // A runtime in the rejected store is refused as soon as its manifest is
     // known: before the OS-bundle decision, any image fetch or any marker
     // write. Only the staging directory made for the manifest is removed. A
-    // damaged store loads as empty, so it never blocks an update.
+    // damaged store loads as empty, so it never blocks an update. The active
+    // runtime is not refused: re-sending it is the already-current no-op.
     if let Ok(content) = fs::read_to_string(staging_dir.join("manifest.json")) {
         if let Ok(manifest) = serde_json::from_str::<RuntimeManifest>(&content) {
+            let is_active = RuntimeManifest::load_active(base_dir)
+                .is_some_and(|active| active.id == manifest.id);
             if let Some(entry) = crate::rejected::load(base_dir)
                 .into_iter()
-                .find(|e| e.runtime_id == manifest.id)
+                .find(|e| !is_active && e.runtime_id == manifest.id)
             {
                 let _ = fs::remove_dir_all(&staging_dir);
                 return Err(UpdateError::RuntimeRejected {
@@ -5173,6 +5166,35 @@ mod tests {
 
         assert_eq!(result.unwrap(), UpdateOutcome::Activated);
         assert!(tmp.path().join("runtimes").join(repo.runtime_id()).is_dir());
+    }
+
+    #[test]
+    fn rejected_add_resend_of_the_rejected_active_runtime_is_a_no_op() {
+        let repo = TestRepo::new();
+        let tmp = harness_base();
+        let (first, _) = update_over(&repo, tmp.path(), false);
+        assert_eq!(first.unwrap(), UpdateOutcome::Activated);
+        reject(tmp.path(), repo.runtime_id(), "health check failed");
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::AlreadyCurrent);
+    }
+
+    #[test]
+    fn rejected_add_a_rejected_runtime_is_refused_while_another_is_active() {
+        let repo = TestRepo::new();
+        let tmp = harness_base();
+        let active = already_current_manifest("9215192f-0000-0000-0000-000000000000");
+        make_active(tmp.path(), &active, true);
+        reject(tmp.path(), repo.runtime_id(), "health check failed");
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert!(
+            matches!(result, Err(UpdateError::RuntimeRejected { .. })),
+            "{result:?}"
+        );
     }
 
     #[test]
