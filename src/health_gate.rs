@@ -411,7 +411,7 @@ impl GateExit {
 /// The record of `outcome` for `marker`, carrying the runtime ids and kind the
 /// marker holds. The runtime is the marker's own, or the one the boot pass
 /// promoted; a marker without ids still records its outcome, with none.
-fn gate_record(marker: &PendingUpdate, outcome: Outcome) -> OutcomeRecord {
+pub(crate) fn gate_record(marker: &PendingUpdate, outcome: Outcome) -> OutcomeRecord {
     OutcomeRecord::for_marker(marker, outcome).with_runtime(
         marker.kind,
         marker
