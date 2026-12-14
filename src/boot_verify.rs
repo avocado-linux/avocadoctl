@@ -4,7 +4,7 @@
 //! gathered, so the whole decision table is testable without a device.
 
 use crate::commands::image_adaptor::SystemdError;
-use crate::health_gate::recorded_decision;
+use crate::health_gate::{gate_record, recorded_decision};
 use crate::os_update::{PendingLoad, PendingUpdate, Phase};
 use crate::outcome::{
     rollback_failed_reason, Outcome, OutcomeRecord, COMMIT_FAILED_NOTE, NO_CONDITIONS,
@@ -138,7 +138,7 @@ pub(crate) fn execute(
             commit_and_clear(marker, base_dir, host, note, true)
         }
         BootAction::Interrupted => {
-            let mut record = OutcomeRecord::for_marker(marker, Outcome::Interrupted);
+            let mut record = gate_record(marker, Outcome::Interrupted);
             record.reason = Some(INTERRUPTED.to_string());
             host.record(base_dir, record);
             let _ = host.clear_marker(base_dir);
@@ -185,7 +185,7 @@ fn commit_and_clear(
     if promote {
         host.promote_runtime(marker);
     }
-    let mut record = OutcomeRecord::for_marker(marker, Outcome::Verified);
+    let mut record = gate_record(marker, Outcome::Verified);
     record.note = note.map(str::to_string);
     host.record(base_dir, record);
     let _ = host.clear_marker(base_dir);
@@ -204,13 +204,10 @@ fn roll_back(
     note: Option<&str>,
 ) -> Result<bool, SystemdError> {
     let (mut record, moved) = match host.rollback(marker) {
-        Ok(true) => (OutcomeRecord::for_marker(marker, Outcome::RolledBack), true),
-        Ok(false) => (
-            OutcomeRecord::for_marker(marker, Outcome::FailedNoRollback),
-            false,
-        ),
+        Ok(true) => (gate_record(marker, Outcome::RolledBack), true),
+        Ok(false) => (gate_record(marker, Outcome::FailedNoRollback), false),
         Err(e) => {
-            let mut r = OutcomeRecord::for_marker(marker, Outcome::RollbackFailed);
+            let mut r = gate_record(marker, Outcome::RollbackFailed);
             r.reason = Some(rollback_failed_reason(reason, &e));
             (r, false)
         }
@@ -560,6 +557,82 @@ mod tests {
         host: &FakeHost,
     ) -> Result<bool, SystemdError> {
         execute(action, marker, Path::new("/base"), host)
+    }
+
+    fn marker_with_ids(runtime: Option<&str>, previous: Option<&str>) -> PendingUpdate {
+        let mut m = marker("activated", false);
+        m.runtime_id = runtime.map(str::to_string);
+        m.previous_runtime_id = previous.map(str::to_string);
+        m
+    }
+
+    #[test]
+    fn boot_record_mismatch_rollback_records_both_runtime_ids_and_kind_os() {
+        let host = FakeHost::default();
+        let m = marker_with_ids(Some("r2"), Some("r1"));
+        let moved = execute_on(BootAction::Rollback, &m, &host).unwrap();
+        assert!(moved);
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::RolledBack);
+        assert_eq!(rec.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(rec.previous_runtime_id.as_deref(), Some("r1"));
+        assert_eq!(rec.kind, Some(crate::outcome::UpdateKind::Os));
+    }
+
+    #[test]
+    fn boot_record_verified_commit_without_health_records_the_new_runtime_id() {
+        let host = FakeHost::default();
+        let m = marker_with_ids(Some("r2"), Some("r1"));
+        execute_on(BootAction::CommitAndClear { note: None }, &m, &host).unwrap();
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::Verified);
+        assert_eq!(rec.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(rec.previous_runtime_id.as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn boot_record_commit_failed_rollback_records_the_runtime_ids() {
+        let host = FakeHost {
+            commit_error: Some("efibootmgr exploded"),
+            ..Default::default()
+        };
+        let m = marker_with_ids(Some("r2"), Some("r1"));
+        execute_on(BootAction::CommitAndClear { note: None }, &m, &host).unwrap();
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::RolledBack);
+        assert_eq!(rec.note.as_deref(), Some("commit failed"));
+        assert_eq!(rec.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(rec.previous_runtime_id.as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn boot_record_marker_without_ids_still_records_with_none() {
+        let host = FakeHost::default();
+        let m = marker_with_ids(None, None);
+        execute_on(BootAction::Rollback, &m, &host).unwrap();
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::RolledBack);
+        assert_eq!(rec.runtime_id, None);
+        assert_eq!(rec.previous_runtime_id, None);
+        assert_eq!(rec.kind, Some(crate::outcome::UpdateKind::Os));
+    }
+
+    #[test]
+    fn boot_record_falls_back_to_the_promoted_runtime_id() {
+        let host = FakeHost::default();
+        let mut m = marker_with_ids(None, Some("r1"));
+        m.promoted_runtime_id = Some("r2".to_string());
+        execute_on(BootAction::CommitAndClear { note: None }, &m, &host).unwrap();
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.runtime_id.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn boot_record_only_the_host_reboots_after_a_moved_rollback() {
+        let host = FakeHost::default();
+        let m = marker_with_ids(Some("r2"), Some("r1"));
+        execute_on(BootAction::Rollback, &m, &host).unwrap();
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
     }
 
     #[test]
