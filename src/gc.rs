@@ -18,7 +18,8 @@ pub struct GcResult {
 ///
 /// Keeps at most `retention` runtimes. The active runtime and any runtime
 /// referenced by `pending-update.json` (the pending one and the previous one a
-/// rollback returns to) are always kept regardless of the limit.
+/// rollback returns to, for an OS marker and a runtime-kind trial marker alike)
+/// are always kept regardless of the limit.
 pub fn collect_garbage(base_dir: &Path, retention: u32) -> Result<GcResult, StagingError> {
     // Same lock as `update::perform_update`. Between an update installing its
     // images and writing the runtime manifest, those images are referenced by
@@ -427,6 +428,67 @@ mod tests {
         assert_eq!(result.removed_runtimes.len(), 2, "{result:?}");
         assert!(!tmp.path().join("runtimes/rt-2").exists());
         assert!(!tmp.path().join("runtimes/rt-3").exists());
+    }
+
+    fn write_runtime_trial_marker(base_dir: &Path, trial: &str, previous: &str) {
+        let marker = serde_json::json!({
+            "os_build_id": "",
+            "verify": null,
+            "rollback": null,
+            "previous_slot": "",
+            "phase": "trial",
+            "runtime_id": trial,
+            "previous_runtime_id": previous,
+            "kind": "runtime"
+        });
+        fs::write(
+            base_dir.join("pending-update.json"),
+            serde_json::to_string(&marker).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_four_runtimes(base_dir: &Path) {
+        for (id, at) in [
+            ("rt-1", "2026-01-01T00:00:00Z"),
+            ("rt-2", "2026-01-02T00:00:00Z"),
+            ("rt-3", "2026-01-03T00:00:00Z"),
+            ("rt-4", "2026-01-04T00:00:00Z"),
+        ] {
+            write_manifest(base_dir, &make_manifest(id, at, &format!("img-{id}")));
+        }
+    }
+
+    #[test]
+    fn runtime_trial_gc_retention_one_keeps_the_trial_and_the_previous_runtime() {
+        let tmp = TempDir::new().unwrap();
+        write_four_runtimes(tmp.path());
+        // rt-4 is the active trial runtime; rt-1 is what a rollback returns to.
+        set_active(tmp.path(), "rt-4");
+        write_runtime_trial_marker(tmp.path(), "rt-4", "rt-1");
+
+        let result = collect_garbage(tmp.path(), 1).unwrap();
+
+        assert!(tmp.path().join("runtimes/rt-4").exists(), "trial");
+        assert!(tmp.path().join("runtimes/rt-1").exists(), "previous");
+        assert!(!tmp.path().join("runtimes/rt-2").exists());
+        assert!(!tmp.path().join("runtimes/rt-3").exists());
+        assert_eq!(result.removed_runtimes.len(), 2, "{result:?}");
+    }
+
+    #[test]
+    fn runtime_trial_gc_with_no_marker_applies_retention_as_before() {
+        let tmp = TempDir::new().unwrap();
+        write_four_runtimes(tmp.path());
+        set_active(tmp.path(), "rt-4");
+
+        let result = collect_garbage(tmp.path(), 1).unwrap();
+
+        assert!(tmp.path().join("runtimes/rt-4").exists());
+        for id in ["rt-1", "rt-2", "rt-3"] {
+            assert!(!tmp.path().join("runtimes").join(id).exists(), "{id}");
+        }
+        assert_eq!(result.removed_runtimes.len(), 3, "{result:?}");
     }
 
     #[test]
