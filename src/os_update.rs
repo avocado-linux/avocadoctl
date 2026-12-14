@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::manifest::DEFAULT_AVOCADO_DIR;
+use crate::outcome::UpdateKind;
 
 const PENDING_UPDATE_FILENAME: &str = "pending-update.json";
 const OS_UPDATE_STAGING_DIR: &str = ".os-update-staging";
@@ -455,6 +456,32 @@ pub struct PendingUpdate {
     /// decides it has not happened yet. Absent on markers older than this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_boot_id: Option<String>,
+    /// What the marker guards. A marker without the key is an OS marker, which
+    /// is every marker written before runtime trials existed; the key is
+    /// written only for a runtime one.
+    #[serde(default = "default_update_kind", skip_serializing_if = "kind_is_os")]
+    pub kind: UpdateKind,
+}
+
+fn default_update_kind() -> UpdateKind {
+    UpdateKind::Os
+}
+
+fn kind_is_os(kind: &UpdateKind) -> bool {
+    *kind == UpdateKind::Os
+}
+
+impl PendingUpdate {
+    /// A runtime trial: a runtime was promoted and awaits its verdict. Its
+    /// `runtime_id` is the trial runtime, `previous_runtime_id` the one to
+    /// restore, `os_build_id` the running OS build, `previous_slot` empty.
+    pub fn is_runtime_trial(&self) -> bool {
+        self.kind == UpdateKind::Runtime && self.phase.effective() == Phase::Trial
+    }
+
+    pub fn is_os_marker(&self) -> bool {
+        self.kind == UpdateKind::Os
+    }
 }
 
 // --- Public API ---
@@ -623,6 +650,7 @@ fn apply_os_update_in(
         reject_reason: None,
         promoted_runtime_id: None,
         applied_boot_id: None,
+        kind: UpdateKind::Os,
     };
     write_pending_update(&pending, base_dir)?;
 
@@ -4214,6 +4242,7 @@ fn apply_os_update_streaming_in<R: Read>(
         reject_reason: None,
         promoted_runtime_id: None,
         applied_boot_id: None,
+        kind: UpdateKind::Os,
     };
     write_pending_update(&pending, base_dir)?;
 
@@ -5333,6 +5362,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
+            kind: UpdateKind::Os,
         };
         assert!(commit_os_update(&pending, false).is_ok());
 
@@ -5372,6 +5402,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
+            kind: UpdateKind::Os,
         };
         let path = tmp.path().join("pending.json");
         write_pending_update_at(&pending, &path).unwrap();
@@ -5420,6 +5451,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
+            kind: UpdateKind::Os,
         };
 
         write_pending_update(&pending, tmp.path()).unwrap();
@@ -5464,6 +5496,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
+            kind: UpdateKind::Os,
         }
     }
 
@@ -10242,6 +10275,49 @@ PRETTY_NAME="Avocado Linux 2024.1"
         format!(
             r#"{{"os_build_id":"earlier","verify":null,"rollback":null,"previous_slot":"a"{phase_field}{runtime_field}}}"#
         )
+    }
+
+    #[test]
+    fn marker_kind_a_file_without_kind_reads_os() {
+        let m: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        assert_eq!(m.kind, UpdateKind::Os);
+        assert!(m.is_os_marker());
+        assert!(!m.is_runtime_trial());
+    }
+
+    #[test]
+    fn marker_kind_os_marker_writes_no_kind_key() {
+        let m: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(!json.contains("\"kind\""), "{json}");
+    }
+
+    #[test]
+    fn marker_kind_runtime_marker_round_trips_with_its_previous_runtime_id() {
+        let mut m: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        m.kind = UpdateKind::Runtime;
+        m.phase = Phase::Trial;
+        m.runtime_id = Some("rt-new".to_string());
+        m.previous_runtime_id = Some("rt-old".to_string());
+        m.previous_slot = String::new();
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("\"kind\":\"runtime\""), "{json}");
+        let back: PendingUpdate = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.kind, UpdateKind::Runtime);
+        assert_eq!(back.previous_runtime_id.as_deref(), Some("rt-old"));
+        assert_eq!(back.runtime_id.as_deref(), Some("rt-new"));
+        assert!(back.is_runtime_trial());
+        assert!(!back.is_os_marker());
+    }
+
+    #[test]
+    fn marker_kind_runtime_marker_outside_trial_is_not_a_runtime_trial() {
+        let mut m: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        m.kind = UpdateKind::Runtime;
+        m.phase = Phase::Rejected;
+        assert!(!m.is_runtime_trial());
+        m.phase = Phase::Unknown;
+        assert!(!m.is_runtime_trial());
     }
 
     #[test]
