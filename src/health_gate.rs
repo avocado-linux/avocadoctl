@@ -349,6 +349,10 @@ pub trait GateHost: HealthHost {
     /// `Ok(true)` when the boot target moved, `Ok(false)` when the marker
     /// carries no rollback actions.
     fn rollback(&self, marker: &PendingUpdate) -> Result<bool, String>;
+    /// Re-activate the runtime before a failed runtime trial and refresh the
+    /// extensions. `Ok(true)` when it is active again, `Ok(false)` when it is
+    /// not on disk (or the marker names none), so the trial runtime stays.
+    fn rollback_runtime(&self, marker: &PendingUpdate) -> Result<bool, String>;
     fn record(&self, record: OutcomeRecord);
     fn clear_marker(&self) -> Result<(), String>;
     fn reboot(&self) -> Result<(), String>;
@@ -370,6 +374,9 @@ pub enum Skipped {
 pub enum GateExit {
     Nothing(Skipped, String),
     Verified,
+    /// A runtime trial failed and the previous runtime is active again; no
+    /// slot action ran and no reboot is requested.
+    RuntimeRolledBack(String),
     RolledBack(String),
     FailedNoRollback(String),
     RollbackFailed(String),
@@ -384,7 +391,10 @@ pub enum GateExit {
 impl GateExit {
     pub fn exit_code(&self) -> i32 {
         match self {
-            GateExit::Nothing(..) | GateExit::Verified | GateExit::RolledBack(_) => 0,
+            GateExit::Nothing(..)
+            | GateExit::Verified
+            | GateExit::RolledBack(_)
+            | GateExit::RuntimeRolledBack(_) => 0,
             GateExit::FailedNoRollback(_)
             | GateExit::RollbackFailed(_)
             | GateExit::RebootFailed(_)
@@ -400,6 +410,9 @@ impl GateExit {
             }
             GateExit::Verified => "verified: the update is committed".to_string(),
             GateExit::RolledBack(r) => format!("rolled_back: {r}; rebooting"),
+            GateExit::RuntimeRolledBack(r) => {
+                format!("rolled_back: {r}; the previous runtime is active again")
+            }
             GateExit::FailedNoRollback(r) => {
                 format!("failed_no_rollback: {r}; no rollback actions, the slot keeps running")
             }
@@ -477,8 +490,13 @@ pub(crate) fn recorded_decision(
 /// Finish a trial the gate already decided without deciding again: a
 /// committed slot is never rolled back and a failed one is never committed.
 /// Only the marker removal is retried, and the reboot only after a rollback
-/// that moved the target in this same boot, which nothing has rebooted yet.
-fn finish_decided(host: &impl GateHost, earlier: &OutcomeRecord) -> GateExit {
+/// that moved the target in this same boot, which nothing has rebooted yet. A
+/// runtime trial never reboots: its rollback only flipped the active link.
+fn finish_decided(
+    host: &impl GateHost,
+    marker: &PendingUpdate,
+    earlier: &OutcomeRecord,
+) -> GateExit {
     let outcome = serde_json::to_value(earlier.outcome)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -489,7 +507,8 @@ fn finish_decided(host: &impl GateHost, earlier: &OutcomeRecord) -> GateExit {
             "{what}, but its pending-update marker could not be removed: {e}"
         ));
     }
-    let reboot = earlier.outcome == Outcome::RolledBack
+    let reboot = marker.is_os_marker()
+        && earlier.outcome == Outcome::RolledBack
         && earlier.boot_id.is_some()
         && earlier.boot_id == host.boot_id();
     if !reboot {
@@ -504,6 +523,41 @@ fn finish_decided(host: &impl GateHost, earlier: &OutcomeRecord) -> GateExit {
             format!("{what}; removed its leftover pending-update marker; rebooting"),
         ),
         Err(e) => GateExit::RebootFailed(format!("{what}; the reboot failed: {e}")),
+    }
+}
+
+/// Settle a runtime trial: a pass records `verified`; a failure re-activates
+/// the previous runtime. There is no slot to commit or roll back and no
+/// reboot, and a runtime that cannot be restored stays active.
+fn finish_runtime_trial(
+    host: &impl GateHost,
+    marker: &PendingUpdate,
+    failure: Option<String>,
+) -> GateExit {
+    let Some(reason) = failure else {
+        let mut record = gate_record(marker, Outcome::Verified);
+        if marker.health.is_none() {
+            record.note = Some(NO_CONDITIONS.to_string());
+        }
+        return finish(host, record, false, GateExit::Verified);
+    };
+    match host.rollback_runtime(marker) {
+        Ok(true) => {
+            let mut record = gate_record(marker, Outcome::RolledBack);
+            record.reason = Some(reason.clone());
+            finish(host, record, false, GateExit::RuntimeRolledBack(reason))
+        }
+        Ok(false) => {
+            let mut record = gate_record(marker, Outcome::FailedNoRollback);
+            record.reason = Some(reason.clone());
+            finish(host, record, false, GateExit::FailedNoRollback(reason))
+        }
+        Err(e) => {
+            let reason = rollback_failed_reason(&reason, &e);
+            let mut record = gate_record(marker, Outcome::RollbackFailed);
+            record.reason = Some(reason.clone());
+            finish(host, record, false, GateExit::RollbackFailed(reason))
+        }
     }
 }
 
@@ -523,7 +577,7 @@ pub fn run_gate(host: &impl GateHost) -> GateExit {
         return idle("update is not in a trial");
     }
     if let Some(earlier) = earlier_decision(host, &marker) {
-        return finish_decided(host, &earlier);
+        return finish_decided(host, &marker, &earlier);
     }
     let failure = match &marker.health {
         None => None,
@@ -532,6 +586,9 @@ pub fn run_gate(host: &impl GateHost) -> GateExit {
             Verdict::Fail(reason) => Some(reason),
         },
     };
+    if marker.is_runtime_trial() {
+        return finish_runtime_trial(host, &marker, failure);
+    }
     // A failed commit fails the update the same way a failed condition does:
     // every loader reverts an uncommitted slot within a few boots, and by then
     // the runtime promoted at `EnterTrial` would be left running on the old OS.
@@ -1066,6 +1123,7 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         unit: &'static str,
         commit: Result<(), String>,
         rollback: Result<bool, String>,
+        runtime_rollback: Result<bool, String>,
         calls: RefCell<Vec<&'static str>>,
         records: RefCell<Vec<OutcomeRecord>>,
         now: Cell<Duration>,
@@ -1082,6 +1140,7 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
                 unit: "active",
                 commit: Ok(()),
                 rollback: Ok(true),
+                runtime_rollback: Ok(true),
                 calls: RefCell::new(Vec::new()),
                 records: RefCell::new(Vec::new()),
                 now: Cell::new(Duration::ZERO),
@@ -1141,6 +1200,10 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         fn rollback(&self, _marker: &PendingUpdate) -> Result<bool, String> {
             self.calls.borrow_mut().push("rollback");
             self.rollback.clone()
+        }
+        fn rollback_runtime(&self, _marker: &PendingUpdate) -> Result<bool, String> {
+            self.calls.borrow_mut().push("rollback_runtime");
+            self.runtime_rollback.clone()
         }
         fn record(&self, record: OutcomeRecord) {
             self.calls.borrow_mut().push("record");
@@ -1689,5 +1752,161 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         let r = host.record_of();
         assert_eq!(r.outcome, Outcome::FailedNoRollback);
         assert_eq!(r.previous_runtime_id.as_deref(), Some("r1"));
+    }
+
+    const RUNTIME_HEALTH: &str =
+        r#","health":{"units":["a.service"],"settle_seconds":0,"deadline_seconds":30}"#;
+
+    fn runtime_gate(health: bool) -> GateFake {
+        let extra = format!(
+            r#","kind":"runtime","runtime_id":"r2","previous_runtime_id":"r1"{}"#,
+            if health { RUNTIME_HEALTH } else { "" }
+        );
+        GateFake::new(PendingLoad::Present(ids_marker(&extra)))
+    }
+
+    fn runtime_record(outcome: Outcome, boot: &str) -> OutcomeRecord {
+        let mut r = OutcomeRecord::new(outcome);
+        r.os_build_id = Some("build-7".to_string());
+        r.new_slot = Some("b".to_string());
+        r.update_id = Some("u-7".to_string());
+        r.boot_id = Some(boot.to_string());
+        r
+    }
+
+    #[test]
+    fn runtime_gate_pass_records_verified_clears_and_never_commits_or_reboots() {
+        let host = runtime_gate(true);
+        assert_eq!(run_gate(&host), GateExit::Verified);
+        assert_eq!(
+            host.calls(),
+            vec![
+                "in_initrd",
+                "load_marker",
+                "last_outcome",
+                "record",
+                "clear_marker"
+            ]
+        );
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::Verified);
+        assert_eq!(r.kind, Some(crate::outcome::UpdateKind::Runtime));
+        assert_eq!(r.runtime_id.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn runtime_gate_fail_reactivates_previous_records_rolled_back_and_does_not_reboot() {
+        let mut host = runtime_gate(true);
+        host.unit = "failed";
+        let exit = run_gate(&host);
+        assert!(matches!(exit, GateExit::RuntimeRolledBack(_)), "{exit:?}");
+        assert_eq!(exit.exit_code(), 0);
+        assert!(!exit.message().contains("rebooting"), "{}", exit.message());
+        assert_eq!(
+            host.calls(),
+            vec![
+                "in_initrd",
+                "load_marker",
+                "last_outcome",
+                "rollback_runtime",
+                "record",
+                "clear_marker"
+            ]
+        );
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::RolledBack);
+        assert_eq!(r.kind, Some(crate::outcome::UpdateKind::Runtime));
+        assert_eq!(r.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(r.previous_runtime_id.as_deref(), Some("r1"));
+        let reason = r.reason.unwrap();
+        assert!(
+            reason.contains("a.service") && reason.contains("failed"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn runtime_gate_previous_runtime_gone_records_failed_no_rollback_and_keeps_the_trial() {
+        let mut host = runtime_gate(true);
+        host.unit = "failed";
+        host.runtime_rollback = Ok(false);
+        let exit = run_gate(&host);
+        assert!(matches!(exit, GateExit::FailedNoRollback(_)), "{exit:?}");
+        assert_eq!(exit.exit_code(), 1);
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::FailedNoRollback);
+        assert_eq!(r.runtime_id.as_deref(), Some("r2"));
+        assert!(!host.calls().contains(&"reboot"));
+    }
+
+    #[test]
+    fn runtime_gate_reactivation_error_records_rollback_failed_with_both_reasons() {
+        let mut host = runtime_gate(true);
+        host.unit = "failed";
+        host.runtime_rollback = Err("link busy".to_string());
+        let exit = run_gate(&host);
+        assert!(matches!(exit, GateExit::RollbackFailed(_)), "{exit:?}");
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::RollbackFailed);
+        let reason = r.reason.unwrap();
+        assert!(
+            reason.contains("a.service") && reason.ends_with("; rollback failed: link busy"),
+            "{reason}"
+        );
+        assert!(!host.calls().contains(&"reboot"));
+    }
+
+    #[test]
+    fn runtime_gate_decided_trial_is_only_cleared_never_evaluated_or_rolled_back_again() {
+        for outcome in [Outcome::Verified, Outcome::RolledBack] {
+            let mut host = runtime_gate(true);
+            host.unit = "failed";
+            host.last = Some(runtime_record(outcome, "boot-now"));
+            let exit = run_gate(&host);
+            assert!(
+                matches!(exit, GateExit::Nothing(Skipped::Idle, _)),
+                "{exit:?}"
+            );
+            assert_eq!(
+                host.calls(),
+                vec!["in_initrd", "load_marker", "last_outcome", "clear_marker"],
+                "{outcome:?}"
+            );
+            assert!(host.records.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn runtime_gate_decided_trial_with_an_uncleared_marker_exits_1_and_never_reboots() {
+        let mut host = runtime_gate(true);
+        host.last = Some(runtime_record(Outcome::RolledBack, "boot-now"));
+        host.clear_error = Some("busy".to_string());
+        let exit = run_gate(&host);
+        assert!(matches!(exit, GateExit::MarkerNotCleared(_)), "{exit:?}");
+        assert!(!host.calls().contains(&"reboot"));
+    }
+
+    #[test]
+    fn runtime_gate_failed_trial_with_an_uncleared_marker_exits_1_naming_the_error() {
+        let mut host = runtime_gate(true);
+        host.unit = "failed";
+        host.clear_error = Some("busy".to_string());
+        let exit = run_gate(&host);
+        assert!(matches!(exit, GateExit::MarkerNotCleared(_)), "{exit:?}");
+        assert!(exit.message().contains("busy"), "{}", exit.message());
+        assert!(!host.calls().contains(&"reboot"));
+    }
+
+    #[test]
+    fn runtime_gate_os_marker_still_rolls_back_through_the_slot_action_and_reboots() {
+        let mut host = present("trial", true);
+        host.unit = "failed";
+        assert!(matches!(run_gate(&host), GateExit::RolledBack(_)));
+        let calls = host.calls();
+        assert!(
+            calls.contains(&"rollback") && calls.contains(&"reboot"),
+            "{calls:?}"
+        );
+        assert!(!calls.contains(&"rollback_runtime"), "{calls:?}");
     }
 }
