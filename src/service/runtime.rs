@@ -272,6 +272,7 @@ pub fn add_from_manifest_streaming(
     if refuse_other_pending_reboot(base_path, &manifest.id)? {
         return Ok(message_streaming(&pending_manifest_message(&manifest.id)));
     }
+    refuse_rejected_runtime(base_path, &manifest.id)?;
 
     staging::validate_manifest_images(&manifest, base_path)?;
     staging::stage_manifest(&manifest, &manifest_content, base_path, false)?;
@@ -322,6 +323,7 @@ pub fn activate_runtime_streaming(
     if is_active {
         return Ok(None); // Already active, nothing to do
     }
+    refuse_rejected_runtime(base_path, &matched.id)?;
     // Read the setting as the file holds it now, before the OS is written.
     let (policy, _warning) = decided_policy(config);
     if reapplies_pending {
@@ -425,6 +427,7 @@ pub fn add_from_manifest(
     if refuse_other_pending_reboot(base_path, &manifest.id)? {
         return Ok(vec![pending_manifest_message(&manifest.id)]);
     }
+    refuse_rejected_runtime(base_path, &manifest.id)?;
 
     staging::validate_manifest_images(&manifest, base_path)?;
     staging::stage_manifest(&manifest, &manifest_content, base_path, false)?;
@@ -501,6 +504,7 @@ fn activate_runtime_with_host(
         // Already active, nothing to do
         return Ok(no_op());
     }
+    refuse_rejected_runtime(base_path, &matched.id)?;
     // Read the setting as the file holds it now, before the OS is written.
     let (policy, warning) = decided_policy(config);
     if reapplies_pending {
@@ -580,6 +584,21 @@ pub(crate) fn refuse_other_pending_reboot(
         }
         Some(_) => Ok(true),
         None => Ok(false),
+    }
+}
+
+/// Refuse a runtime that is in the rejected store, before any work is done. A
+/// damaged store loads as empty, so it never blocks an update.
+fn refuse_rejected_runtime(base_dir: &Path, runtime_id: &str) -> Result<(), AvocadoError> {
+    match crate::rejected::load(base_dir)
+        .into_iter()
+        .find(|e| e.runtime_id == runtime_id)
+    {
+        Some(entry) => Err(AvocadoError::RuntimeRejected {
+            runtime: entry.runtime_id,
+            reason: entry.reason,
+        }),
+        None => Ok(()),
     }
 }
 
@@ -1409,6 +1428,86 @@ mod guard_tests {
         handle.join().unwrap().unwrap();
         assert!(msg.contains("reboot"), "{msg}");
         assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    fn base_with_an_active_runtime() -> (TempDir, Config) {
+        let (tmp, config) = staged_base(&["rt-active", "rt-pending"]);
+        staging::activate_runtime("rt-active", tmp.path()).unwrap();
+        (tmp, config)
+    }
+
+    fn reject(base: &Path, id: &str) {
+        crate::rejected::add(
+            base,
+            crate::rejected::RejectedEntry::new(id, "health trial failed", None),
+        )
+        .unwrap();
+    }
+
+    fn assert_rejected_err<T: std::fmt::Debug>(result: Result<T, AvocadoError>, id: &str) {
+        match result {
+            Err(AvocadoError::RuntimeRejected { runtime, reason }) => {
+                assert_eq!(runtime, id);
+                assert_eq!(reason, "health trial failed");
+            }
+            other => panic!("expected RuntimeRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejected_service_activating_a_rejected_runtime_fails_typed_and_keeps_the_active_one() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        reject(tmp.path(), "rt-pending");
+
+        assert_rejected_err(
+            activate_runtime_with_host("rt-pending", None, &config, &SystemReboot),
+            "rt-pending",
+        );
+        assert_rejected_err(
+            activate_runtime_streaming("rt-pending", None, &config).map(|_| ()),
+            "rt-pending",
+        );
+        assert_eq!(
+            RuntimeManifest::load_active(tmp.path()).map(|m| m.id),
+            Some("rt-active".to_string())
+        );
+    }
+
+    #[test]
+    fn rejected_service_activating_another_runtime_still_works() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        reject(tmp.path(), "rt-active");
+
+        // The extension refresh after the switch needs privileges the test
+        // lacks, so only the refusal and the switch itself are asserted.
+        let result = activate_runtime_with_host("rt-pending", None, &config, &SystemReboot);
+        assert!(
+            !matches!(result, Err(AvocadoError::RuntimeRejected { .. })),
+            "an unrejected runtime must not be refused: {result:?}"
+        );
+        assert_eq!(
+            RuntimeManifest::load_active(tmp.path()).map(|m| m.id),
+            Some("rt-pending".to_string())
+        );
+    }
+
+    #[test]
+    fn rejected_service_adding_a_rejected_manifest_fails_typed_and_stages_nothing() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = staged_base(&[]);
+        reject(tmp.path(), "rt-new");
+        let src = TempDir::new().unwrap();
+        let path = manifest_file(src.path(), "rt-new");
+
+        assert_rejected_err(add_from_manifest(&path, &config), "rt-new");
+        assert_rejected_err(
+            add_from_manifest_streaming(&path, &config).map(|_| ()),
+            "rt-new",
+        );
+        assert!(!tmp.path().join("runtimes").join("rt-new").exists());
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
     }
 
     #[test]
