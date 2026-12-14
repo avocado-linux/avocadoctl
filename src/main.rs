@@ -424,7 +424,11 @@ fn main() {
                 Some(("list", _)) => {
                     let mut client = vl_rt::VarlinkClient::new(conn);
                     match client.list().call() {
-                        Ok(reply) => varlink_client::print_runtimes(&reply.runtimes, &output),
+                        Ok(reply) => varlink_client::print_runtimes(
+                            &reply.runtimes,
+                            std::path::Path::new(&config.get_avocado_base_dir()),
+                            &output,
+                        ),
                         Err(e) => varlink_client::exit_with_rpc_error(e, &output),
                     }
                 }

@@ -97,6 +97,36 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   because the older `avocadoctl` applying it drops `health`. A Jetson manifest
   must not add `health` until `nvbootctrl verify` is out of the BSP `on_merge`
   entries and in a `commit` action. See `docs/features/update-health-gate.md`.
+- **Runtime health trial, rejected runtimes and runtime outcomes.** A runtime
+  manifest may carry `health`, with the same conditions as an OS bundle. An
+  extension-only update (or `runtime activate`) that declares it no longer ends
+  at the symlink flip: the pending-update marker is written first with
+  `kind` runtime and phase `trial`, the active runtime is switched, and
+  `avocado-update-health.service` judges the new runtime with no reboot. A pass
+  records `verified`; a failure re-activates the previous runtime and refreshes
+  the extensions, and records `rolled_back` with the failing condition. A
+  previous runtime that is gone records `failed_no_rollback` and keeps the
+  trial runtime, and a failed re-activation records `rollback_failed`. A
+  runtime without `health` activates as before, and so does one activated when
+  the gate unit is not enabled (the outcome notes the gate was unavailable).
+  While a runtime trial is open, another runtime and any OS update are
+  refused, a runtime that declares `health` is refused during an OS trial, and
+  garbage collection keeps the trial and previous runtimes. A runtime the
+  device rolled back, or whose rollback failed, is recorded in
+  `rejected-runtimes.json` under `runtimes_dir` (newest 32 kept; an unreadable
+  file counts as empty and never blocks an update). An update, `runtime
+  activate` or `runtime add --manifest` for a rejected runtime is refused with
+  the new `RuntimeRejected` varlink error on the `Runtimes` interface, which
+  names the runtime and the reason; activating the already-active runtime stays
+  a no-op. `avocadoctl runtime reject <id> [--reason]` records a rejection by
+  hand, for a fault found after the gate passed, and warns when the runtime is
+  active without switching it; `avocadoctl runtime unreject <id>` clears one,
+  even after the runtime was garbage collected. `avocadoctl runtime list`
+  marks rejected runtimes with `rejected`. The outcome record gains optional
+  `kind` (`os` or `runtime`), `runtime_id` and `previous_runtime_id`, and the
+  new `rejected` outcome; a record that carries them has `format_version` 2,
+  and an OS record is written as before. `avocadoctl update status` shows a
+  trial in progress and the rejected runtimes beside the last outcome.
 - **`verify_written` update setting.** Under `[avocado.update]`, default
   `true`. Every slot write is flushed and read back, and compared with the
   artifact's sha256, before the slot is activated. It costs one extra read of
