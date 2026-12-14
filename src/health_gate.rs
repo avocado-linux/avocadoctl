@@ -353,6 +353,8 @@ pub trait GateHost: HealthHost {
     /// extensions. `Ok(true)` when it is active again, `Ok(false)` when it is
     /// not on disk (or the marker names none), so the trial runtime stays.
     fn rollback_runtime(&self, marker: &PendingUpdate) -> Result<bool, String>;
+    /// The id of the runtime that is active now, if there is one.
+    fn active_runtime_id(&self) -> Option<String>;
     fn record(&self, record: OutcomeRecord);
     fn clear_marker(&self) -> Result<(), String>;
     fn reboot(&self) -> Result<(), String>;
@@ -377,6 +379,10 @@ pub enum GateExit {
     /// A runtime trial failed and the previous runtime is active again; no
     /// slot action ran and no reboot is requested.
     RuntimeRolledBack(String),
+    /// A runtime trial marker names a runtime that is not the active one: the
+    /// update was cut short. Recorded `interrupted`, marker cleared, health
+    /// not evaluated.
+    Interrupted(String),
     RolledBack(String),
     FailedNoRollback(String),
     RollbackFailed(String),
@@ -394,6 +400,7 @@ impl GateExit {
             GateExit::Nothing(..)
             | GateExit::Verified
             | GateExit::RolledBack(_)
+            | GateExit::Interrupted(_)
             | GateExit::RuntimeRolledBack(_) => 0,
             GateExit::FailedNoRollback(_)
             | GateExit::RollbackFailed(_)
@@ -409,6 +416,7 @@ impl GateExit {
                 m.clone()
             }
             GateExit::Verified => "verified: the update is committed".to_string(),
+            GateExit::Interrupted(r) => format!("interrupted: {r}"),
             GateExit::RolledBack(r) => format!("rolled_back: {r}; rebooting"),
             GateExit::RuntimeRolledBack(r) => {
                 format!("rolled_back: {r}; the previous runtime is active again")
@@ -526,6 +534,23 @@ fn finish_decided(
     }
 }
 
+const INTERRUPTED_TRIAL_REASON: &str = "the active runtime is not the trial runtime";
+
+/// A power cut after the rollback flip but before its record, or between the
+/// marker and the activation, leaves a runtime trial marker for a runtime that
+/// is not the active one. Judging the active runtime's health would verify the
+/// wrong runtime, so that case is recorded `interrupted` with no health check,
+/// no rollback, no reboot and no rejection.
+fn interrupted_runtime_trial(host: &impl GateHost, marker: &PendingUpdate) -> Option<GateExit> {
+    if host.active_runtime_id().as_deref() == marker.runtime_id.as_deref() {
+        return None;
+    }
+    let reason = INTERRUPTED_TRIAL_REASON.to_string();
+    let mut record = gate_record(marker, Outcome::Interrupted);
+    record.reason = Some(reason.clone());
+    Some(finish(host, record, false, GateExit::Interrupted(reason)))
+}
+
 /// Settle a runtime trial: a pass records `verified`; a failure re-activates
 /// the previous runtime. There is no slot to commit or roll back and no
 /// reboot, and a runtime that cannot be restored stays active.
@@ -578,6 +603,11 @@ pub fn run_gate(host: &impl GateHost) -> GateExit {
     }
     if let Some(earlier) = earlier_decision(host, &marker) {
         return finish_decided(host, &marker, &earlier);
+    }
+    if marker.is_runtime_trial() {
+        if let Some(exit) = interrupted_runtime_trial(host, &marker) {
+            return exit;
+        }
     }
     let failure = match &marker.health {
         None => None,
@@ -1130,6 +1160,7 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         reboot_error: Option<String>,
         clear_error: Option<String>,
         last: Option<OutcomeRecord>,
+        active: Option<String>,
     }
 
     impl GateFake {
@@ -1147,6 +1178,7 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
                 reboot_error: None,
                 clear_error: None,
                 last: None,
+                active: Some("r2".to_string()),
             }
         }
         fn calls(&self) -> Vec<&'static str> {
@@ -1204,6 +1236,9 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         fn rollback_runtime(&self, _marker: &PendingUpdate) -> Result<bool, String> {
             self.calls.borrow_mut().push("rollback_runtime");
             self.runtime_rollback.clone()
+        }
+        fn active_runtime_id(&self) -> Option<String> {
+            self.active.clone()
         }
         fn record(&self, record: OutcomeRecord) {
             self.calls.borrow_mut().push("record");
@@ -1792,6 +1827,48 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         assert_eq!(r.outcome, Outcome::Verified);
         assert_eq!(r.kind, Some(crate::outcome::UpdateKind::Runtime));
         assert_eq!(r.runtime_id.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn runtime_gate_active_runtime_is_not_the_trial_runtime_records_interrupted_without_judging_health(
+    ) {
+        for unit in ["active", "failed"] {
+            let mut host = runtime_gate(true);
+            host.unit = unit;
+            host.active = Some("r1".to_string());
+            let exit = run_gate(&host);
+            assert!(matches!(exit, GateExit::Interrupted(_)), "{unit}: {exit:?}");
+            assert_eq!(exit.exit_code(), 0);
+            assert_eq!(
+                host.calls(),
+                vec![
+                    "in_initrd",
+                    "load_marker",
+                    "last_outcome",
+                    "record",
+                    "clear_marker"
+                ],
+                "{unit}"
+            );
+            assert_eq!(host.now.get(), Duration::ZERO, "{unit}: health was polled");
+            let r = host.record_of();
+            assert_eq!(r.outcome, Outcome::Interrupted);
+            assert_eq!(r.kind, Some(crate::outcome::UpdateKind::Runtime));
+            assert_eq!(r.runtime_id.as_deref(), Some("r2"));
+            assert_eq!(r.previous_runtime_id.as_deref(), Some("r1"));
+            assert_eq!(
+                r.reason.as_deref(),
+                Some("the active runtime is not the trial runtime")
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_gate_no_active_runtime_is_also_interrupted() {
+        let mut host = runtime_gate(true);
+        host.active = None;
+        assert!(matches!(run_gate(&host), GateExit::Interrupted(_)));
+        assert_eq!(host.record_of().outcome, Outcome::Interrupted);
     }
 
     #[test]

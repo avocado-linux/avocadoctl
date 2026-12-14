@@ -276,6 +276,8 @@ fn add_from_manifest_streaming_with(
             reason: format!("Invalid manifest.json: {e}"),
         })?;
 
+    check_manifest_health(&manifest, &manifest_content)?;
+
     let lock = update::acquire_update_lock(base_path)?;
     if refuse_other_pending_reboot(base_path, &manifest.id)? {
         return Ok(message_streaming(&pending_manifest_message(&manifest.id)));
@@ -458,6 +460,8 @@ fn add_from_manifest_with(
         serde_json::from_str(&manifest_content).map_err(|e| AvocadoError::StagingFailed {
             reason: format!("Invalid manifest.json: {e}"),
         })?;
+
+    check_manifest_health(&manifest, &manifest_content)?;
 
     let lock = update::acquire_update_lock(base_path)?;
     if refuse_other_pending_reboot(base_path, &manifest.id)? {
@@ -702,6 +706,16 @@ fn activate_with_trial(
     host: &impl crate::runtime_trial::RuntimeTrialHost,
 ) -> Result<(), AvocadoError> {
     use crate::runtime_trial::{begin, start_gate, Begin};
+    // The marker `begin` writes is evaluated as root, so the health it carries
+    // is checked here whichever path got the runtime staged.
+    let staged_json = std::fs::read_to_string(
+        base_dir
+            .join("runtimes")
+            .join(&manifest.id)
+            .join(crate::manifest::MANIFEST_FILENAME),
+    )
+    .unwrap_or_default();
+    check_manifest_health(manifest, &staged_json)?;
     let previous_runtime_id = RuntimeManifest::load_active(base_dir)
         .map(|active| active.id)
         .filter(|id| *id != manifest.id);
@@ -714,19 +728,29 @@ fn activate_with_trial(
         }
         return Err(e.into());
     }
+    began.record_after_activation(base_dir);
     if began == Begin::Started {
         start_gate(host);
     }
     Ok(())
 }
 
+/// Refuse a manifest whose `health` section is out of bounds or carries a key
+/// this build does not know, the same check the TUF path applies.
+fn check_manifest_health(
+    manifest: &RuntimeManifest,
+    manifest_json: &str,
+) -> Result<(), AvocadoError> {
+    manifest
+        .check_health(manifest_json)
+        .map_err(|reason| AvocadoError::StagingFailed { reason })
+}
+
 /// Refuse a runtime that is in the rejected store, before any work is done. A
 /// damaged store loads as empty, so it never blocks an update.
 fn refuse_rejected_runtime(base_dir: &Path, runtime_id: &str) -> Result<(), AvocadoError> {
-    match crate::rejected::load(base_dir)
-        .into_iter()
-        .find(|e| e.runtime_id == runtime_id)
-    {
+    let active_id = RuntimeManifest::load_active(base_dir).map(|active| active.id);
+    match crate::rejected::refusing_entry(base_dir, runtime_id, active_id.as_deref()) {
         Some(entry) => Err(AvocadoError::RuntimeRejected {
             runtime: entry.runtime_id,
             reason: entry.reason,
@@ -1644,6 +1668,33 @@ mod guard_tests {
     }
 
     #[test]
+    fn rejected_service_adding_the_active_rejected_manifest_is_not_refused() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        reject(tmp.path(), "rt-active");
+        let src = TempDir::new().unwrap();
+        let path = manifest_file(src.path(), "rt-active");
+
+        // The extension refresh needs privileges the test lacks, so only the
+        // absence of the refusal is asserted.
+        let added = add_from_manifest(&path, &config);
+        assert!(
+            !matches!(added, Err(AvocadoError::RuntimeRejected { .. })),
+            "{added:?}"
+        );
+        let streamed = add_from_manifest_streaming(&path, &config);
+        assert!(
+            !matches!(streamed, Err(AvocadoError::RuntimeRejected { .. })),
+            "{:?}",
+            streamed.map(|_| ())
+        );
+        assert_eq!(
+            RuntimeManifest::load_active(tmp.path()).map(|m| m.id),
+            Some("rt-active".to_string())
+        );
+    }
+
+    #[test]
     fn guard_removing_the_pending_or_previous_runtime_is_refused() {
         let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
         let (tmp, config) = staged_base(&["rt-pending", "rt-prev", "rt-free"]);
@@ -2206,6 +2257,95 @@ mod runtime_trial_tests {
         assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-new"));
         assert_eq!(std::fs::read(marker_path(tmp.path())).unwrap(), before);
         assert!(host.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn runtime_trial_failed_switch_with_an_unavailable_gate_records_nothing() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS {
+            let (tmp, config) = health_base();
+            std::fs::create_dir(tmp.path().join(".active.new")).unwrap();
+            let src = TempDir::new().unwrap();
+            let mut host = Host::new(tmp.path());
+            host.gate = GateState::Unavailable;
+
+            let result = call(src.path(), &config, &host);
+
+            assert!(result.is_err(), "{name}: the switch must fail");
+            assert!(
+                matches!(
+                    crate::outcome::load(&crate::outcome::outcome_path(tmp.path())),
+                    crate::outcome::Loaded::Missing
+                ),
+                "{name}: an outcome was recorded for a runtime that never went live"
+            );
+        }
+    }
+
+    fn manifest_with_health(id: &str, health: &str) -> String {
+        format!(
+            r#"{{"manifest_version":1,"id":"{id}","runtime":{{"name":"dev","version":"1"}},
+            "built_at":"2026-01-01T00:00:00Z","extensions":[],"health":{health}}}"#
+        )
+    }
+
+    #[test]
+    fn runtime_trial_an_invalid_health_section_is_refused_on_every_path_and_writes_no_marker() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let bad = [
+            r#"{"units":["app.service"],"deadline_seconds":5}"#,
+            r#"{"units":["app.service"],"deadline_seconds":99999}"#,
+            r#"{"units":["app.service"],"future_condition":true}"#,
+        ];
+        for health in bad {
+            for (name, call) in PATHS {
+                let (tmp, config) = health_base();
+                // The activation paths read the staged copy; the add paths the file.
+                let staged = tmp
+                    .path()
+                    .join("runtimes")
+                    .join("rt-new")
+                    .join("manifest.json");
+                std::fs::write(&staged, manifest_with_health("rt-new", health)).unwrap();
+                let src = TempDir::new().unwrap();
+                std::fs::write(
+                    src.path().join("rt-new.json"),
+                    manifest_with_health("rt-new", health),
+                )
+                .unwrap();
+                let host = Host::new(tmp.path());
+
+                let result = match name {
+                    "add" => add_from_manifest_with(
+                        &src.path().join("rt-new.json").to_string_lossy(),
+                        &config,
+                        &host,
+                    )
+                    .map(|_| ()),
+                    "add_streaming" => add_from_manifest_streaming_with(
+                        &src.path().join("rt-new.json").to_string_lossy(),
+                        &config,
+                        &host,
+                    )
+                    .map(|_| ()),
+                    _ => call(src.path(), &config, &host),
+                };
+
+                match result {
+                    Err(AvocadoError::StagingFailed { reason }) => {
+                        assert!(reason.contains("health"), "{name} {health}: {reason}")
+                    }
+                    other => panic!("{name} {health}: expected StagingFailed, got {other:?}"),
+                }
+                assert!(!marker_path(tmp.path()).exists(), "{name} {health}");
+                assert_eq!(
+                    active_id(tmp.path()).as_deref(),
+                    Some("rt-old"),
+                    "{name} {health}"
+                );
+                assert!(host.calls.borrow().is_empty(), "{name} {health}");
+            }
+        }
     }
 
     #[test]
