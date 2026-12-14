@@ -14,6 +14,7 @@ mod output;
 pub mod overrides;
 mod reboot;
 pub mod rejected;
+pub mod runtime_trial;
 pub mod service;
 pub mod staging;
 pub mod trusted_versions;
