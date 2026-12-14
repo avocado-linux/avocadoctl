@@ -49,6 +49,21 @@ pub enum UpdateError {
     /// runtime it will activate, when the marker names one.
     #[error("A reboot is pending to activate {}; reboot before applying another update", .0.as_deref().unwrap_or("an earlier update"))]
     RebootPending(Option<String>),
+
+    /// The runtime is in the rejected store: an earlier update of it failed its
+    /// health trial or an operator rejected it.
+    #[error("{}", rejected_refusal(.runtime, .reason))]
+    RuntimeRejected { runtime: String, reason: String },
+}
+
+/// The refusal text for a rejected runtime, shared by every refusal site so the
+/// message names the runtime, the reason and the way out.
+// Task 18.1's runtime_trial module owns the shared refusal messages; this local
+// copy stands in until it exposes one for rejected runtimes.
+pub(crate) fn rejected_refusal(runtime: &str, reason: &str) -> String {
+    format!(
+        "runtime {runtime} is rejected ({reason}); run 'avocadoctl runtime unreject {runtime}' to allow it again"
+    )
 }
 
 /// An OS-update failure as an `UpdateError`: a pending reboot keeps its typed
@@ -513,6 +528,25 @@ fn run_update(
                 None,
                 verbose,
             )?;
+        }
+    }
+
+    // A runtime in the rejected store is refused as soon as its manifest is
+    // known: before the OS-bundle decision, any image fetch or any marker
+    // write. Only the staging directory made for the manifest is removed. A
+    // damaged store loads as empty, so it never blocks an update.
+    if let Ok(content) = fs::read_to_string(staging_dir.join("manifest.json")) {
+        if let Ok(manifest) = serde_json::from_str::<RuntimeManifest>(&content) {
+            if let Some(entry) = crate::rejected::load(base_dir)
+                .into_iter()
+                .find(|e| e.runtime_id == manifest.id)
+            {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(UpdateError::RuntimeRejected {
+                    runtime: manifest.id,
+                    reason: entry.reason,
+                });
+            }
         }
     }
 
@@ -5010,5 +5044,95 @@ mod tests {
         assert!(UpdatePolicy::from_config(&config).verify_written);
         config.avocado.update.verify_written = false;
         assert!(!UpdatePolicy::from_config(&config).verify_written);
+    }
+
+    // ---- Rejected runtimes ----
+
+    fn reject(base: &Path, runtime_id: &str, reason: &str) {
+        crate::rejected::add(
+            base,
+            crate::rejected::RejectedEntry::new(runtime_id, reason, None),
+        )
+        .unwrap();
+    }
+
+    fn assert_nothing_written_for_rejected(base: &Path, runtime_id: &str) {
+        assert!(!base.join(".update-staging").exists(), "staging dir left");
+        assert!(!base.join("runtimes").join(runtime_id).exists());
+        assert!(!base.join("pending-update.json").exists(), "marker written");
+    }
+
+    #[test]
+    fn rejected_add_refuses_a_rejected_runtime_with_the_typed_error_and_no_download() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = harness_base();
+        reject(tmp.path(), repo.runtime_id(), "camera check failed");
+
+        let (result, paths) = update_over(&repo, tmp.path(), false);
+
+        match result {
+            Err(UpdateError::RuntimeRejected { runtime, reason }) => {
+                assert_eq!(runtime, repo.runtime_id());
+                assert_eq!(reason, "camera check failed");
+            }
+            other => panic!("expected RuntimeRejected, got {other:?}"),
+        }
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+        assert_nothing_written_for_rejected(tmp.path(), repo.runtime_id());
+    }
+
+    #[test]
+    fn rejected_add_refuses_in_streamed_mode_before_the_bundle_is_fetched() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = harness_base();
+        reject(tmp.path(), repo.runtime_id(), "rolled back");
+
+        let (result, paths) = update_over(&repo, tmp.path(), true);
+
+        assert!(
+            matches!(result, Err(UpdateError::RuntimeRejected { .. })),
+            "{result:?}"
+        );
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+        assert_nothing_written_for_rejected(tmp.path(), repo.runtime_id());
+    }
+
+    #[test]
+    fn rejected_add_an_unrejected_runtime_proceeds_when_another_is_rejected() {
+        let repo = TestRepo::new();
+        let tmp = harness_base();
+        reject(tmp.path(), "some-other-runtime", "rolled back");
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+        assert!(tmp.path().join("runtimes").join(repo.runtime_id()).is_dir());
+    }
+
+    #[test]
+    fn rejected_add_a_damaged_store_does_not_refuse_the_update() {
+        let repo = TestRepo::new();
+        let tmp = harness_base();
+        fs::write(crate::rejected::rejected_path(tmp.path()), "{not json").unwrap();
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+    }
+
+    #[test]
+    fn rejected_add_the_error_names_the_runtime_and_the_reason() {
+        let err = UpdateError::RuntimeRejected {
+            runtime: "2f0f6a1e-6e2a".to_string(),
+            reason: "camera check failed".to_string(),
+        };
+
+        let text = err.to_string();
+
+        assert!(text.contains("2f0f6a1e-6e2a"), "{text}");
+        assert!(text.contains("camera check failed"), "{text}");
+        assert!(text.contains("unreject"), "{text}");
     }
 }
