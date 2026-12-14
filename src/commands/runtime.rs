@@ -4,6 +4,7 @@ use crate::output::OutputManager;
 use crate::update::UpdateOutcome;
 use crate::{staging, update};
 use clap::{Arg, ArgGroup, ArgMatches, Command};
+use std::io::IsTerminal;
 use std::path::Path;
 
 pub fn create_command() -> Command {
@@ -27,7 +28,12 @@ pub fn create_command() -> Command {
                     ArgGroup::new("source")
                         .args(["url", "manifest"])
                         .required(true),
-                ),
+                )
+                // The manifest branch sends no reboot choice, so a flag with it
+                // would be silently ignored. Declared here, not in the shared
+                // helpers: `activate` has no `manifest` argument.
+                .arg(reboot_arg().conflicts_with("manifest"))
+                .arg(no_reboot_arg().conflicts_with("manifest")),
         )
         .subcommand(
             Command::new("remove").about("Remove a staged runtime").arg(
@@ -43,7 +49,9 @@ pub fn create_command() -> Command {
                     Arg::new("id")
                         .required(true)
                         .help("Runtime build ID (full or prefix)"),
-                ),
+                )
+                .arg(reboot_arg())
+                .arg(no_reboot_arg()),
         )
         .subcommand(
             Command::new("inspect")
@@ -101,6 +109,169 @@ pub fn create_command() -> Command {
         )
 }
 
+fn reboot_arg() -> Arg {
+    Arg::new("reboot")
+        .long("reboot")
+        .action(clap::ArgAction::SetTrue)
+        .conflicts_with("no-reboot")
+        .help("Reboot after an OS update without asking")
+}
+
+fn no_reboot_arg() -> Arg {
+    Arg::new("no-reboot")
+        .long("no-reboot")
+        .action(clap::ArgAction::SetTrue)
+        .help("Do not reboot after an OS update; reboot later")
+}
+
+/// `--reboot` is `Some(true)`, `--no-reboot` is `Some(false)`, neither is `None`.
+pub(crate) fn reboot_override(matches: &ArgMatches) -> Option<bool> {
+    if matches.get_flag("reboot") {
+        Some(true)
+    } else if matches.get_flag("no-reboot") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The prompt is shown only when both standard streams are terminals and the
+/// output is not JSON, whose stream the prompt text would corrupt.
+pub(crate) fn reboot_interactive(stdin_tty: bool, stdout_tty: bool, json: bool) -> bool {
+    stdin_tty && stdout_tty && !json
+}
+
+/// The `reboot` setting as the file holds it now. An unusable value is decided
+/// as `manual` and reported, so the apply still goes ahead and cannot reboot.
+fn decided_reboot_policy(
+    config: &Config,
+    output: &OutputManager,
+    cmd: &str,
+) -> crate::config::RebootPolicy {
+    let (policy, error) = config.decision_reboot_policy();
+    if let Some(e) = error {
+        output.error(cmd, &crate::service::runtime::unusable_reboot_message(&e));
+    }
+    policy
+}
+
+/// Decide and perform the reboot after a successful OS apply.
+fn finish_os_apply(
+    matches: &ArgMatches,
+    policy: crate::config::RebootPolicy,
+    output: &OutputManager,
+    cmd: &str,
+) {
+    let interactive = reboot_interactive(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        output.is_json(),
+    );
+    let outcome = crate::reboot::finish_os_apply(
+        policy,
+        reboot_override(matches),
+        interactive,
+        ask_reboot_now,
+        &crate::reboot::SystemReboot,
+    );
+    if outcome == crate::reboot::GateOutcome::Deferred {
+        output.step(
+            cmd,
+            "OS update applied. Reboot pending; reboot to activate the new OS.",
+        );
+    }
+}
+
+fn ask_reboot_now() -> bool {
+    use std::io::Write;
+    print!("Reboot now? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok() && crate::reboot::parse_answer(&line)
+}
+
+/// Whether the client will ask `Reboot now?` itself: no flag was given and both
+/// streams are terminals.
+pub(crate) fn client_will_ask(flag: Option<bool>, interactive: bool) -> bool {
+    flag.is_none() && interactive
+}
+
+/// The `reboot` value a varlink client sends: a flag as given; with no flag on
+/// a terminal, `false` so the daemon defers and the client can ask; otherwise
+/// nothing, leaving the daemon's configured policy to decide.
+pub(crate) fn client_reboot_value(flag: Option<bool>, interactive: bool) -> Option<bool> {
+    if client_will_ask(flag, interactive) {
+        Some(false)
+    } else {
+        flag
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum FollowUp {
+    /// No OS update needing a reboot was applied.
+    Nothing,
+    /// A reboot is pending and the operator did not ask for one now.
+    Pending,
+    /// The operator answered yes to the prompt.
+    Reboot,
+}
+
+/// What the client does after a reply. `answer` is read only when the client
+/// deferred the reboot to ask and a reboot is required.
+pub(crate) fn reboot_follow_up(
+    reboot_required: bool,
+    asked: bool,
+    answer: impl FnOnce() -> bool,
+) -> FollowUp {
+    if !reboot_required {
+        FollowUp::Nothing
+    } else if asked && answer() {
+        FollowUp::Reboot
+    } else {
+        FollowUp::Pending
+    }
+}
+
+/// Report the end of a daemon-applied `runtime add --url` or `runtime activate`
+/// and, on a terminal with no flag, ask before rebooting.
+pub(crate) fn finish_client_apply(
+    config: &Config,
+    output: &OutputManager,
+    operation: &str,
+    plain_success: &str,
+    reboot_required: bool,
+    asked: bool,
+) {
+    match reboot_follow_up(reboot_required, asked, ask_reboot_now) {
+        FollowUp::Nothing => output.success(operation, plain_success),
+        FollowUp::Pending => output.success(
+            operation,
+            "OS update applied. A reboot is pending; reboot to activate the new OS.",
+        ),
+        FollowUp::Reboot => {
+            crate::reboot::finish_os_apply(
+                config.reboot_policy(),
+                Some(true),
+                false,
+                || false,
+                &crate::reboot::SystemReboot,
+            );
+            output.success(
+                operation,
+                "OS update applied. Rebooting to activate the new OS.",
+            );
+        }
+    }
+    if output.is_json() {
+        if reboot_required {
+            println!("{{\"status\":\"ok\",\"rebootRequired\":true}}");
+        } else {
+            println!("{{\"status\":\"ok\"}}");
+        }
+    }
+}
+
 pub fn handle_command(matches: &ArgMatches, config: &Config, output: &OutputManager) {
     match matches.subcommand() {
         Some(("list", _)) => {
@@ -140,6 +311,8 @@ fn handle_add(matches: &ArgMatches, config: &Config, output: &OutputManager) {
         println!("  Adding runtime from {url}");
         println!();
 
+        // Before anything is written; an unusable setting is reported and decided as manual.
+        let policy = decided_reboot_policy(config, output, "Runtime Add");
         let auth_token = std::env::var("AVOCADO_TUF_AUTH_TOKEN").ok();
         match update::perform_update(
             url,
@@ -153,11 +326,8 @@ fn handle_add(matches: &ArgMatches, config: &Config, output: &OutputManager) {
         ) {
             Ok(UpdateOutcome::RebootRequired) => {
                 println!();
-                output.step(
-                    "Runtime Add",
-                    "OS update applied. Rebooting to activate new OS...",
-                );
-                let _ = std::process::Command::new("reboot").status();
+                output.step("Runtime Add", "OS update applied.");
+                finish_os_apply(matches, policy, output, "Runtime Add");
             }
             // Nothing changed, so don't refresh extensions.
             Ok(UpdateOutcome::AlreadyCurrent) => {
@@ -284,6 +454,25 @@ fn handle_activate(matches: &ArgMatches, config: &Config, output: &OutputManager
         return;
     }
 
+    // Before the OS is written; an unusable setting is reported and decided as manual.
+    let policy = decided_reboot_policy(config, output, "Runtime Activate");
+
+    match crate::service::runtime::refuse_other_pending_reboot(base_path, &matched.id) {
+        Err(e) => {
+            output.error("Runtime Activate", &format!("{e}"));
+            std::process::exit(1);
+        }
+        Ok(true) => {
+            output.step(
+                "Runtime Activate",
+                "OS update already applied. A reboot is pending to activate this runtime.",
+            );
+            finish_os_apply(matches, policy, output, "Runtime Activate");
+            return;
+        }
+        Ok(false) => {}
+    }
+
     // Check if the target runtime requires a different OS
     if let Some(ref os_bundle) = matched.os_bundle {
         // Not gated on os_build_id: os_bundle_satisfied treats a bundle without
@@ -348,11 +537,8 @@ fn handle_activate(matches: &ArgMatches, config: &Config, output: &OutputManager
                 std::process::exit(1);
             }
 
-            output.step(
-                "Runtime Activate",
-                "OS update applied. Rebooting to activate new OS...",
-            );
-            let _ = std::process::Command::new("reboot").status();
+            output.step("Runtime Activate", "OS update applied.");
+            finish_os_apply(matches, policy, output, "Runtime Activate");
             return;
         }
     }
@@ -774,6 +960,132 @@ fn list_runtimes(config: &Config, output: &OutputManager) {
 mod tests {
     use super::*;
     use crate::manifest::{ManifestExtension, RuntimeInfo};
+
+    fn parse(args: &[&str]) -> Result<ArgMatches, clap::Error> {
+        create_command().try_get_matches_from(args)
+    }
+
+    fn override_of(args: &[&str]) -> Option<bool> {
+        let m = parse(args).unwrap();
+        let (_, sub) = m.subcommand().unwrap();
+        reboot_override(sub)
+    }
+
+    #[test]
+    fn reboot_flags_prompt_only_on_two_terminals_without_json() {
+        assert!(reboot_interactive(true, true, false));
+        assert!(!reboot_interactive(true, true, true));
+        assert!(!reboot_interactive(false, true, false));
+        assert!(!reboot_interactive(true, false, false));
+    }
+
+    #[test]
+    fn cli_reboot_value_sent_follows_flag_then_terminal() {
+        // An explicit flag always wins, on a terminal or not.
+        for interactive in [false, true] {
+            assert_eq!(client_reboot_value(Some(true), interactive), Some(true));
+            assert_eq!(client_reboot_value(Some(false), interactive), Some(false));
+        }
+        // No flag: a terminal defers so the client can ask; otherwise the
+        // daemon's own policy decides.
+        assert_eq!(client_reboot_value(None, true), Some(false));
+        assert_eq!(client_reboot_value(None, false), None);
+    }
+
+    #[test]
+    fn cli_reboot_asks_only_without_a_flag_on_a_terminal() {
+        assert!(client_will_ask(None, true));
+        assert!(!client_will_ask(None, false));
+        assert!(!client_will_ask(Some(true), true));
+        assert!(!client_will_ask(Some(false), true));
+    }
+
+    #[test]
+    fn cli_reboot_follow_up_over_required_asked_answer() {
+        use std::cell::Cell;
+        // (required, asked, answer) -> (action, answer was read)
+        let cases = [
+            (false, false, false, FollowUp::Nothing, false),
+            (false, true, true, FollowUp::Nothing, false),
+            (true, false, true, FollowUp::Pending, false),
+            (true, false, false, FollowUp::Pending, false),
+            (true, true, true, FollowUp::Reboot, true),
+            (true, true, false, FollowUp::Pending, true),
+        ];
+        for (required, asked, answer, want, want_read) in cases {
+            let read = Cell::new(false);
+            let got = reboot_follow_up(required, asked, || {
+                read.set(true);
+                answer
+            });
+            assert_eq!(
+                got, want,
+                "required={required} asked={asked} answer={answer}"
+            );
+            assert_eq!(read.get(), want_read, "required={required} asked={asked}");
+        }
+    }
+
+    #[test]
+    fn reboot_flags_none_given_leaves_override_unset() {
+        assert_eq!(override_of(&["runtime", "activate", "abc"]), None);
+        assert_eq!(override_of(&["runtime", "add", "--url", "u"]), None);
+    }
+
+    #[test]
+    fn reboot_flags_reboot_maps_to_some_true() {
+        assert_eq!(
+            override_of(&["runtime", "activate", "abc", "--reboot"]),
+            Some(true)
+        );
+        assert_eq!(
+            override_of(&["runtime", "add", "--url", "u", "--reboot"]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn reboot_flags_no_reboot_maps_to_some_false() {
+        assert_eq!(
+            override_of(&["runtime", "activate", "abc", "--no-reboot"]),
+            Some(false)
+        );
+        assert_eq!(
+            override_of(&["runtime", "add", "--url", "u", "--no-reboot"]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn reboot_flags_both_given_is_a_usage_error() {
+        for args in [
+            &["runtime", "activate", "abc", "--reboot", "--no-reboot"][..],
+            &["runtime", "add", "--url", "u", "--reboot", "--no-reboot"][..],
+        ] {
+            let err = parse(args).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn reboot_flags_with_manifest_are_a_usage_error() {
+        for flag in ["--reboot", "--no-reboot"] {
+            let err = parse(&["runtime", "add", "--manifest", "x.json", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn manifest_without_reboot_flags_and_url_with_them_still_parse() {
+        assert_eq!(
+            override_of(&["runtime", "add", "--manifest", "x.json"]),
+            None
+        );
+        assert_eq!(
+            override_of(&["runtime", "add", "--url", "u", "--no-reboot"]),
+            Some(false)
+        );
+    }
 
     fn make_runtime(id: &str, name: &str, version: &str, built_at: &str) -> RuntimeManifest {
         RuntimeManifest {

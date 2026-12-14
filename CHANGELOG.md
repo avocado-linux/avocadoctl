@@ -12,6 +12,72 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ### Added
 
+- **Reboot policy for OS updates.** The new `reboot` setting under
+  `[avocado.update]` takes `auto` or `manual` and defaults to `auto`, which
+  keeps today's behavior (`reboot = "auto"`). With `reboot = "manual"`,
+  `avocadoctl` applies the OS update and leaves the reboot to the operator: the
+  device keeps running, and `avocadoctl status` prints
+  `Reboot pending: <name> <version> (<short id>)`. The setting is read from the
+  configuration file when an OS update or an activation decides about the
+  reboot, not when the daemon starts, so a confext that adds the file, changes
+  the value or removes the key takes effect with no daemon restart; a missing
+  file or key means `auto`. A value other than `auto` or `manual`, or a file
+  that cannot be read or parsed, does not stop the configuration from loading:
+  the update proceeds and is decided as `manual`, with an error that names
+  `reboot` and the allowed values logged once in the daemon journal, while the health
+  check, the daemon and the boot pass still run.
+  `avocadoctl runtime add --url` and `avocadoctl runtime activate` take
+  `--reboot` and `--no-reboot` (mutually exclusive) to override the setting for
+  one command; `runtime add --manifest` rejects both flags as a usage error.
+  With neither flag, when stdin and stdout are both terminals and the output is
+  not `--json`, the command asks `Reboot now? [y/N]` (an empty answer means
+  no). The prompt appears under `auto` and under `manual`; `auto` reboots by
+  itself only when there is no terminal. Without a terminal the setting decides
+  and stdin is never read; the daemon never prompts. The flags and the prompt
+  reach the daemon through the new optional `reboot` input of `AddFromUrl` and
+  `Activate`: `--reboot` sends `true`, `--no-reboot` sends `false`, and a
+  command that will ask sends `false` and then, on yes, runs `reboot` in the
+  `avocadoctl` process itself, so that process needs the privilege to reboot.
+  An old daemon ignores the input and an old client omits it. When the reply
+  carries `rebootRequired`, which reflects what that call did, the command
+  prints `OS update applied. A reboot is pending; reboot to activate the new OS.`,
+  and with `--json` the result gains `"rebootRequired": true` only when it is
+  true. With `--json`, stdout holds exactly one JSON document, for example
+  `{"status":"ok","rebootRequired":true}`; unprefixed streamed messages go to
+  stderr. The line is printed whenever the reply carries `rebootRequired` and
+  the command did not ask, so with `--reboot`, or under `auto`, it appears
+  although the daemon has already requested the reboot. While a reboot is
+  pending, adding a runtime from a TUF URL or a manifest or activating any
+  other runtime is refused with `RebootPending`, the active runtime included;
+  with nothing pending, activating the active runtime is still a no-op.
+  Re-applying the pending runtime, from a URL or with `activate`, writes
+  nothing and then follows the reboot setting: under `manual` or with
+  `--no-reboot` it reports that a reboot is required, under `auto` or with
+  `--reboot` it reboots now. Adding the pending runtime again from a manifest
+  only reports in text that a reboot is required, never reboots, and prints
+  `{"status":"ok"}` with `--json`, because the `AddFromManifest` reply has no
+  `rebootRequired`. `runtime remove` of the pending runtime or of the one it
+  replaces, which a rollback restores, is refused with `RebootPending` as well.
+  The check runs under the update lock. The runtime list marks the pending
+  entry, and `avocadoctl status` prints the pending line even when no runtime
+  is active. An extension merge (`avocadoctl refresh`, an add from a manifest
+  or a daemon start) before the reboot leaves a deferred update alone and logs
+  one line, to the journal and the varlink stream, that names the update id and
+  the boot that applied it. The pending-update marker gains an optional
+  `applied_boot_id`, written when it becomes `activated`, and the merge-time
+  boot pass skips an `activated` marker whose `applied_boot_id` is the running
+  boot. A marker without the field is decided as before, and an older
+  `avocadoctl` ignores the field. A configuration file that holds only
+  `[avocado.update]` now loads, with every other setting at its default. This
+  holds from this release: an older `avocadoctl` refuses a file that has no
+  `[avocado.ext]` table and exits at startup, so a confext for an image whose
+  OS carries an older `avocadoctl` must also carry `[avocado.ext]`. In the
+  varlink Runtimes interface, `AddFromUrl` and `Activate` replies gain
+  `rebootRequired`, `Runtime` gains `pendingReboot`, and the new typed error
+  `RebootPending (runtime: string)` carries the pending runtime. Every new
+  field is optional, so older clients keep working. A client that waits for
+  the device to reboot after an update must read `rebootRequired`, because
+  under `reboot = "manual"` the device stays up.
 - **OS update health gate and outcome record.** A bundle whose `update` section
   carries `health` (units, commands, a default-route check, a settle delay and
   a deadline) is no longer committed at the first merge. The boot pass moves

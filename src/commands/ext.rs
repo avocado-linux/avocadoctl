@@ -575,6 +575,61 @@ impl crate::boot_verify::BootHost for RealBootHost<'_> {
     }
 }
 
+/// Load the pending-update marker and run the boot pass for a merge. Split from
+/// `merge_extensions_internal` so a test can reach the call that keeps a merge
+/// in the applying boot from deciding the update.
+fn merge_boot_pass_at(
+    base_path: &Path,
+    current_boot_id: Option<&str>,
+    in_initrd: bool,
+    host: &impl crate::boot_verify::BootHost,
+    output: &OutputManager,
+) -> Result<crate::boot_verify::BootPass, SystemdError> {
+    let marker_path = crate::os_update::pending_update_path_in(base_path);
+    let load = crate::os_update::load_pending_update_from(&marker_path);
+    let loaded = match &load {
+        crate::os_update::PendingLoad::Present(p) => Some(p.clone()),
+        _ => None,
+    };
+    crate::boot_verify::merge_boot_pass(
+        load,
+        base_path,
+        current_boot_id,
+        || loaded.is_some_and(|p| pending_identity_matches(&p, output)),
+        crate::boot_verify::gate_unit_state,
+        in_initrd,
+        host,
+    )
+}
+
+/// Report what the merge-time boot pass did. Returns `true` when a rollback
+/// moved the boot target, so the caller must not merge on the failed slot.
+/// `log_info` rather than `info`: the deferral has to reach the journal and the
+/// varlink stream, and `info` prints only under `--verbose`.
+fn report_merge_boot_pass(pass: &crate::boot_verify::BootPass, output: &OutputManager) -> bool {
+    match pass {
+        crate::boot_verify::BootPass::Unreadable(message) => {
+            // Neither commit nor roll back on a file this build cannot read:
+            // either would be a guess about an update it knows nothing about.
+            output.error("OS Update", &format!("{message}; continuing to merge"));
+        }
+        crate::boot_verify::BootPass::Deferred {
+            update_id,
+            applied_boot_id,
+        } => {
+            output.log_info(&format!(
+                "Pending update {} (applied in boot {applied_boot_id}) waits for the reboot; \
+                 the merge leaves it alone",
+                update_id.as_deref().unwrap_or("with no update id")
+            ));
+        }
+        crate::boot_verify::BootPass::Executed { moved: true } => return true,
+        crate::boot_verify::BootPass::Executed { moved: false }
+        | crate::boot_verify::BootPass::NoMarker => {}
+    }
+    false
+}
+
 /// Internal merge function that returns a Result
 pub(crate) fn merge_extensions_internal(
     config: &Config,
@@ -586,31 +641,17 @@ pub(crate) fn merge_extensions_internal(
     // and record the outcome. See `boot_verify`.
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
-    let marker_path = crate::os_update::pending_update_path_in(base_path);
-    let in_initrd = is_running_in_initrd();
     let host = RealBootHost { output, base_path };
-    let load = crate::os_update::load_pending_update_from(&marker_path);
-    let loaded = match &load {
-        crate::os_update::PendingLoad::Present(p) => Some(p.clone()),
-        _ => None,
-    };
-    let pass = crate::boot_verify::boot_pass(
-        load,
+    let current_boot_id = crate::outcome::current_boot_id();
+    let pass = merge_boot_pass_at(
         base_path,
-        || loaded.is_some_and(|p| pending_identity_matches(&p, output)),
-        crate::boot_verify::gate_unit_state,
-        in_initrd,
+        current_boot_id.as_deref(),
+        is_running_in_initrd(),
         &host,
+        output,
     )?;
-    match pass {
-        crate::boot_verify::BootPass::Unreadable(message) => {
-            // Neither commit nor roll back on a file this build cannot read:
-            // either would be a guess about an update it knows nothing about.
-            output.error("OS Update", &format!("{message}; continuing to merge"));
-        }
-        crate::boot_verify::BootPass::Executed { moved: true } => return Ok(()),
-        crate::boot_verify::BootPass::Executed { moved: false }
-        | crate::boot_verify::BootPass::NoMarker => {}
+    if report_merge_boot_pass(&pass, output) {
+        return Ok(());
     }
 
     // Verify rootfs matches what the active runtime expects.
@@ -5696,5 +5737,113 @@ OTHER_KEY=value
 
         // The HITL extension now gets the same prefix as the manifest entry
         assert_eq!(compute_prefixed_name(&hitl_ext), "01-networking");
+    }
+
+    // --- merge-time boot pass (call site of boot_verify::merge_boot_pass) ---
+
+    /// Records every host call by name, so a test can assert none was made.
+    #[derive(Default)]
+    struct RecordingBootHost {
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl RecordingBootHost {
+        fn log(&self, what: &str) {
+            self.calls.borrow_mut().push(what.to_string());
+        }
+    }
+
+    impl crate::boot_verify::BootHost for RecordingBootHost {
+        fn commit(&self, _marker: &crate::os_update::PendingUpdate) -> Result<(), String> {
+            self.log("commit");
+            Ok(())
+        }
+        fn rollback(&self, _marker: &crate::os_update::PendingUpdate) -> Result<bool, String> {
+            self.log("rollback");
+            Ok(true)
+        }
+        fn promote_runtime(&self, _marker: &crate::os_update::PendingUpdate) {
+            self.log("promote_runtime");
+        }
+        fn last_outcome(&self, _base_dir: &Path) -> Option<crate::outcome::OutcomeRecord> {
+            self.log("last_outcome");
+            None
+        }
+        fn enter_trial(&self, _base_dir: &Path) -> Result<(), String> {
+            self.log("enter_trial");
+            Ok(())
+        }
+        fn record(&self, _base_dir: &Path, _record: crate::outcome::OutcomeRecord) {
+            self.log("record");
+        }
+        fn clear_marker(&self, _base_dir: &Path) -> Result<(), String> {
+            self.log("clear_marker");
+            Ok(())
+        }
+        fn reboot(&self) -> Result<(), SystemdError> {
+            self.log("reboot");
+            Ok(())
+        }
+        fn warn(&self, _message: &str) {
+            self.log("warn");
+        }
+    }
+
+    fn activated_marker_applied_in(boot: &str) -> crate::os_update::PendingUpdate {
+        serde_json::from_str(&format!(
+            r#"{{"os_build_id":"b","verify":null,"previous_slot":"a","new_slot":"b",
+                "rollback":[{{"type":"command","command":["true"]}}],
+                "phase":"activated","format_version":2,
+                "update_id":"upd-77","applied_boot_id":"{boot}"}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_merge_in_the_applying_boot_leaves_the_pending_update_untouched() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = crate::os_update::pending_update_path_in(dir.path());
+        crate::os_update::write_pending_update_at(&activated_marker_applied_in("boot-1"), &path)
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let host = RecordingBootHost::default();
+        let output = OutputManager::new(false, false);
+
+        let pass = merge_boot_pass_at(dir.path(), Some("boot-1"), false, &host, &output).unwrap();
+
+        assert!(
+            matches!(pass, crate::boot_verify::BootPass::Deferred { .. }),
+            "{pass:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(
+            host.calls.borrow().is_empty(),
+            "no reboot, rollback or slot change: {:?}",
+            host.calls.borrow()
+        );
+    }
+
+    #[test]
+    fn a_deferred_merge_names_the_update_in_the_operator_channel() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = crate::os_update::pending_update_path_in(dir.path());
+        crate::os_update::write_pending_update_at(&activated_marker_applied_in("boot-1"), &path)
+            .unwrap();
+        let host = RecordingBootHost::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let output = OutputManager::new_streaming(tx);
+
+        let pass = merge_boot_pass_at(dir.path(), Some("boot-1"), false, &host, &output).unwrap();
+        let moved = report_merge_boot_pass(&pass, &output);
+        drop(output);
+
+        assert!(!moved);
+        let lines: Vec<String> = rx.try_iter().collect();
+        let line = lines
+            .iter()
+            .find(|l| l.contains("waits for the reboot"))
+            .unwrap_or_else(|| panic!("no deferral line in {lines:?}"));
+        assert!(line.contains("upd-77"), "{line}");
+        assert!(line.contains("boot-1"), "{line}");
     }
 }

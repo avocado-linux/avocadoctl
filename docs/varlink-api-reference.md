@@ -405,7 +405,10 @@ type Runtime (
     builtAt: string,
     runtime: RuntimeInfo,
     extensions: []ManifestExtension,
-    active: bool
+    active: bool,
+    osBuildId: ?string,
+    initramfsBuildId: ?string,
+    pendingReboot: ?bool
 )
 ```
 
@@ -418,6 +421,7 @@ type Runtime (
 | `org.avocado.Runtimes.RemoveActiveRuntime` | _(none)_ | Attempted to remove the currently active runtime |
 | `org.avocado.Runtimes.StagingFailed` | `reason: string` | Staging a new runtime failed |
 | `org.avocado.Runtimes.UpdateFailed` | `reason: string` | Activating a runtime failed |
+| `org.avocado.Runtimes.RebootPending` | `runtime: string` | An OS update is waiting for its reboot (`runtime` is the pending runtime ID) and the request would change the OS or remove the pending runtime or the one it replaces |
 
 ---
 
@@ -463,11 +467,18 @@ cleanup:
 ### AddFromUrl
 
 ```varlink
-method AddFromUrl(url: string) -> ()
+method AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string, reboot: ?bool) ->
+    (message: string, done: bool, runtime: ?Runtime, rebootRequired: ?bool)
 ```
 
 Stage a new runtime by fetching its manifest and extension images from a TUF repository URL.
 The URL must point to a TUF repository root.
+
+`reboot` is `true` to reboot after an OS update, `false` to never reboot, and absent to follow the
+`reboot` setting. `rebootRequired` is `true` when the update needs a reboot to take effect,
+whichever the setting is. While another runtime waits for its reboot, adding a runtime from a TUF
+URL is refused with `RebootPending`; re-applying the pending runtime writes nothing and then
+follows the reboot setting.
 
 ```c
 sd_json_variant *params = NULL;
@@ -584,11 +595,19 @@ cleanup:
 ### Activate
 
 ```varlink
-method Activate(id: string) -> ()
+method Activate(id: string, reboot: ?bool) ->
+    (message: string, done: bool, runtime: ?Runtime, rebootRequired: ?bool)
 ```
 
 Activate a staged runtime. This installs the runtime's extension images and updates the active
 marker. `id` may be a full ID or a unique prefix.
+
+`reboot` is `true` to reboot after an OS update, `false` to never reboot, and absent to follow the
+`reboot` setting. `rebootRequired` is `true` when the activation needs a reboot to take effect,
+whichever the setting is. While another runtime waits for its reboot, activating any other runtime
+is refused with `RebootPending`, the active runtime included; with nothing pending, activating the
+active runtime is a no-op. Re-activating the pending runtime writes nothing and then follows the
+reboot setting.
 
 ```c
 sd_json_variant *params = NULL;
@@ -881,10 +900,10 @@ cleanup:
 | `org.avocado.Extensions.Disable` | `extensions: ?[]string`, `all: ?bool`, `osRelease: ?string` | `disabled: int`, `failed: int` |
 | `org.avocado.Extensions.Status` | _(none)_ | _(none)_ |
 | `org.avocado.Runtimes.List` | _(none)_ | `runtimes: []Runtime` |
-| `org.avocado.Runtimes.AddFromUrl` | `url: string` | _(none)_ |
+| `org.avocado.Runtimes.AddFromUrl` | `url: string`, `authToken: ?string`, `artifactsUrl: ?string`, `reboot: ?bool` | `message: string`, `done: bool`, `runtime: ?Runtime`, `rebootRequired: ?bool` |
 | `org.avocado.Runtimes.AddFromManifest` | `manifestPath: string` | _(none)_ |
 | `org.avocado.Runtimes.Remove` | `id: string` | _(none)_ |
-| `org.avocado.Runtimes.Activate` | `id: string` | _(none)_ |
+| `org.avocado.Runtimes.Activate` | `id: string`, `reboot: ?bool` | `message: string`, `done: bool`, `runtime: ?Runtime`, `rebootRequired: ?bool` |
 | `org.avocado.Runtimes.Inspect` | `id: string` | `runtime: Runtime` |
 | `org.avocado.Hitl.Mount` | `serverIp: string`, `serverPort: ?string`, `extensions: []string` | _(none)_ |
 | `org.avocado.Hitl.Unmount` | `extensions: []string` | _(none)_ |

@@ -430,18 +430,30 @@ fn main() {
                     if let Some(url) = add_matches.get_one::<String>("url") {
                         let auth_token = std::env::var("AVOCADO_TUF_AUTH_TOKEN").ok();
                         let mut client = vl_rt::VarlinkClient::new(conn);
-                        match client.add_from_url(url.clone(), auth_token, None).more() {
+                        let (asked, sent) = client_reboot_choice(add_matches, &output);
+                        match client
+                            .add_from_url(url.clone(), auth_token, None, sent)
+                            .more()
+                        {
                             Ok(iter) => {
+                                let mut reboot_required = false;
                                 for reply in iter {
                                     match reply {
                                         Ok(r) if !r.done => {
                                             varlink_client::print_single_log(&r.message, &output)
                                         }
-                                        Ok(_) => {}
+                                        Ok(r) => reboot_required |= r.rebootRequired == Some(true),
                                         Err(e) => varlink_client::exit_with_rpc_error(e, &output),
                                     }
                                 }
-                                output.success("Runtime Add", "Runtime added successfully");
+                                runtime::finish_client_apply(
+                                    &config,
+                                    &output,
+                                    "Runtime Add",
+                                    "Runtime added successfully",
+                                    reboot_required,
+                                    asked,
+                                );
                             }
                             Err(e) => varlink_client::exit_with_rpc_error(e, &output),
                         }
@@ -462,8 +474,8 @@ fn main() {
                             }
                             Err(e) => varlink_client::exit_with_rpc_error(e, &output),
                         }
+                        json_ok(&output);
                     }
-                    json_ok(&output);
                 }
                 Some(("remove", remove_matches)) => {
                     let id = remove_matches
@@ -483,22 +495,30 @@ fn main() {
                         .expect("id is required")
                         .clone();
                     let mut client = vl_rt::VarlinkClient::new(conn);
-                    match client.activate(id).more() {
+                    let (asked, sent) = client_reboot_choice(activate_matches, &output);
+                    match client.activate(id, sent).more() {
                         Ok(iter) => {
+                            let mut reboot_required = false;
                             for reply in iter {
                                 match reply {
                                     Ok(r) if !r.done => {
                                         varlink_client::print_single_log(&r.message, &output)
                                     }
-                                    Ok(_) => {}
+                                    Ok(r) => reboot_required |= r.rebootRequired == Some(true),
                                     Err(e) => varlink_client::exit_with_rpc_error(e, &output),
                                 }
                             }
-                            output.success("Runtime Activate", "Runtime activated successfully");
+                            runtime::finish_client_apply(
+                                &config,
+                                &output,
+                                "Runtime Activate",
+                                "Runtime activated successfully",
+                                reboot_required,
+                                asked,
+                            );
                         }
                         Err(e) => varlink_client::exit_with_rpc_error(e, &output),
                     }
-                    json_ok(&output);
                 }
                 Some(("inspect", inspect_matches)) => {
                     let id = inspect_matches.get_one::<String>("id").cloned();
@@ -664,19 +684,8 @@ fn main() {
 
             // Show active runtime OS release info
             if let Ok(reply) = rt_client.list().call() {
-                if let Some(active) = reply.runtimes.iter().find(|r| r.active) {
-                    let short_id = &active.id[..active.id.len().min(8)];
-                    println!(
-                        "Runtime: {} {} ({short_id})",
-                        active.runtime.name, active.runtime.version
-                    );
-                    if let Some(ref id) = active.osBuildId {
-                        println!("Rootfs Build ID:    {id}");
-                    }
-                    if let Some(ref id) = active.initramfsBuildId {
-                        println!("Initramfs Build ID: {id}");
-                    }
-                    println!();
+                for line in varlink_client::runtime_status_lines(&reply.runtimes) {
+                    println!("{line}");
                 }
             }
 
@@ -915,6 +924,25 @@ fn keeps_sigpipe_ignored(matches: &clap::ArgMatches) -> bool {
         Some(("hitl", hitl_matches)) => hitl_matches.subcommand_name() == Some("watchdog"),
         _ => false,
     }
+}
+
+/// The reboot value to send over varlink for a `runtime` apply command, and
+/// whether the client will ask the operator after the reply.
+fn client_reboot_choice(
+    matches: &clap::ArgMatches,
+    output: &OutputManager,
+) -> (bool, Option<bool>) {
+    use std::io::IsTerminal;
+    let flag = runtime::reboot_override(matches);
+    let interactive = runtime::reboot_interactive(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        output.is_json(),
+    );
+    (
+        runtime::client_will_ask(flag, interactive),
+        runtime::client_reboot_value(flag, interactive),
+    )
 }
 
 /// Emit a JSON success result when in JSON mode (no-op otherwise).

@@ -44,6 +44,23 @@ pub enum UpdateError {
 
     #[error("Another update is already in progress")]
     UpdateInProgress,
+
+    /// An earlier OS update is applied and waits on a reboot; carries the
+    /// runtime it will activate, when the marker names one.
+    #[error("A reboot is pending to activate {}; reboot before applying another update", .0.as_deref().unwrap_or("an earlier update"))]
+    RebootPending(Option<String>),
+}
+
+/// An OS-update failure as an `UpdateError`: a pending reboot keeps its typed
+/// variant so callers can tell it from a staging failure, everything else
+/// becomes text under `context`.
+fn os_update_failure(context: &str, e: crate::os_update::OsUpdateError) -> UpdateError {
+    match e {
+        crate::os_update::OsUpdateError::RebootPending { runtime_id } => {
+            UpdateError::RebootPending(runtime_id)
+        }
+        other => UpdateError::StagingFailed(format!("{context}: {other}")),
+    }
 }
 
 /// What a `perform_update` call actually did.
@@ -499,6 +516,31 @@ fn run_update(
         }
     }
 
+    // A reboot is already pending for an applied OS update. Re-applying that
+    // runtime is a no-op the caller answers with a reboot; any other runtime
+    // is refused whether or not it needs a new OS, since activating it now
+    // would be overwritten by the pending runtime's promotion on next boot.
+    // Runs after the signed metadata chain and before the OS-bundle decision
+    // or any image fetch, and writes nothing (the marker stays as it is).
+    // Only an `activated` marker counts: `pending_reboot_runtime` is `None` for
+    // every other phase, which keeps their existing refusals.
+    if let Ok(content) = fs::read_to_string(staging_dir.join("manifest.json")) {
+        if let Ok(manifest) = serde_json::from_str::<RuntimeManifest>(&content) {
+            if let Some(pending) = crate::os_update::pending_reboot_runtime(base_dir) {
+                if pending == manifest.id {
+                    println!(
+                        "  Runtime {} is already applied and waiting on a reboot, nothing to do.",
+                        short_runtime_id(&pending)
+                    );
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return Ok((UpdateOutcome::RebootRequired, accepted));
+                }
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(UpdateError::RebootPending(Some(pending)));
+            }
+        }
+    }
+
     // Check if OS bundle download can be skipped by comparing os_build_id.
     // When streaming mode is enabled, the OS bundle is never downloaded to staging —
     // it will be streamed directly to partitions after runtime activation.
@@ -660,7 +702,7 @@ fn run_update(
     // apply: by then the failure cleanup below would already be in play.
     if !os_requirement_satisfied(&new_manifest, base_dir) {
         crate::os_update::ensure_no_pending_update(base_dir)
-            .map_err(|e| UpdateError::StagingFailed(format!("OS update failed: {e}")))?;
+            .map_err(|e| os_update_failure("OS update failed", e))?;
     }
 
     staging::install_images_from_staging(
@@ -843,12 +885,37 @@ pub(crate) fn acquire_update_lock(base_dir: &Path) -> Result<File, UpdateError> 
         .map_err(|e| UpdateError::StagingFailed(format!("Failed to create base dir: {e}")))?;
     let lock = File::create(base_dir.join(".update.lock"))
         .map_err(|e| UpdateError::StagingFailed(format!("Failed to open update lock: {e}")))?;
-    match lock.try_lock() {
+    match try_lock_for_this_build(&lock) {
         Ok(()) => Ok(lock),
         Err(std::fs::TryLockError::WouldBlock) => Err(UpdateError::UpdateInProgress),
         Err(std::fs::TryLockError::Error(e)) => Err(UpdateError::StagingFailed(format!(
             "Failed to lock update lock: {e}"
         ))),
+    }
+}
+
+#[cfg(not(test))]
+fn try_lock_for_this_build(lock: &File) -> Result<(), std::fs::TryLockError> {
+    lock.try_lock()
+}
+
+// devtool-debt: unit tests retry a held lock for up to 250 ms. A process
+// forked by a concurrently running test keeps the lock's open file alive until
+// it execs, so a lock dropped a moment ago can still read as held and fail a
+// test that did nothing wrong. Ceiling: a lock that really is held for longer
+// than the grace is refused as in a release build. Upgrade trigger: the tests
+// that spawn commands stop sharing a process with the lock tests, or the lock
+// moves to one that forked children do not inherit.
+#[cfg(test)]
+fn try_lock_for_this_build(lock: &File) -> Result<(), std::fs::TryLockError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match lock.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => return other,
+        }
     }
 }
 
@@ -955,7 +1022,7 @@ fn finish_update(
                 expected,
                 apply_options,
             )
-            .map_err(|e| UpdateError::StagingFailed(format!("Streaming OS update failed: {e}")))?;
+            .map_err(|e| os_update_failure("Streaming OS update failed", e))?;
             if applied {
                 reboot_required = true;
             }
@@ -971,7 +1038,7 @@ fn finish_update(
                 Some(os_bundle),
                 apply_options,
             )
-            .map_err(|e| UpdateError::StagingFailed(format!("OS update failed: {e}")))?;
+            .map_err(|e| os_update_failure("OS update failed", e))?;
             if applied {
                 reboot_required = true;
             }
@@ -1773,10 +1840,23 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// First eight characters of a runtime id, cut on a character boundary so a
+/// hand-edited marker with a multibyte id cannot panic the slice.
+fn short_runtime_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::manifest::{ManifestExtension, RuntimeInfo};
+
+    #[test]
+    fn short_runtime_id_does_not_panic_on_a_multibyte_id() {
+        assert_eq!(short_runtime_id("ééééééééé"), "éééééééé");
+        assert_eq!(short_runtime_id("abc"), "abc");
+        assert_eq!(short_runtime_id("0123456789"), "01234567");
+    }
 
     fn already_current_manifest(id: &str) -> RuntimeManifest {
         RuntimeManifest {
@@ -2242,6 +2322,22 @@ mod tests {
             }
         });
         (url, seen)
+    }
+
+    /// A lock dropped a moment ago can still read as held while a process
+    /// forked by another test shares the open file, so the test build waits
+    /// briefly for it instead of failing a test that did nothing wrong.
+    #[test]
+    fn a_lock_released_while_a_caller_waits_is_taken_in_a_test_build() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let held = acquire_update_lock(tmp.path()).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+
+        assert!(acquire_update_lock(tmp.path()).is_ok());
+        releaser.join().unwrap();
     }
 
     /// The guard must live for the whole pass, not just `acquire_update_lock`.
@@ -3803,6 +3899,155 @@ mod tests {
             "{result:?}"
         );
         assert!(bundle_was_requested(&paths), "not fetched: {paths:?}");
+    }
+
+    const PENDING_UPDATE_ID: &str = "11111111-2222-4333-8444-555555555555";
+
+    /// A base dir whose marker holds `runtime_id` in `phase`, with the bundle
+    /// the harness manifest names already in images/.
+    fn pending_base(body: &[u8], phase: &str, runtime_id: &str) -> tempfile::TempDir {
+        let tmp = harness_base();
+        fs::create_dir_all(tmp.path().join(IMAGES_DIR_NAME)).unwrap();
+        fs::write(
+            tmp.path()
+                .join(IMAGES_DIR_NAME)
+                .join(format!("{STREAM_IMAGE_ID}.raw")),
+            body,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("pending-update.json"),
+            format!(
+                r#"{{"os_build_id":"running","verify":null,"rollback":null,"previous_slot":"a","phase":"{phase}","runtime_id":"{runtime_id}","update_id":"{PENDING_UPDATE_ID}"}}"#
+            ),
+        )
+        .unwrap();
+        tmp
+    }
+
+    fn os_bundle_repo(body: &[u8]) -> TestRepo {
+        let sha = sha256_hex(body);
+        TestRepo::new().with_os_bundle(STREAM_IMAGE_ID, &sha, Some((&sha, body.len() as u64)))
+    }
+
+    fn update_over(
+        repo: &TestRepo,
+        base: &Path,
+        stream: bool,
+    ) -> (Result<UpdateOutcome, UpdateError>, Vec<String>) {
+        let (url, seen) = serve_repo(repo.files());
+        let result = perform_update(
+            &url,
+            base,
+            None,
+            None,
+            stream,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        );
+        let paths = seen.lock().unwrap().clone();
+        (result, paths)
+    }
+
+    #[test]
+    fn pending_reapply_of_the_pending_runtime_is_a_no_op_that_fetches_no_os_bundle() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = pending_base(body, "activated", repo.runtime_id());
+        let marker = tmp.path().join("pending-update.json");
+        let before = fs::read(&marker).unwrap();
+
+        let (result, paths) = update_over(&repo, tmp.path(), true);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::RebootRequired);
+        let after = fs::read(&marker).unwrap();
+        assert_eq!(after, before, "marker rewritten");
+        let marker_json: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(marker_json["update_id"], PENDING_UPDATE_ID);
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+        assert!(!tmp.path().join("runtimes").join(repo.runtime_id()).exists());
+    }
+
+    #[test]
+    fn pending_reapply_still_verifies_the_metadata_chain_first() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = pending_base(body, "activated", repo.runtime_id());
+        let (_, paths) = update_over(&repo, tmp.path(), true);
+
+        assert!(
+            paths.iter().any(|p| p == "/metadata/timestamp.json")
+                && paths.iter().any(|p| p == "/metadata/targets.json"),
+            "metadata not fetched: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn pending_marker_in_phase_writing_does_not_short_circuit_the_same_runtime() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = pending_base(body, "writing", repo.runtime_id());
+
+        let (result, paths) = update_over(&repo, tmp.path(), true);
+
+        // The apply goes on to fetch the bundle (the harness serves none).
+        assert!(
+            matches!(result, Err(UpdateError::FetchFailed(..))),
+            "{result:?}"
+        );
+        assert!(bundle_was_requested(&paths), "not fetched: {paths:?}");
+    }
+
+    #[test]
+    fn pending_another_runtime_needing_an_os_change_is_refused_before_any_fetch() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = pending_base(body, "activated", "another-runtime");
+        let marker = tmp.path().join("pending-update.json");
+        let before = fs::read(&marker).unwrap();
+
+        let (result, paths) = update_over(&repo, tmp.path(), true);
+
+        match result {
+            Err(UpdateError::RebootPending(Some(id))) => assert_eq!(id, "another-runtime"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+        assert_eq!(fs::read(&marker).unwrap(), before, "marker rewritten");
+    }
+
+    #[test]
+    fn pending_another_runtime_with_a_matching_os_is_refused_too() {
+        // No os_bundle in the manifest: the OS requirement is satisfied, so
+        // without the pending check this would activate on the spot.
+        let repo = TestRepo::new();
+        let tmp = pending_base(b"unused", "activated", "another-runtime");
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        match result {
+            Err(UpdateError::RebootPending(Some(id))) => assert_eq!(id, "another-runtime"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+        assert!(
+            RuntimeManifest::load_active(tmp.path()).is_none(),
+            "runtime activated while a reboot is pending"
+        );
+    }
+
+    #[test]
+    fn pending_check_does_not_apply_to_a_marker_in_the_health_trial() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = pending_base(body, "trial", "another-runtime");
+
+        let (result, _) = update_over(&repo, tmp.path(), true);
+
+        assert!(
+            staging_failure(result).contains("health trial"),
+            "trial refusal replaced"
+        );
     }
 
     /// A base dir whose marker is in the health trial, with the bundle the
