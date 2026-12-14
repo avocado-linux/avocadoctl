@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::health_gate::{self, CommandOutcome, GateHost, HealthHost, SystemHealthHost};
+use crate::manifest::RUNTIMES_DIR_NAME;
 use crate::os_update::{self, PendingLoad, PendingUpdate};
 use crate::outcome::{self, Loaded, OutcomeRecord};
 use crate::output::OutputManager;
@@ -26,14 +27,16 @@ struct SystemGateHost {
     health: SystemHealthHost,
     marker: PathBuf,
     base: PathBuf,
+    config: Config,
 }
 
 impl SystemGateHost {
-    fn new(base: &Path) -> Self {
+    fn new(base: &Path, config: &Config) -> Self {
         Self {
             health: SystemHealthHost::new(),
             marker: os_update::pending_update_path_in(base),
             base: base.to_path_buf(),
+            config: config.clone(),
         }
     }
 }
@@ -86,6 +89,14 @@ impl GateHost for SystemGateHost {
         }
         Ok(moved)
     }
+    fn rollback_runtime(&self, marker: &PendingUpdate) -> Result<bool, String> {
+        if !reactivate_previous_runtime(marker, &self.base)? {
+            return Ok(false);
+        }
+        crate::service::ext::refresh_extensions(&self.config)
+            .map_err(|e| format!("could not refresh extensions: {e}"))?;
+        Ok(true)
+    }
     fn record(&self, record: OutcomeRecord) {
         record_and_reject(&self.base, &record);
     }
@@ -98,6 +109,21 @@ impl GateHost for SystemGateHost {
         }
         reboot_via(&SystemReboot).map_err(|e| e.to_string())
     }
+}
+
+/// Point `active` back at the runtime a failed runtime trial replaced, through
+/// the same atomic flip every activation uses. `Ok(false)` when the marker
+/// names no previous runtime or its directory is gone: the trial runtime stays.
+fn reactivate_previous_runtime(marker: &PendingUpdate, base: &Path) -> Result<bool, String> {
+    let Some(id) = marker.previous_runtime_id.as_deref() else {
+        return Ok(false);
+    };
+    if !base.join(RUNTIMES_DIR_NAME).join(id).is_dir() {
+        return Ok(false);
+    }
+    crate::staging::activate_runtime(id, base)
+        .map(|()| true)
+        .map_err(|e| format!("could not re-activate runtime {id}: {e}"))
 }
 
 /// Write the outcome, then reject the runtime it concerns when the update
@@ -184,7 +210,7 @@ pub fn handle_command(matches: &ArgMatches, config: &Config, output: &OutputMana
                     std::process::exit(1);
                 }
             };
-            let exit = health_gate::run_gate(&SystemGateHost::new(Path::new(&base)));
+            let exit = health_gate::run_gate(&SystemGateHost::new(Path::new(&base), config));
             // One line per run naming the decision: on stdout when the run
             // succeeded, on stderr for a failure or an unreadable marker.
             let to_stderr = exit.exit_code() != 0
@@ -293,13 +319,65 @@ mod tests {
         )
         .unwrap();
 
-        let moved = SystemGateHost::new(dir.path()).rollback(&marker);
+        let moved = SystemGateHost::new(dir.path(), &Config::default()).rollback(&marker);
 
         assert_eq!(moved, Ok(true));
         assert_eq!(
             std::fs::read_link(dir.path().join("active")).unwrap(),
             Path::new("runtimes/r1")
         );
+    }
+
+    fn runtime_marker() -> PendingUpdate {
+        serde_json::from_str(
+            r#"{"os_build_id":"b","verify":null,"previous_slot":"","kind":"runtime",
+                "phase":"trial","runtime_id":"r2","previous_runtime_id":"r1"}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reactivating_the_previous_runtime_points_active_back_at_it() {
+        let dir = TempDir::new().unwrap();
+        for id in ["r1", "r2"] {
+            std::fs::create_dir_all(dir.path().join("runtimes").join(id)).unwrap();
+        }
+        std::os::unix::fs::symlink("runtimes/r2", dir.path().join("active")).unwrap();
+
+        assert_eq!(
+            reactivate_previous_runtime(&runtime_marker(), dir.path()),
+            Ok(true)
+        );
+        assert_eq!(
+            std::fs::read_link(dir.path().join("active")).unwrap(),
+            Path::new("runtimes/r1")
+        );
+    }
+
+    #[test]
+    fn reactivating_when_the_previous_runtime_is_gone_keeps_the_trial_runtime_active() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("runtimes").join("r2")).unwrap();
+        std::os::unix::fs::symlink("runtimes/r2", dir.path().join("active")).unwrap();
+
+        assert_eq!(
+            reactivate_previous_runtime(&runtime_marker(), dir.path()),
+            Ok(false)
+        );
+        assert_eq!(
+            std::fs::read_link(dir.path().join("active")).unwrap(),
+            Path::new("runtimes/r2")
+        );
+    }
+
+    #[test]
+    fn reactivating_without_a_recorded_previous_runtime_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let mut marker = runtime_marker();
+        marker.previous_runtime_id = None;
+
+        assert_eq!(reactivate_previous_runtime(&marker, dir.path()), Ok(false));
+        assert!(!dir.path().join("active").exists());
     }
 
     #[test]
