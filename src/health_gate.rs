@@ -408,6 +408,20 @@ impl GateExit {
     }
 }
 
+/// The record of `outcome` for `marker`, carrying the runtime ids and kind the
+/// marker holds. The runtime is the marker's own, or the one the boot pass
+/// promoted; a marker without ids still records its outcome, with none.
+fn gate_record(marker: &PendingUpdate, outcome: Outcome) -> OutcomeRecord {
+    OutcomeRecord::for_marker(marker, outcome).with_runtime(
+        marker.kind,
+        marker
+            .runtime_id
+            .clone()
+            .or_else(|| marker.promoted_runtime_id.clone()),
+        marker.previous_runtime_id.clone(),
+    )
+}
+
 /// Record, then clear the marker, then (only when the boot target moved)
 /// reboot: a reboot may cut the process off, and a cleared marker with no
 /// record leaves nothing that says what happened. A marker that cannot be
@@ -526,7 +540,7 @@ pub fn run_gate(host: &impl GateHost) -> GateExit {
         Some(reason) => (reason, None),
         None => match host.commit(&marker) {
             Ok(()) => {
-                let mut record = OutcomeRecord::for_marker(&marker, Outcome::Verified);
+                let mut record = gate_record(&marker, Outcome::Verified);
                 if marker.health.is_none() {
                     record.note = Some(NO_CONDITIONS.to_string());
                 }
@@ -541,12 +555,12 @@ pub fn run_gate(host: &impl GateHost) -> GateExit {
     };
     match host.rollback(&marker) {
         Ok(true) => {
-            let mut record = OutcomeRecord::for_marker(&marker, Outcome::RolledBack);
+            let mut record = gate_record(&marker, Outcome::RolledBack);
             record.reason = Some(reason.clone());
             finish(host, with_note(record), true, GateExit::RolledBack(reason))
         }
         Ok(false) => {
-            let mut record = OutcomeRecord::for_marker(&marker, Outcome::FailedNoRollback);
+            let mut record = gate_record(&marker, Outcome::FailedNoRollback);
             record.reason = Some(reason.clone());
             finish(
                 host,
@@ -557,7 +571,7 @@ pub fn run_gate(host: &impl GateHost) -> GateExit {
         }
         Err(e) => {
             let reason = rollback_failed_reason(&reason, &e);
-            let mut record = OutcomeRecord::for_marker(&marker, Outcome::RollbackFailed);
+            let mut record = gate_record(&marker, Outcome::RollbackFailed);
             record.reason = Some(reason.clone());
             finish(
                 host,
@@ -1588,5 +1602,92 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         assert_eq!(GateExit::RollbackFailed(s()).exit_code(), 1);
         assert_eq!(GateExit::RebootFailed(s()).exit_code(), 1);
         assert_eq!(GateExit::MarkerNotCleared(s()).exit_code(), 1);
+    }
+
+    fn ids_marker(extra: &str) -> PendingUpdate {
+        serde_json::from_str(&format!(
+            r#"{{"os_build_id":"build-7","verify":null,"rollback":null,"previous_slot":"a","new_slot":"b","update_id":"u-7","phase":"trial"{extra}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn gate_with(extra: &str) -> GateFake {
+        GateFake::new(PendingLoad::Present(ids_marker(extra)))
+    }
+
+    const IDS: &str = r#","runtime_id":"r2","previous_runtime_id":"r1""#;
+
+    #[test]
+    fn gate_record_rollback_carries_both_runtime_ids_and_kind_os() {
+        let host = gate_with(&format!(
+            r#"{IDS},"health":{{"units":["a.service"],"settle_seconds":0,"deadline_seconds":30}}"#
+        ));
+        let mut host = host;
+        host.unit = "failed";
+        run_gate(&host);
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::RolledBack);
+        assert_eq!(r.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(r.previous_runtime_id.as_deref(), Some("r1"));
+        assert_eq!(r.kind, Some(crate::outcome::UpdateKind::Os));
+    }
+
+    #[test]
+    fn gate_record_verified_carries_the_same_ids() {
+        let host = gate_with(IDS);
+        assert_eq!(run_gate(&host), GateExit::Verified);
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::Verified);
+        assert_eq!(r.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(r.previous_runtime_id.as_deref(), Some("r1"));
+        assert_eq!(r.kind, Some(crate::outcome::UpdateKind::Os));
+    }
+
+    #[test]
+    fn gate_record_uses_the_promoted_runtime_when_the_marker_has_no_runtime_id() {
+        let host = gate_with(r#","promoted_runtime_id":"r2","previous_runtime_id":"r1""#);
+        run_gate(&host);
+        let r = host.record_of();
+        assert_eq!(r.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(r.previous_runtime_id.as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn gate_record_marker_without_ids_still_records_the_outcome() {
+        let host = gate_with("");
+        assert_eq!(run_gate(&host), GateExit::Verified);
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::Verified);
+        assert_eq!(r.runtime_id, None);
+        assert_eq!(r.previous_runtime_id, None);
+        assert_eq!(r.kind, Some(crate::outcome::UpdateKind::Os));
+    }
+
+    #[test]
+    fn gate_record_commit_failed_rollback_carries_the_ids() {
+        let mut host = gate_with(IDS);
+        host.commit = Err("boom".to_string());
+        run_gate(&host);
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::RolledBack);
+        assert_eq!(r.note.as_deref(), Some("commit failed"));
+        assert_eq!(r.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(r.previous_runtime_id.as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn gate_record_failed_rollback_and_no_rollback_carry_the_ids() {
+        let mut host = gate_with(IDS);
+        host.commit = Err("boom".to_string());
+        host.rollback = Err("io".to_string());
+        run_gate(&host);
+        assert_eq!(host.record_of().runtime_id.as_deref(), Some("r2"));
+        let mut host = gate_with(IDS);
+        host.commit = Err("boom".to_string());
+        host.rollback = Ok(false);
+        run_gate(&host);
+        let r = host.record_of();
+        assert_eq!(r.outcome, Outcome::FailedNoRollback);
+        assert_eq!(r.previous_runtime_id.as_deref(), Some("r1"));
     }
 }
