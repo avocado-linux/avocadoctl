@@ -140,11 +140,47 @@ pub fn reject_for_outcome(base_dir: &Path, record: &OutcomeRecord) -> bool {
         }
     }
 }
+/// Move a file that exists but cannot be parsed to `<name>.bad`, replacing an
+/// older one, so the write that follows does not silently erase earlier
+/// rejections. Warns once naming both files; a failed move only warns, since
+/// the write must still be attempted.
+fn set_aside_unparseable(path: &Path) {
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    if bytes.is_empty() || serde_json::from_slice::<Stored>(&bytes).is_ok() {
+        return;
+    }
+    let mut bad_name = path.as_os_str().to_os_string();
+    bad_name.push(".bad");
+    let bad = PathBuf::from(bad_name);
+    match fs::rename(path, &bad) {
+        Ok(()) => eprintln!(
+            "warning: rejected-runtime record {} is unreadable; moved it to {} and starting a new one",
+            path.display(),
+            bad.display()
+        ),
+        Err(e) => eprintln!(
+            "warning: rejected-runtime record {} is unreadable and could not be moved to {}: {e}",
+            path.display(),
+            bad.display()
+        ),
+    }
+}
+
+/// The refusal text for a rejected runtime, shared by every refusal site so the
+/// message names the runtime, the reason and the way out.
+pub fn refusal(runtime: &str, reason: &str) -> String {
+    format!(
+        "runtime {runtime} is rejected ({reason}); run 'avocadoctl runtime unreject {runtime}' to allow it again"
+    )
+}
 
 /// Write so a reader never sees a partial file: temp file in the same
 /// directory, fsync, rename over the target, fsync the directory.
 fn save(base_dir: &Path, entries: Vec<RejectedEntry>) -> io::Result<()> {
     let path = rejected_path(base_dir);
+    set_aside_unparseable(&path);
     let json = serde_json::to_vec_pretty(&Stored {
         format_version: FORMAT_VERSION,
         entries,
@@ -207,6 +243,51 @@ mod tests {
         assert_eq!(load(dir.path()), vec![entry("rt-1", 5)]);
         assert!(is_rejected(dir.path(), "rt-1"));
         assert!(!is_rejected(dir.path(), "rt-2"));
+    }
+
+    #[test]
+    fn rejected_store_add_over_a_corrupt_file_keeps_the_old_bytes_aside() {
+        let dir = TempDir::new().unwrap();
+        let path = rejected_path(dir.path());
+        fs::write(&path, "{not json").unwrap();
+
+        add(dir.path(), entry("rt-1", 5)).unwrap();
+
+        let bad = dir.path().join("rejected-runtimes.json.bad");
+        assert_eq!(fs::read(&bad).unwrap(), b"{not json");
+        assert_eq!(load(dir.path()), vec![entry("rt-1", 5)]);
+    }
+
+    #[test]
+    fn rejected_store_a_second_corruption_replaces_the_older_bad_file() {
+        let dir = TempDir::new().unwrap();
+        let path = rejected_path(dir.path());
+        let bad = dir.path().join("rejected-runtimes.json.bad");
+        fs::write(&bad, "first").unwrap();
+        fs::write(&path, "second").unwrap();
+
+        add(dir.path(), entry("rt-1", 5)).unwrap();
+
+        assert_eq!(fs::read(&bad).unwrap(), b"second");
+    }
+
+    #[test]
+    fn rejected_store_a_healthy_file_is_never_moved_aside() {
+        let dir = TempDir::new().unwrap();
+        add(dir.path(), entry("rt-1", 5)).unwrap();
+        add(dir.path(), entry("rt-2", 6)).unwrap();
+        assert!(remove(dir.path(), "rt-1").unwrap());
+
+        assert!(!dir.path().join("rejected-runtimes.json.bad").exists());
+        assert_eq!(load(dir.path()), vec![entry("rt-2", 6)]);
+    }
+
+    #[test]
+    fn rejected_store_refusal_names_the_runtime_reason_and_the_way_out() {
+        assert_eq!(
+            refusal("rt-1", "why"),
+            "runtime rt-1 is rejected (why); run 'avocadoctl runtime unreject rt-1' to allow it again"
+        );
     }
 
     #[test]

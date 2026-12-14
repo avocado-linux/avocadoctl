@@ -41,7 +41,7 @@ pub enum AvocadoError {
     #[error("A reboot is pending to activate runtime '{runtime}'; reboot before applying another update")]
     RebootPending { runtime: String },
 
-    #[error("{}", crate::update::rejected_refusal(.runtime, .reason))]
+    #[error("{}", crate::rejected::refusal(.runtime, .reason))]
     RuntimeRejected { runtime: String, reason: String },
 
     #[error("Merge failed: {reason}")]
