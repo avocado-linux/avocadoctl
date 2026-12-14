@@ -545,7 +545,7 @@ impl crate::boot_verify::BootHost for RealBootHost<'_> {
     }
 
     fn record(&self, base_dir: &Path, record: crate::outcome::OutcomeRecord) {
-        crate::outcome::record_best_effort(base_dir, &record);
+        crate::commands::update::record_and_reject(base_dir, &record);
     }
 
     fn clear_marker(&self, base_dir: &Path) -> Result<(), String> {

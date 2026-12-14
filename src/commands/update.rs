@@ -87,9 +87,7 @@ impl GateHost for SystemGateHost {
         Ok(moved)
     }
     fn record(&self, record: OutcomeRecord) {
-        if let Err(e) = outcome::save(&outcome::outcome_path(&self.base), &record) {
-            eprintln!("warning: could not record the update outcome: {e}");
-        }
+        record_and_reject(&self.base, &record);
     }
     fn clear_marker(&self) -> Result<(), String> {
         os_update::clear_pending_update_at(&self.marker).map_err(|e| e.to_string())
@@ -100,6 +98,15 @@ impl GateHost for SystemGateHost {
         }
         reboot_via(&SystemReboot).map_err(|e| e.to_string())
     }
+}
+
+/// Write the outcome, then reject the runtime it concerns when the update
+/// failed, so the runtime is in the store before any reboot is requested.
+/// Neither write changes the decision: a failure of either is only logged, and
+/// the second runs even when the first failed.
+pub(crate) fn record_and_reject(base_dir: &Path, record: &OutcomeRecord) {
+    outcome::record_best_effort(base_dir, record);
+    crate::rejected::reject_for_outcome(base_dir, record);
 }
 
 /// Take a non-blocking exclusive lock on `<base_dir>/.health-gate.lock` for the
@@ -209,6 +216,67 @@ mod tests {
         rec.reason = Some("unit foo.service not active".to_string());
         rec.os_build_id = Some("build-abc123".to_string());
         rec
+    }
+
+    fn record_for(outcome: Outcome, runtime_id: &str) -> OutcomeRecord {
+        let mut rec = OutcomeRecord::new_at(outcome, 1_700_000_000, None);
+        rec.reason = Some("unit foo.service not active".to_string());
+        rec.runtime_id = Some(runtime_id.to_string());
+        rec
+    }
+
+    #[test]
+    fn reject_on_outcome_rolled_back_stores_the_runtime() {
+        let dir = TempDir::new().unwrap();
+
+        record_and_reject(dir.path(), &record_for(Outcome::RolledBack, "r2"));
+
+        assert!(crate::rejected::is_rejected(dir.path(), "r2"));
+        assert_eq!(crate::rejected::load(dir.path()).len(), 1);
+        // The outcome itself is written too.
+        assert!(outcome_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn reject_on_outcome_verified_stores_nothing() {
+        let dir = TempDir::new().unwrap();
+
+        record_and_reject(dir.path(), &record_for(Outcome::Verified, "r2"));
+
+        assert!(crate::rejected::load(dir.path()).is_empty());
+        assert!(!crate::rejected::rejected_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn reject_on_outcome_commit_failed_stores_nothing() {
+        let dir = TempDir::new().unwrap();
+
+        record_and_reject(dir.path(), &record_for(Outcome::CommitFailed, "r2"));
+
+        assert!(crate::rejected::load(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn reject_on_outcome_unwritable_store_returns_normally() {
+        let dir = TempDir::new().unwrap();
+        // A directory where the store file belongs makes the rename fail.
+        std::fs::create_dir(crate::rejected::rejected_path(dir.path())).unwrap();
+
+        record_and_reject(dir.path(), &record_for(Outcome::RolledBack, "r2"));
+
+        // The outcome is still recorded; the store write failure changed nothing.
+        assert!(outcome_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn reject_on_outcome_still_rejects_when_the_outcome_write_fails() {
+        let dir = TempDir::new().unwrap();
+        // A directory where the outcome file belongs makes its save fail.
+        std::fs::create_dir(outcome_path(dir.path())).unwrap();
+
+        record_and_reject(dir.path(), &record_for(Outcome::RolledBack, "r2"));
+
+        assert!(crate::rejected::is_rejected(dir.path(), "r2"));
     }
 
     #[test]
