@@ -300,6 +300,11 @@ pub(crate) fn boot_pass(
         PendingLoad::Unreadable(msg) => return Ok(BootPass::Unreadable(msg)),
         PendingLoad::Present(m) => m,
     };
+    // A runtime trial is decided by the gate run after the boot, never here:
+    // no commit, rollback, rewrite or reboot, in the initrd or on the real root.
+    if !marker.is_os_marker() {
+        return Ok(BootPass::Executed { moved: false });
+    }
     // A trial the gate already decided, whose marker removal did not finish
     // (power cut after the record): deciding it again would roll back a second
     // time and overwrite the gate's reason, so only the removal is retried.
@@ -1078,6 +1083,80 @@ mod tests {
         );
         assert!(matches!(pass, Ok(BootPass::Executed { moved: true })));
         assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    // --- runtime_trial_boot_*: the gate after the boot decides a runtime trial ---
+
+    fn runtime_trial_marker() -> PendingUpdate {
+        serde_json::from_str(
+            r#"{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"","update_id":"u-1","phase":"trial","kind":"runtime","runtime_id":"r2","previous_runtime_id":"r1","health":{"units":["app.service"]}}"#,
+        )
+        .unwrap()
+    }
+
+    fn runtime_trial_boot(
+        in_initrd: bool,
+        identity: bool,
+    ) -> (BootPass, FakeHost, Vec<u8>, Vec<u8>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = crate::os_update::pending_update_path_in(dir.path());
+        crate::os_update::write_pending_update_at(&runtime_trial_marker(), &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let host = FakeHost::default();
+        let pass = boot_pass(
+            crate::os_update::load_pending_update_from(&path),
+            dir.path(),
+            || identity,
+            || OFF,
+            in_initrd,
+            &host,
+        )
+        .unwrap();
+        let after = std::fs::read(&path).unwrap();
+        (pass, host, before, after)
+    }
+
+    #[test]
+    fn runtime_trial_boot_initrd_pass_leaves_marker_and_requests_nothing() {
+        for identity in [true, false] {
+            let (pass, host, before, after) = runtime_trial_boot(true, identity);
+            assert!(
+                matches!(pass, BootPass::Executed { moved: false }),
+                "{pass:?}"
+            );
+            assert_eq!(before, after);
+            assert!(host.calls().is_empty(), "{:?}", host.calls());
+            assert!(host.records.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn runtime_trial_boot_real_root_pass_leaves_marker_and_requests_nothing() {
+        for identity in [true, false] {
+            let (pass, host, before, after) = runtime_trial_boot(false, identity);
+            assert!(
+                matches!(pass, BootPass::Executed { moved: false }),
+                "{pass:?}"
+            );
+            assert_eq!(before, after);
+            assert!(host.calls().is_empty(), "{:?}", host.calls());
+            assert!(host.records.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn runtime_trial_boot_os_marker_in_trial_still_commits_on_the_root_without_the_gate() {
+        let host = FakeHost::default();
+        let pass = boot_pass(
+            PendingLoad::Present(marker("trial", true)),
+            Path::new("/b"),
+            || true,
+            || OFF,
+            false,
+            &host,
+        );
+        assert!(matches!(pass, Ok(BootPass::Executed { moved: false })));
+        assert_eq!(host.calls(), ["commit", "promote", "record", "clear"]);
     }
 
     // --- deferred_*: a merge in the boot that applied the update ---
