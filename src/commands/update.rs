@@ -155,24 +155,60 @@ fn acquire_gate_lock(base_dir: &Path) -> Result<File, String> {
 /// error; an unreadable one is.
 pub fn render_status(base_dir: &Path, json: bool) -> Result<String, String> {
     let path = outcome::outcome_path(base_dir);
-    match outcome::load(&path) {
-        Loaded::Missing => {
-            if json {
-                Ok(serde_json::json!({ "outcome": null }).to_string())
-            } else {
-                Ok("no update outcome recorded".to_string())
+    let record = match outcome::load(&path) {
+        Loaded::Missing => None,
+        Loaded::Unreadable(e) => return Err(e),
+        Loaded::Present(rec) => Some(rec),
+    };
+    // A marker in its trial shows beside the last outcome; an unreadable
+    // marker is the gate's concern, not this command's.
+    let trial =
+        match os_update::load_pending_update_from(&os_update::pending_update_path_in(base_dir)) {
+            PendingLoad::Present(m) if m.phase.effective() == os_update::Phase::Trial => Some(m),
+            _ => None,
+        };
+    let rejected = crate::rejected::load(base_dir);
+
+    if json {
+        let mut value = match &record {
+            Some(rec) => {
+                serde_json::to_value(rec).map_err(|e| format!("cannot serialize outcome: {e}"))?
             }
+            None => serde_json::json!({ "outcome": null }),
+        };
+        let obj = value.as_object_mut().expect("outcome is an object");
+        if let Some(m) = &trial {
+            let mut t = serde_json::Map::new();
+            if let Some(id) = &m.runtime_id {
+                t.insert("runtime_id".into(), id.clone().into());
+            }
+            if let Some(id) = &m.update_id {
+                t.insert("update_id".into(), id.clone().into());
+            }
+            t.insert(
+                "kind".into(),
+                serde_json::to_value(m.kind).map_err(|e| format!("cannot serialize kind: {e}"))?,
+            );
+            obj.insert("trial".into(), t.into());
         }
-        Loaded::Unreadable(e) => Err(e),
-        Loaded::Present(rec) => {
-            if json {
-                return serde_json::to_string(&rec)
-                    .map_err(|e| format!("cannot serialize outcome: {e}"));
-            }
+        if !rejected.is_empty() {
+            obj.insert(
+                "rejected".into(),
+                serde_json::to_value(&rejected)
+                    .map_err(|e| format!("cannot serialize rejected runtimes: {e}"))?,
+            );
+        }
+        return Ok(value.to_string());
+    }
+
+    let mut out = String::new();
+    match &record {
+        None => out.push_str("no update outcome recorded"),
+        Some(rec) => {
             let value =
-                serde_json::to_value(&rec).map_err(|e| format!("cannot serialize outcome: {e}"))?;
+                serde_json::to_value(rec).map_err(|e| format!("cannot serialize outcome: {e}"))?;
             let outcome = value["outcome"].as_str().unwrap_or("unknown").to_string();
-            let mut out = format!("Outcome: {outcome}\n");
+            out.push_str(&format!("Outcome: {outcome}\n"));
             let mut line = |label: &str, v: &Option<String>| {
                 if let Some(v) = v {
                     out.push_str(&format!("{label}: {v}\n"));
@@ -181,12 +217,30 @@ pub fn render_status(base_dir: &Path, json: bool) -> Result<String, String> {
             line("Reason", &rec.reason);
             line("Note", &rec.note);
             line("Build ID", &rec.os_build_id);
+            line("Runtime ID", &rec.runtime_id);
             line("Previous slot", &rec.previous_slot);
             line("New slot", &rec.new_slot);
             out.push_str(&format!("Recorded at (unix): {}", rec.recorded_at_unix));
-            Ok(out)
         }
     }
+    if let Some(m) = &trial {
+        let kind = serde_json::to_value(m.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "\nTrial: runtime {} (update {}, {kind})",
+            m.runtime_id.as_deref().unwrap_or("unknown"),
+            m.update_id.as_deref().unwrap_or("unknown"),
+        ));
+    }
+    for entry in &rejected {
+        out.push_str(&format!(
+            "\nRejected: {} - {}",
+            entry.runtime_id, entry.reason
+        ));
+    }
+    Ok(out)
 }
 
 pub fn handle_command(matches: &ArgMatches, config: &Config, output: &OutputManager) {
@@ -436,5 +490,155 @@ mod tests {
         std::fs::write(outcome_path(dir.path()), "not json").unwrap();
         let err = render_status(dir.path(), false).unwrap_err();
         assert!(err.contains("last-update-outcome.json"), "{err}");
+    }
+
+    fn write_marker(base: &Path, phase: &str) {
+        std::fs::write(
+            os_update::pending_update_path_in(base),
+            format!(
+                r#"{{"os_build_id":"b","verify":null,"previous_slot":"","kind":"runtime",
+                    "phase":"{phase}","runtime_id":"r2","previous_runtime_id":"r1",
+                    "update_id":"u-2"}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn status_json(base: &Path) -> serde_json::Value {
+        serde_json::from_str(&render_status(base, true).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn status_trial_shows_beside_an_older_verified_outcome() {
+        let dir = TempDir::new().unwrap();
+        let mut rec = record_for(Outcome::Verified, "r1");
+        rec.update_id = Some("u-1".to_string());
+        save(&outcome_path(dir.path()), &rec).unwrap();
+        write_marker(dir.path(), "trial");
+
+        let v = status_json(dir.path());
+
+        assert_eq!(v["outcome"], "verified");
+        assert_eq!(v["runtime_id"], "r1");
+        assert_eq!(
+            v["trial"],
+            serde_json::json!({"runtime_id": "r2", "update_id": "u-2", "kind": "runtime"})
+        );
+    }
+
+    #[test]
+    fn status_trial_with_no_record_keeps_outcome_null_and_adds_the_trial() {
+        let dir = TempDir::new().unwrap();
+        write_marker(dir.path(), "trial");
+
+        let v = status_json(dir.path());
+
+        assert!(v["outcome"].is_null());
+        assert_eq!(v["trial"]["runtime_id"], "r2");
+    }
+
+    #[test]
+    fn status_trial_absent_when_the_marker_is_not_in_trial() {
+        let dir = TempDir::new().unwrap();
+        save(&outcome_path(dir.path()), &rolled_back_record()).unwrap();
+        write_marker(dir.path(), "activated");
+
+        let v = status_json(dir.path());
+
+        assert!(v.get("trial").is_none(), "{v}");
+    }
+
+    #[test]
+    fn status_trial_no_marker_no_trial_key() {
+        let dir = TempDir::new().unwrap();
+        save(&outcome_path(dir.path()), &rolled_back_record()).unwrap();
+
+        let v = status_json(dir.path());
+
+        assert!(v.get("trial").is_none(), "{v}");
+        assert!(v.get("rejected").is_none(), "{v}");
+    }
+
+    #[test]
+    fn status_trial_rejected_entries_appear() {
+        let dir = TempDir::new().unwrap();
+        save(&outcome_path(dir.path()), &rolled_back_record()).unwrap();
+        crate::rejected::add(
+            dir.path(),
+            crate::rejected::RejectedEntry::new("r2", "app.service not active", None),
+        )
+        .unwrap();
+
+        let v = status_json(dir.path());
+
+        let rejected = v["rejected"].as_array().unwrap();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0]["runtime_id"], "r2");
+        assert_eq!(rejected[0]["reason"], "app.service not active");
+        assert!(rejected[0].get("update_id").is_none(), "{}", rejected[0]);
+    }
+
+    #[test]
+    fn status_trial_rejected_alone_without_a_record_still_prints_outcome_null() {
+        let dir = TempDir::new().unwrap();
+        crate::rejected::add(
+            dir.path(),
+            crate::rejected::RejectedEntry::new("r2", "x", Some("u-9".to_string())),
+        )
+        .unwrap();
+
+        let v = status_json(dir.path());
+
+        assert!(v["outcome"].is_null());
+        assert_eq!(v["rejected"][0]["update_id"], "u-9");
+    }
+
+    #[test]
+    fn status_trial_unreadable_record_fails_naming_the_file_even_during_a_trial() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(outcome_path(dir.path()), "not json").unwrap();
+        write_marker(dir.path(), "trial");
+
+        let err = render_status(dir.path(), true).unwrap_err();
+
+        assert!(err.contains("last-update-outcome.json"), "{err}");
+    }
+
+    #[test]
+    fn status_trial_no_record_gives_exactly_outcome_null() {
+        let dir = TempDir::new().unwrap();
+
+        assert_eq!(
+            render_status(dir.path(), true).unwrap(),
+            r#"{"outcome":null}"#
+        );
+    }
+
+    #[test]
+    fn status_trial_text_prints_runtime_id_trial_and_rejections() {
+        let dir = TempDir::new().unwrap();
+        save(
+            &outcome_path(dir.path()),
+            &record_for(Outcome::Verified, "r1"),
+        )
+        .unwrap();
+        write_marker(dir.path(), "trial");
+        crate::rejected::add(
+            dir.path(),
+            crate::rejected::RejectedEntry::new("r7", "camera check failed", None),
+        )
+        .unwrap();
+
+        let text = render_status(dir.path(), false).unwrap();
+
+        assert!(text.contains("Runtime ID: r1"), "{text}");
+        assert!(
+            text.contains("Trial: runtime r2 (update u-2, runtime)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Rejected: r7 - camera check failed"),
+            "{text}"
+        );
     }
 }
