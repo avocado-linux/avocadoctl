@@ -1621,12 +1621,18 @@ fn next_root(
         )));
     }
     rebind_store(base_dir, trusted, &next, stored)?;
-    store_root(root_path, &next.raw).map_err(|e| {
-        UpdateError::MetadataError(format!(
+    if let Err(e) = store_root(root_path, &next.raw) {
+        // The walk stays on `trusted`, so the store must bind to it again, or
+        // this pass would find it bound to a root it does not hold and drop
+        // the rollback floor. The online roles are the same both ways.
+        if let Err(undo) = rebind_store(base_dir, &next, trusted, stored) {
+            policy_warn(&format!("WARNING: {undo}"));
+        }
+        return Err(UpdateError::MetadataError(format!(
             "could not store root version {version} in {}: {e}",
             root_path.display()
-        ))
-    })?;
+        )));
+    }
     Ok(Some(next))
 }
 
@@ -5503,6 +5509,46 @@ mod tests {
             err.to_string().contains("older than the trusted version 5"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn failed_root_store_after_moving_the_store_keeps_the_rollback_floor() {
+        // The store moves to root 2, then writing root 2 fails (a directory
+        // sits where the temporary file goes). The walk stays on root 1, so
+        // the store must too, and the replayed older timestamp is refused.
+        let k1 = test_keypair();
+        let k2 = seeded_keypair(2);
+        let v2 = rotated_root(2, &[&k2], 1, &k1, FUTURE, &[&k1, &k2]);
+        let mut files = TestRepo::new().files();
+        files.insert("metadata/2.root.json".to_string(), v2.clone().into_bytes());
+        let (url, _seen) = serve_repo(files);
+        let tmp = harness_base();
+        store_under_harness_root(&tmp, 5);
+        std::fs::create_dir(tmp.path().join("metadata").join("root.json.new")).unwrap();
+
+        let err = perform_update(
+            &url,
+            tmp.path(),
+            None,
+            None,
+            false,
+            false,
+            0,
+            &policy_with(VersionMode::Enforce),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("older than the trusted version 5"),
+            "{err}"
+        );
+        assert_ne!(local_root(&tmp), v2);
+        let stored = stored_versions(&tmp);
+        assert_eq!(
+            stored.root_sha256,
+            Some(sha256_hex(make_test_root_json().0.as_bytes()))
+        );
+        assert_eq!(stored.timestamp, Some(5));
     }
 
     #[test]
