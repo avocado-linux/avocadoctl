@@ -448,3 +448,35 @@ fn override_reboot_input_is_additive_on_the_wire() {
     .unwrap();
     assert!(json.get("reboot").is_none(), "absent stays absent: {json}");
 }
+
+// ── runtime rejection: typed refusal error ────────────────────────────────────
+
+/// The interface declares `RuntimeRejected` with both fields.
+#[test]
+fn rejected_interface_declares_runtime_rejected_error() {
+    let src = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/varlink/org.avocado.Runtimes.varlink"),
+    )
+    .expect("read interface file");
+    assert!(
+        src.contains("error RuntimeRejected (runtime: string, reason: string)"),
+        "interface must declare RuntimeRejected with runtime and reason"
+    );
+}
+
+/// The compiled binding exposes the reply function for the error, and its
+/// arguments carry both fields.
+#[test]
+fn rejected_interface_binding_has_reply_function() {
+    fn reply<C: vl_rt::VarlinkCallError>(call: &mut C) -> varlink::Result<()> {
+        call.reply_runtime_rejected("rt-1".to_string(), "bad hash".to_string())
+    }
+    let _ = reply::<varlink::Call<'static>>;
+    let args = vl_rt::RuntimeRejected_Args {
+        runtime: "rt-1".to_string(),
+        reason: "bad hash".to_string(),
+    };
+    let json = serde_json::to_value(&args).unwrap();
+    assert_eq!(json["runtime"], "rt-1");
+    assert_eq!(json["reason"], "bad hash");
+}
