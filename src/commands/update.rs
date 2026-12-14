@@ -97,6 +97,9 @@ impl GateHost for SystemGateHost {
             .map_err(|e| format!("could not refresh extensions: {e}"))?;
         Ok(true)
     }
+    fn active_runtime_id(&self) -> Option<String> {
+        crate::manifest::RuntimeManifest::load_active(&self.base).map(|active| active.id)
+    }
     fn record(&self, record: OutcomeRecord) {
         record_and_reject(&self.base, &record);
     }

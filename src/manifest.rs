@@ -164,6 +164,26 @@ impl RuntimeManifest {
     pub fn is_version_supported(&self) -> bool {
         self.manifest_version <= MAX_SUPPORTED_MANIFEST_VERSION
     }
+    /// The `health` section as a trial will read it: known keys only and within
+    /// the bounds a bundle's is held to. `manifest_json` is the text the
+    /// manifest was parsed from, since parsing drops keys this build does not
+    /// know. Run before `runtime_trial::begin` on every path that can start a
+    /// trial, because the marker it writes is evaluated as root.
+    pub fn check_health(&self, manifest_json: &str) -> Result<(), String> {
+        let Some(health) = &self.health else {
+            return Ok(());
+        };
+        let as_bundle = serde_json::from_str::<serde_json::Value>(manifest_json)
+            .ok()
+            .and_then(|v| v.get("health").cloned())
+            .map(|h| serde_json::json!({ "update": { "health": h } }).to_string());
+        if let Some(bundle) = as_bundle {
+            crate::os_update::check_health_keys(&bundle)
+                .map_err(|e| format!("runtime manifest health: {e}"))?;
+        }
+        crate::os_update::validate_health(health)
+            .map_err(|e| format!("runtime manifest health: {e}"))
+    }
 
     /// Everything that must hold before this manifest is activated or merged:
     /// a format version this build understands, and every verity-backed
@@ -1011,6 +1031,46 @@ mod tests {
         let err = m.preflight(Path::new("/nonexistent")).unwrap_err();
         assert!(err.contains("health"), "{err}");
         assert!(err.contains("commands"), "{err}");
+    }
+
+    fn health_json(health: &str) -> String {
+        format!(
+            r#"{{"manifest_version":1,"id":"x","built_at":"2026-03-01T00:00:00Z",
+            "runtime":{{"name":"dev","version":"0.1.0"}},"extensions":[],"health":{health}}}"#
+        )
+    }
+
+    #[test]
+    fn manifest_check_health_refuses_an_unknown_key_naming_it() {
+        let json = health_json(r#"{ "units": ["app.service"], "future_condition": 1 }"#);
+        let m: RuntimeManifest = serde_json::from_str(&json).unwrap();
+        let err = m.check_health(&json).unwrap_err();
+        assert!(err.contains("future_condition"), "{err}");
+        assert!(err.contains("health"), "{err}");
+    }
+
+    #[test]
+    fn manifest_check_health_refuses_out_of_bounds_values() {
+        for health in [
+            r#"{ "units": ["a.service"], "deadline_seconds": 5 }"#,
+            r#"{ "units": ["a.service"], "deadline_seconds": 3601 }"#,
+        ] {
+            let json = health_json(health);
+            let m: RuntimeManifest = serde_json::from_str(&json).unwrap();
+            let err = m.check_health(&json).unwrap_err();
+            assert!(err.contains("deadline_seconds"), "{err}");
+        }
+    }
+
+    #[test]
+    fn manifest_check_health_accepts_known_keys_and_a_missing_section() {
+        let json = health_json(
+            r#"{ "units": ["a.service"], "settle_seconds": 1, "deadline_seconds": 60 }"#,
+        );
+        let m: RuntimeManifest = serde_json::from_str(&json).unwrap();
+        assert!(m.check_health(&json).is_ok());
+        let none = make_manifest("a", "dev", "1", "2026-01-01T00:00:00Z");
+        assert!(none.check_health("{}").is_ok());
     }
 
     #[test]

@@ -6,11 +6,12 @@
 //! closed would refuse every update and strand a device that can no longer be
 //! fixed remotely.
 
-use crate::outcome::{Outcome, OutcomeRecord};
+use crate::outcome::{Outcome, OutcomeRecord, COMMIT_FAILED_NOTE};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FORMAT_VERSION: u32 = 1;
@@ -55,24 +56,87 @@ pub fn rejected_path(base_dir: &Path) -> PathBuf {
 /// The entries, oldest first. A missing file is empty; one that cannot be read
 /// or parsed is empty too, with one warning naming the file.
 pub fn load(base_dir: &Path) -> Vec<RejectedEntry> {
+    match load_checked(base_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn_unreadable(&rejected_path(base_dir), &e.to_string());
+            Vec::new()
+        }
+    }
+}
+
+/// Like [`load`], but a file that exists and cannot be read is an error, so a
+/// writer refuses to replace entries it never saw. A missing, empty or
+/// unparseable file is empty.
+fn load_checked(base_dir: &Path) -> io::Result<Vec<RejectedEntry>> {
     let path = rejected_path(base_dir);
     let bytes = match fs::read(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
-        Err(e) => {
-            warn_unreadable(&path, &e.to_string());
-            return Vec::new();
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
     if bytes.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     match serde_json::from_slice::<Stored>(&bytes) {
-        Ok(stored) => stored.entries,
+        Ok(stored) => Ok(stored.entries),
         Err(e) => {
             warn_unreadable(&path, &e.to_string());
-            Vec::new()
+            Ok(Vec::new())
         }
+    }
+}
+
+/// The entry that refuses `runtime_id`, unless it is the active runtime: a
+/// re-send of the active runtime is the already-current no-op, not a refusal.
+/// The one rule behind every add path (TUF and varlink).
+pub fn refusing_entry(
+    base_dir: &Path,
+    runtime_id: &str,
+    active_runtime_id: Option<&str>,
+) -> Option<RejectedEntry> {
+    if active_runtime_id == Some(runtime_id) {
+        return None;
+    }
+    load(base_dir)
+        .into_iter()
+        .find(|e| e.runtime_id == runtime_id)
+}
+
+/// Held while the store is read, changed and written, so the gate, `runtime
+/// reject` and `runtime unreject` (each under a different lock of their own)
+/// never lose each other's entries.
+struct StoreLock(fs::File);
+
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn lock_store(base_dir: &Path) -> io::Result<StoreLock> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(base_dir.join(".rejected.lock"))?;
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(StoreLock(file)),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the rejected-runtime record is locked by another writer",
+                ))
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -88,9 +152,11 @@ pub fn is_rejected(base_dir: &Path, runtime_id: &str) -> bool {
 }
 
 /// Record `entry`, replacing any entry for the same runtime and keeping the
-/// `MAX_ENTRIES` most recent.
+/// `MAX_ENTRIES` most recent. Refuses, writing nothing, when the existing file
+/// cannot be read.
 pub fn add(base_dir: &Path, entry: RejectedEntry) -> io::Result<()> {
-    let mut entries = load(base_dir);
+    let _lock = lock_store(base_dir)?;
+    let mut entries = load_checked(base_dir)?;
     entries.retain(|e| e.runtime_id != entry.runtime_id);
     entries.push(entry);
     if entries.len() > MAX_ENTRIES {
@@ -102,7 +168,13 @@ pub fn add(base_dir: &Path, entry: RejectedEntry) -> io::Result<()> {
 
 /// Forget `runtime_id`; true when an entry was removed.
 pub fn remove(base_dir: &Path, runtime_id: &str) -> io::Result<bool> {
-    let mut entries = load(base_dir);
+    let _lock = match lock_store(base_dir) {
+        Ok(lock) => lock,
+        // No base directory means nothing was ever recorded.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut entries = load_checked(base_dir)?;
     let before = entries.len();
     entries.retain(|e| e.runtime_id != runtime_id);
     if entries.len() == before {
@@ -114,11 +186,14 @@ pub fn remove(base_dir: &Path, runtime_id: &str) -> io::Result<bool> {
 
 /// Reject the runtime `record` concerns when it ended in `rolled_back`,
 /// `rollback_failed` or `failed_no_rollback`. True when an entry was written.
+/// A failed bootloader commit is recorded as `rolled_back` with
+/// [`COMMIT_FAILED_NOTE`] and is not a rejection.
 pub fn reject_for_outcome(base_dir: &Path, record: &OutcomeRecord) -> bool {
     if !matches!(
         record.outcome,
         Outcome::RolledBack | Outcome::RollbackFailed | Outcome::FailedNoRollback
-    ) {
+    ) || record.note.as_deref() == Some(COMMIT_FAILED_NOTE)
+    {
         return false;
     }
     let Some(runtime_id) = record.runtime_id.as_deref() else {
@@ -176,6 +251,34 @@ pub fn refusal(runtime: &str, reason: &str) -> String {
     )
 }
 
+const TEMP_MARKER: &str = ".new";
+
+/// A temp-file suffix no other write shares: the process id plus a counter, so
+/// two writers never truncate each other's file even if the lock is skipped.
+fn temp_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{TEMP_MARKER}.{}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Remove temp files a crashed write left behind. Runs under the store lock,
+/// so none belongs to a live writer.
+fn sweep_stale_temporaries(path: &Path, file_name: &std::ffi::OsStr) {
+    let Some(dir) = path.parent() else { return };
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{}{TEMP_MARKER}", file_name.to_string_lossy());
+    for entry in read_dir.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Write so a reader never sees a partial file: temp file in the same
 /// directory, fsync, rename over the target, fsync the directory.
 fn save(base_dir: &Path, entries: Vec<RejectedEntry>) -> io::Result<()> {
@@ -190,7 +293,8 @@ fn save(base_dir: &Path, entries: Vec<RejectedEntry>) -> io::Result<()> {
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "record path has no file name"))?
         .to_os_string();
-    tmp_name.push(".new");
+    sweep_stale_temporaries(&path, &tmp_name);
+    tmp_name.push(temp_suffix());
     let tmp = path.with_file_name(tmp_name);
     let written = fs::File::create(&tmp).and_then(|mut f| {
         f.write_all(&json)?;
@@ -357,14 +461,109 @@ mod tests {
     fn rejected_store_save_leaves_no_temporary_file() {
         let dir = TempDir::new().unwrap();
         add(dir.path(), entry("rt-1", 5)).unwrap();
-        let names: Vec<_> = fs::read_dir(dir.path())
+        let mut names: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
+        names.sort();
         assert_eq!(
             names,
-            vec![std::ffi::OsString::from("rejected-runtimes.json")]
+            vec![
+                std::ffi::OsString::from(".rejected.lock"),
+                std::ffi::OsString::from("rejected-runtimes.json")
+            ]
         );
+    }
+
+    #[test]
+    fn rejected_store_temporary_names_are_unique_per_write() {
+        let a = temp_suffix();
+        let b = temp_suffix();
+        assert_ne!(a, b);
+        assert!(a.contains(&std::process::id().to_string()), "{a}");
+    }
+
+    #[test]
+    fn rejected_store_concurrent_adds_from_threads_all_persist() {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().to_path_buf();
+        let handles: Vec<_> = (0..8u64)
+            .map(|i| {
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    add(&base, entry(&format!("rt-{i}"), i)).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut ids: Vec<_> = load(&base).into_iter().map(|e| e.runtime_id).collect();
+        ids.sort();
+        let want: Vec<_> = (0..8).map(|i| format!("rt-{i}")).collect();
+        assert_eq!(ids, want);
+    }
+
+    #[test]
+    fn rejected_store_add_waits_for_a_held_lock_then_writes() {
+        let dir = TempDir::new().unwrap();
+        let held = lock_store(dir.path()).unwrap();
+        let base = dir.path().to_path_buf();
+        let writer = std::thread::spawn(move || add(&base, entry("rt-1", 5)));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(load(dir.path()).is_empty(), "wrote while the lock was held");
+        drop(held);
+        writer.join().unwrap().unwrap();
+        assert_eq!(load(dir.path()), vec![entry("rt-1", 5)]);
+    }
+
+    #[test]
+    fn rejected_store_add_over_an_unreadable_file_refuses_and_keeps_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        add(dir.path(), entry("rt-1", 5)).unwrap();
+        let path = rejected_path(dir.path());
+        let before = fs::read(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_ok() {
+            // Running as root: the permission bits do not stop the read.
+            return;
+        }
+
+        assert!(add(dir.path(), entry("rt-2", 6)).is_err());
+        assert!(remove(dir.path(), "rt-1").is_err());
+        assert!(load(dir.path()).is_empty(), "load still reads as empty");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn rejected_store_refusing_entry_exempts_the_active_runtime() {
+        let dir = TempDir::new().unwrap();
+        add(dir.path(), entry("rt-1", 5)).unwrap();
+        assert!(refusing_entry(dir.path(), "rt-1", Some("rt-1")).is_none());
+        assert_eq!(
+            refusing_entry(dir.path(), "rt-1", Some("rt-9")),
+            Some(entry("rt-1", 5))
+        );
+        assert!(refusing_entry(dir.path(), "rt-1", None).is_some());
+        assert!(refusing_entry(dir.path(), "rt-2", None).is_none());
+    }
+
+    #[test]
+    fn rejected_store_a_commit_failed_rollback_is_not_a_rejection() {
+        let dir = TempDir::new().unwrap();
+        let mut rec = record(Outcome::RolledBack, Some("rt-2"));
+        rec.note = Some(COMMIT_FAILED_NOTE.to_string());
+        assert!(!reject_for_outcome(dir.path(), &rec));
+        assert!(load(dir.path()).is_empty());
+        assert!(!rejected_path(dir.path()).exists());
+
+        let mut plain = record(Outcome::RolledBack, Some("rt-2"));
+        plain.note = Some("something else".to_string());
+        assert!(reject_for_outcome(dir.path(), &plain));
+        assert!(is_rejected(dir.path(), "rt-2"));
     }
 
     #[test]
