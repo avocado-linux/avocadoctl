@@ -980,6 +980,11 @@ pub(crate) fn pending_reboot_runtime(base_dir: &Path) -> Option<String> {
 /// apply would call inactive can be the running one, and a raw-offset target
 /// never passes the running-root refusal that saves the GPT boards.
 pub(crate) fn ensure_no_pending_update(base_dir: &Path) -> Result<(), OsUpdateError> {
+    // A runtime-kind trial marker is also in phase `trial`; name the runtime
+    // rather than claim the running OS is in its trial.
+    if let Some(reason) = crate::runtime_trial::refusal(base_dir) {
+        return Err(OsUpdateError::UpdateFailed(reason));
+    }
     match load_pending_update_from(&pending_update_path_in(base_dir)) {
         PendingLoad::Present(p) if p.phase == Phase::Trial => Err(OsUpdateError::UpdateFailed(
             "the running OS is in its health trial; wait for it to commit or roll back \
@@ -10264,6 +10269,81 @@ PRETTY_NAME="Avocado Linux 2024.1"
         let base = TempDir::new().unwrap();
         fs::write(base.path().join(PENDING_UPDATE_FILENAME), b"{ not json").unwrap();
         assert!(ensure_no_pending_update(base.path()).is_ok());
+    }
+
+    fn plant_runtime_trial_marker(base: &Path, runtime_id: &str) {
+        plant_marker_json(
+            base,
+            &pending_marker(
+                r#","phase":"trial","kind":"runtime""#,
+                &format!(r#","runtime_id":"{runtime_id}""#),
+            ),
+        );
+    }
+
+    #[test]
+    fn runtime_trial_os_both_apply_paths_are_refused_and_name_the_trial_runtime() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+
+        let base = tmp.path().join("base");
+        plant_runtime_trial_marker(&base, "rt-trial");
+        let marker = base.join(PENDING_UPDATE_FILENAME);
+        let before = fs::read(&marker).unwrap();
+        let want = "runtime rt-trial is in its health trial";
+
+        let staged = guard_err(apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            &base,
+            false,
+            None,
+            &ApplyOptions::default(),
+        ));
+        assert!(staged.contains(want), "{staged}");
+        assert!(!staged.contains("running OS"), "{staged}");
+        assert!(!base.join(OS_UPDATE_STAGING_DIR).exists());
+
+        let streamed = guard_err(apply_os_update_streaming_in(
+            &sys.host(),
+            PanicReader,
+            &base,
+            false,
+            None,
+            &expectation_of(&aos),
+            &ApplyOptions::default(),
+        ));
+        assert!(streamed.contains(want), "{streamed}");
+        assert!(!streamed.contains("running OS"), "{streamed}");
+
+        assert_eq!(fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn runtime_trial_os_an_os_apply_proceeds_once_the_marker_is_removed() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+
+        let base = tmp.path().join("base");
+        plant_runtime_trial_marker(&base, "rt-trial");
+        assert!(ensure_no_pending_update(&base).is_err());
+        clear_pending_update_at(&base.join(PENDING_UPDATE_FILENAME)).unwrap();
+
+        assert!(apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            &base,
+            false,
+            None,
+            &ApplyOptions::default()
+        )
+        .unwrap());
     }
 
     fn plant_marker_json(base: &Path, json: &str) {
