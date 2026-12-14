@@ -364,7 +364,44 @@ pub fn print_extension_status(extensions: &[vl_ext::ExtensionStatus], output: &O
 
 // ── Runtime output helpers ────────────────────────────────────────────────────
 
-pub fn print_runtimes(runtimes: &[vl_rt::Runtime], output: &OutputManager) {
+/// The ids in the rejected-runtime store under `base_dir`. A missing or
+/// unreadable store is empty, so the listing never fails on it.
+pub fn rejected_runtime_ids(base_dir: &std::path::Path) -> Vec<String> {
+    crate::rejected::load(base_dir)
+        .into_iter()
+        .map(|e| e.runtime_id)
+        .collect()
+}
+
+/// The `runtime list` rows; a runtime whose id is in `rejected` carries a
+/// `rejected` marker in the status column.
+fn runtime_rows(runtimes: &[vl_rt::Runtime], rejected: &[String]) -> Vec<String> {
+    runtimes
+        .iter()
+        .map(|rt| {
+            let short_id = &rt.id[..rt.id.len().min(8)];
+            let runtime_label = format!("{} {} ({short_id})", rt.runtime.name, rt.runtime.version);
+            let active_str = match (rt.active, rt.pendingReboot == Some(true)) {
+                (true, true) => "* active, reboot pending",
+                (true, false) => "* active",
+                (false, true) => "reboot pending",
+                (false, false) => "",
+            };
+            let status = match (active_str.is_empty(), rejected.contains(&rt.id)) {
+                (_, false) => active_str.to_string(),
+                (true, true) => "rejected".to_string(),
+                (false, true) => format!("{active_str}, rejected"),
+            };
+            format!("{:<32} {:<12} {}", runtime_label, status, rt.builtAt)
+        })
+        .collect()
+}
+
+pub fn print_runtimes(
+    runtimes: &[vl_rt::Runtime],
+    base_dir: &std::path::Path,
+    output: &OutputManager,
+) {
     if output.is_json() {
         match serde_json::to_string(runtimes) {
             Ok(json) => println!("{json}"),
@@ -384,17 +421,8 @@ pub fn print_runtimes(runtimes: &[vl_rt::Runtime], output: &OutputManager) {
     println!("{:<32} {:<12} Built At", "Runtime", "Active",);
     println!("{}", "=".repeat(32 + 1 + 12 + 1 + 20));
 
-    for rt in runtimes {
-        let short_id = &rt.id[..rt.id.len().min(8)];
-        let runtime_label = format!("{} {} ({short_id})", rt.runtime.name, rt.runtime.version);
-        let active_str = match (rt.active, rt.pendingReboot == Some(true)) {
-            (true, true) => "* active, reboot pending",
-            (true, false) => "* active",
-            (false, true) => "reboot pending",
-            (false, false) => "",
-        };
-
-        println!("{:<32} {:<12} {}", runtime_label, active_str, rt.builtAt,);
+    for row in runtime_rows(runtimes, &rejected_runtime_ids(base_dir)) {
+        println!("{row}");
     }
 
     println!();
@@ -757,5 +785,81 @@ mod log_route_tests {
     fn empty_message_is_dropped() {
         assert_eq!(route_log("", true), LogRoute::Drop);
         assert_eq!(route_log("", false), LogRoute::Drop);
+    }
+}
+
+#[cfg(test)]
+mod list_rejected_tests {
+    use super::*;
+
+    fn rt(id: &str, active: bool, pending: bool) -> vl_rt::Runtime {
+        vl_rt::Runtime {
+            id: id.to_string(),
+            manifestVersion: 1,
+            builtAt: "2026-01-01T00:00:00Z".to_string(),
+            runtime: vl_rt::RuntimeInfo {
+                name: "avocado".to_string(),
+                version: "2.0.0".to_string(),
+            },
+            extensions: vec![],
+            active,
+            osBuildId: None,
+            initramfsBuildId: None,
+            pendingReboot: Some(pending),
+        }
+    }
+
+    fn rejected(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn list_rejected_marks_only_the_rejected_runtime() {
+        let list = vec![
+            rt("r1r1r1r1r1", false, false),
+            rt("r2r2r2r2r2", false, false),
+            rt("r3r3r3r3r3", false, false),
+        ];
+        let rows = runtime_rows(&list, &rejected(&["r2r2r2r2r2"]));
+        assert!(!rows[0].contains("rejected"), "{}", rows[0]);
+        assert!(rows[1].contains("rejected"), "{}", rows[1]);
+        assert!(!rows[2].contains("rejected"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn list_rejected_empty_store_marks_nothing() {
+        let list = vec![
+            rt("r1r1r1r1r1", true, false),
+            rt("r2r2r2r2r2", false, false),
+        ];
+        let rows = runtime_rows(&list, &[]);
+        assert!(rows.iter().all(|r| !r.contains("rejected")), "{rows:?}");
+    }
+
+    #[test]
+    fn list_rejected_keeps_the_active_marker_on_a_rejected_active_runtime() {
+        let list = vec![rt("r1r1r1r1r1", true, false)];
+        let rows = runtime_rows(&list, &rejected(&["r1r1r1r1r1"]));
+        assert!(rows[0].contains("* active"), "{}", rows[0]);
+        assert!(rows[0].contains("rejected"), "{}", rows[0]);
+    }
+
+    #[test]
+    fn list_rejected_unreadable_store_marks_nothing_and_does_not_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rejected-runtimes.json"), b"{not json").unwrap();
+        let ids = rejected_runtime_ids(dir.path());
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn list_rejected_ids_come_from_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::rejected::add(
+            dir.path(),
+            crate::rejected::RejectedEntry::new("r2r2r2r2r2", "failed", None),
+        )
+        .unwrap();
+        assert_eq!(rejected_runtime_ids(dir.path()), rejected(&["r2r2r2r2r2"]));
     }
 }
