@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FORMAT_VERSION: u32 = 1;
+/// Version of a record carrying `runtime_id`, `previous_runtime_id` or `kind`.
+const RUNTIME_FORMAT_VERSION: u32 = 2;
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +24,15 @@ pub enum Outcome {
     RollbackFailed,
     Interrupted,
     FailedNoRollback,
+    Rejected,
+}
+
+/// Which kind of update a record describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateKind {
+    Os,
+    Runtime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +55,12 @@ pub struct OutcomeRecord {
     /// The `update_id` of the marker this outcome was recorded for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<UpdateKind>,
 }
 
 impl OutcomeRecord {
@@ -69,7 +86,26 @@ impl OutcomeRecord {
             recorded_at_unix,
             boot_id,
             update_id: None,
+            runtime_id: None,
+            previous_runtime_id: None,
+            kind: None,
         }
+    }
+
+    /// Mark the record as describing an `kind` update that moved the runtime
+    /// from `previous_runtime_id` to `runtime_id`. Raises `format_version` so a
+    /// reader can tell the record carries these fields.
+    pub fn with_runtime(
+        mut self,
+        kind: UpdateKind,
+        runtime_id: Option<String>,
+        previous_runtime_id: Option<String>,
+    ) -> Self {
+        self.format_version = RUNTIME_FORMAT_VERSION;
+        self.kind = Some(kind);
+        self.runtime_id = runtime_id;
+        self.previous_runtime_id = previous_runtime_id;
+        self
     }
 }
 
@@ -109,6 +145,8 @@ pub fn current_boot_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+// The record is read once per command; boxing it would touch every match site.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Loaded {
     /// No file, or an empty one: no update outcome has been recorded.
@@ -194,6 +232,9 @@ mod tests {
             recorded_at_unix: 1_700_000_000,
             boot_id: Some("boot-1".to_string()),
             update_id: None,
+            runtime_id: None,
+            previous_runtime_id: None,
+            kind: None,
         }
     }
 
@@ -328,5 +369,66 @@ mod tests {
         assert_eq!(r.reason, None);
         let now = OutcomeRecord::new(Outcome::Verified);
         assert!(now.recorded_at_unix > 1_700_000_000);
+    }
+
+    #[test]
+    fn outcome_record_rejected_serializes_as_rejected() {
+        assert_eq!(
+            serde_json::to_string(&Outcome::Rejected).unwrap(),
+            "\"rejected\""
+        );
+    }
+
+    #[test]
+    fn outcome_record_update_kind_serializes_snake_case() {
+        assert_eq!(serde_json::to_string(&UpdateKind::Os).unwrap(), "\"os\"");
+        assert_eq!(
+            serde_json::to_string(&UpdateKind::Runtime).unwrap(),
+            "\"runtime\""
+        );
+    }
+
+    #[test]
+    fn outcome_record_runtime_fields_round_trip() {
+        let dir = TempDir::new().unwrap();
+        let path = outcome_path(dir.path());
+        let record = OutcomeRecord::new_at(Outcome::Verified, 5, None).with_runtime(
+            UpdateKind::Runtime,
+            Some("rt-2".to_string()),
+            Some("rt-1".to_string()),
+        );
+        assert_eq!(record.format_version, 2);
+        save(&path, &record).unwrap();
+        match load(&path) {
+            Loaded::Present(r) => {
+                assert_eq!(r, record);
+                assert_eq!(r.kind, Some(UpdateKind::Runtime));
+                assert_eq!(r.runtime_id.as_deref(), Some("rt-2"));
+                assert_eq!(r.previous_runtime_id.as_deref(), Some("rt-1"));
+            }
+            other => panic!("expected Present, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn outcome_record_earlier_release_record_parses_with_runtime_fields_absent() {
+        let json = r#"{"format_version":1,"outcome":"verified","reason":null,"note":null,
+            "os_build_id":"b","previous_slot":"a","new_slot":"b","recorded_at_unix":9,
+            "boot_id":null}"#;
+        let r: OutcomeRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(r.format_version, 1);
+        assert_eq!(r.runtime_id, None);
+        assert_eq!(r.previous_runtime_id, None);
+        assert_eq!(r.kind, None);
+    }
+
+    #[test]
+    fn outcome_record_without_runtime_fields_serializes_no_new_keys() {
+        let r = OutcomeRecord::new_at(Outcome::Verified, 1, None);
+        assert_eq!(r.format_version, 1);
+        let value = serde_json::to_value(&r).unwrap();
+        for key in ["runtime_id", "previous_runtime_id", "kind"] {
+            assert!(value.get(key).is_none(), "unexpected key {key}");
+        }
     }
 }
