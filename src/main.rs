@@ -13,6 +13,7 @@ pub mod outcome;
 mod output;
 pub mod overrides;
 mod reboot;
+pub mod rejected;
 pub mod service;
 pub mod staging;
 pub mod trusted_versions;
