@@ -16,6 +16,7 @@ pub enum ErrorKind {
     RebootPending(Option<RebootPending_Args>),
     RemoveActiveRuntime(Option<RemoveActiveRuntime_Args>),
     RuntimeNotFound(Option<RuntimeNotFound_Args>),
+    RuntimeRejected(Option<RuntimeRejected_Args>),
     StagingFailed(Option<StagingFailed_Args>),
     UpdateFailed(Option<UpdateFailed_Args>),
 }
@@ -38,6 +39,9 @@ impl ::std::fmt::Display for ErrorKind {
             }
             ErrorKind::RuntimeNotFound(v) => {
                 write!(f, "org.avocado.Runtimes.RuntimeNotFound: {:#?}", v)
+            }
+            ErrorKind::RuntimeRejected(v) => {
+                write!(f, "org.avocado.Runtimes.RuntimeRejected: {:#?}", v)
             }
             ErrorKind::StagingFailed(v) => {
                 write!(f, "org.avocado.Runtimes.StagingFailed: {:#?}", v)
@@ -196,6 +200,20 @@ impl From<&varlink::Reply> for ErrorKind {
                     _ => ErrorKind::RuntimeNotFound(None),
                 }
             }
+            varlink::Reply { error: Some(t), .. }
+                if t == "org.avocado.Runtimes.RuntimeRejected" =>
+            {
+                match e {
+                    varlink::Reply {
+                        parameters: Some(p),
+                        ..
+                    } => match serde_json::from_value(p.clone()) {
+                        Ok(v) => ErrorKind::RuntimeRejected(v),
+                        Err(_) => ErrorKind::RuntimeRejected(None),
+                    },
+                    _ => ErrorKind::RuntimeRejected(None),
+                }
+            }
             varlink::Reply { error: Some(t), .. } if t == "org.avocado.Runtimes.StagingFailed" => {
                 match e {
                     varlink::Reply {
@@ -269,6 +287,22 @@ pub trait VarlinkCallError: varlink::CallTrait {
             Some(
                 serde_json::to_value(RuntimeNotFound_Args { r#id })
                     .map_err(varlink::map_context!())?,
+            ),
+        ))
+    }
+    fn reply_runtime_rejected(
+        &mut self,
+        r#runtime: String,
+        r#reason: String,
+    ) -> varlink::Result<()> {
+        self.reply_struct(varlink::Reply::error(
+            "org.avocado.Runtimes.RuntimeRejected",
+            Some(
+                serde_json::to_value(RuntimeRejected_Args {
+                    r#runtime,
+                    r#reason,
+                })
+                .map_err(varlink::map_context!())?,
             ),
         ))
     }
@@ -346,6 +380,11 @@ pub struct RemoveActiveRuntime_Args {}
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct RuntimeNotFound_Args {
     pub r#id: String,
+}
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub struct RuntimeRejected_Args {
+    pub r#runtime: String,
+    pub r#reason: String,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct StagingFailed_Args {
@@ -830,7 +869,7 @@ pub fn new(inner: Box<dyn VarlinkInterface + Send + Sync>) -> VarlinkInterfacePr
 }
 impl varlink::Interface for VarlinkInterfaceProxy {
     fn get_description(&self) -> &'static str {
-        "# Runtime lifecycle management for Avocado Linux\ninterface org.avocado.Runtimes\n\ntype RuntimeInfo (\n    name: string,\n    version: string\n)\n\ntype ManifestExtension (\n    name: string,\n    version: string,\n    imageId: ?string,\n    imageType: ?string,\n    sha256: ?string\n)\n\ntype Runtime (\n    id: string,\n    manifestVersion: int,\n    builtAt: string,\n    runtime: RuntimeInfo,\n    extensions: []ManifestExtension,\n    active: bool,\n    osBuildId: ?string,\n    initramfsBuildId: ?string,\n    pendingReboot: ?bool\n)\n\n# List all available runtimes\nmethod List() -> (runtimes: []Runtime)\n\n# Add a runtime from a TUF repository URL (authToken: optional bearer token for protected endpoints)\n# Supports streaming: client may set more=true to receive per-message progress\nmethod AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string,\n    # true reboots after the update, false never does, absent follows the reboot setting\n    reboot: ?bool) -> (message: string, done: bool, runtime: ?Runtime,\n    # true when the update needs a reboot to take effect, whichever the reboot setting is\n    rebootRequired: ?bool)\n\n# Add a runtime from a local manifest file\n# Supports streaming: client may set more=true to receive per-message progress\nmethod AddFromManifest(manifestPath: string) -> (message: string, done: bool, runtime: ?Runtime)\n\n# Remove a staged runtime by ID (or prefix)\nmethod Remove(id: string) -> ()\n\n# Activate a staged runtime by ID (or prefix)\n# Supports streaming: client may set more=true to receive per-message progress\nmethod Activate(id: string,\n    # true reboots after the update, false never does, absent follows the reboot setting\n    reboot: ?bool) -> (message: string, done: bool, runtime: ?Runtime,\n    # true when the update needs a reboot to take effect, whichever the reboot setting is\n    rebootRequired: ?bool)\n\n# Inspect a runtime's details (omit id to inspect the active runtime)\nmethod Inspect(id: ?string) -> (runtime: Runtime)\n\ntype MetadataEntry (\n    key: string,\n    value: string\n)\n\n# Set a metadata key-value pair on a runtime\nmethod MetadataSet(id: string, key: string, value: string) -> ()\n\n# Get a metadata value by key\nmethod MetadataGet(id: string, key: string) -> (value: string)\n\n# List all metadata for a runtime\nmethod MetadataList(id: string) -> (entries: []MetadataEntry)\n\n# Delete a metadata key\nmethod MetadataDelete(id: string, key: string) -> ()\n\ntype GcResult (\n    removedRuntimes: []string,\n    removedImages: []string\n)\n\n# Run garbage collection to remove old runtimes and unreferenced images\nmethod GarbageCollect() -> (result: GcResult)\n\nerror RuntimeNotFound (id: string)\nerror AmbiguousRuntimeId (id: string, candidates: []string)\nerror RemoveActiveRuntime ()\nerror StagingFailed (reason: string)\nerror UpdateFailed (reason: string)\nerror MetadataKeyNotFound (id: string, key: string)\nerror RebootPending (runtime: string)\n"
+        "# Runtime lifecycle management for Avocado Linux\ninterface org.avocado.Runtimes\n\ntype RuntimeInfo (\n    name: string,\n    version: string\n)\n\ntype ManifestExtension (\n    name: string,\n    version: string,\n    imageId: ?string,\n    imageType: ?string,\n    sha256: ?string\n)\n\ntype Runtime (\n    id: string,\n    manifestVersion: int,\n    builtAt: string,\n    runtime: RuntimeInfo,\n    extensions: []ManifestExtension,\n    active: bool,\n    osBuildId: ?string,\n    initramfsBuildId: ?string,\n    pendingReboot: ?bool\n)\n\n# List all available runtimes\nmethod List() -> (runtimes: []Runtime)\n\n# Add a runtime from a TUF repository URL (authToken: optional bearer token for protected endpoints)\n# Supports streaming: client may set more=true to receive per-message progress\nmethod AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string,\n    # true reboots after the update, false never does, absent follows the reboot setting\n    reboot: ?bool) -> (message: string, done: bool, runtime: ?Runtime,\n    # true when the update needs a reboot to take effect, whichever the reboot setting is\n    rebootRequired: ?bool)\n\n# Add a runtime from a local manifest file\n# Supports streaming: client may set more=true to receive per-message progress\nmethod AddFromManifest(manifestPath: string) -> (message: string, done: bool, runtime: ?Runtime)\n\n# Remove a staged runtime by ID (or prefix)\nmethod Remove(id: string) -> ()\n\n# Activate a staged runtime by ID (or prefix)\n# Supports streaming: client may set more=true to receive per-message progress\nmethod Activate(id: string,\n    # true reboots after the update, false never does, absent follows the reboot setting\n    reboot: ?bool) -> (message: string, done: bool, runtime: ?Runtime,\n    # true when the update needs a reboot to take effect, whichever the reboot setting is\n    rebootRequired: ?bool)\n\n# Inspect a runtime's details (omit id to inspect the active runtime)\nmethod Inspect(id: ?string) -> (runtime: Runtime)\n\ntype MetadataEntry (\n    key: string,\n    value: string\n)\n\n# Set a metadata key-value pair on a runtime\nmethod MetadataSet(id: string, key: string, value: string) -> ()\n\n# Get a metadata value by key\nmethod MetadataGet(id: string, key: string) -> (value: string)\n\n# List all metadata for a runtime\nmethod MetadataList(id: string) -> (entries: []MetadataEntry)\n\n# Delete a metadata key\nmethod MetadataDelete(id: string, key: string) -> ()\n\ntype GcResult (\n    removedRuntimes: []string,\n    removedImages: []string\n)\n\n# Run garbage collection to remove old runtimes and unreferenced images\nmethod GarbageCollect() -> (result: GcResult)\n\nerror RuntimeNotFound (id: string)\nerror AmbiguousRuntimeId (id: string, candidates: []string)\nerror RemoveActiveRuntime ()\nerror StagingFailed (reason: string)\nerror UpdateFailed (reason: string)\nerror MetadataKeyNotFound (id: string, key: string)\nerror RebootPending (runtime: string)\nerror RuntimeRejected (runtime: string, reason: string)\n"
     }
     fn get_name(&self) -> &'static str {
         "org.avocado.Runtimes"
