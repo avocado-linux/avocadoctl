@@ -23,6 +23,17 @@ pub struct TrustedVersions {
     /// different root (a rotation) starts a new baseline.
     #[serde(default)]
     pub root_sha256: Option<String>,
+    /// During rotation the store is written before root.json. Either root
+    /// can survive a restart. The next accepted update clears this binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_root_sha256: Option<String>,
+}
+
+impl TrustedVersions {
+    pub fn binds_to(&self, hash: &str) -> bool {
+        self.root_sha256.as_deref() == Some(hash)
+            || self.previous_root_sha256.as_deref() == Some(hash)
+    }
 }
 
 #[derive(Debug)]
@@ -64,6 +75,24 @@ pub fn save(path: &Path, v: &TrustedVersions) -> io::Result<()> {
 /// file, never a partial one: write a sibling, sync it, rename it over `path`,
 /// then sync the directory.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file(path, bytes, None)?;
+    sync_parent(path)
+}
+
+pub fn sync_parent(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Return success exactly when rename commits. The caller syncs the parent
+/// separately so a sync failure cannot be mistaken for a failed rename.
+pub fn replace_file(
+    path: &Path,
+    bytes: &[u8],
+    mtime: Option<std::time::SystemTime>,
+) -> io::Result<()> {
     let mut tmp_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
@@ -72,6 +101,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_file_name(tmp_name);
     let written = fs::File::create(&tmp).and_then(|mut f| {
         f.write_all(bytes)?;
+        if let Some(time) = mtime {
+            f.set_modified(time)?;
+        }
         f.sync_all()
     });
     if let Err(e) = written {
@@ -81,9 +113,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
-    }
-    if let Some(dir) = path.parent() {
-        fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -100,6 +129,7 @@ mod tests {
             snapshot: Some(5),
             targets: Some(3),
             last_update_unix: Some(1_700_000_000),
+            previous_root_sha256: None,
             root_sha256: Some("ab".repeat(32)),
         }
     }

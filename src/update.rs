@@ -181,7 +181,12 @@ pub fn perform_update(
     // A store from another root is no baseline, so a rotated root's versions
     // replace it rather than being held up by the old root's higher numbers.
     let prior = match crate::trusted_versions::load(&store) {
-        crate::trusted_versions::Loaded::Present(v) if v.root_sha256 == accepted.root_sha256 => {
+        crate::trusted_versions::Loaded::Present(v)
+            if accepted
+                .root_sha256
+                .as_deref()
+                .is_some_and(|hash| v.binds_to(hash)) =>
+        {
             Some(v)
         }
         _ => None,
@@ -195,6 +200,7 @@ pub fn perform_update(
         snapshot: highest(accepted.snapshot, |t| t.snapshot),
         targets: highest(accepted.targets, |t| t.targets),
         last_update_unix: Some((policy.now)()),
+        previous_root_sha256: None,
         root_sha256: accepted.root_sha256.clone(),
     };
     if let Err(e) = crate::trusted_versions::save(&store, &record) {
@@ -362,9 +368,7 @@ fn run_update(
     // from another root is no baseline. The root walk above moved the store
     // along with any rotation that kept the timestamp and snapshot keys. The
     // expiry clock guard above still reads it.
-    let baseline = stored
-        .as_ref()
-        .filter(|v| v.root_sha256.as_deref() == Some(root_sha256.as_str()));
+    let baseline = stored.as_ref().filter(|v| v.binds_to(&root_sha256));
     if stored.is_some() && baseline.is_none() {
         println!("  Trust anchor changed since the last update; metadata versions not compared");
     }
@@ -382,6 +386,7 @@ fn run_update(
         snapshot: Some(snapshot.signed.version.get()),
         targets: Some(targets.signed.version.get()),
         last_update_unix: None,
+        previous_root_sha256: None,
         root_sha256: Some(root_sha256),
     };
 
@@ -1621,10 +1626,9 @@ fn next_root(
         )));
     }
     rebind_store(base_dir, trusted, &next, stored)?;
-    if let Err(e) = store_root(root_path, &next.raw) {
-        // The walk stays on `trusted`, so the store must bind to it again, or
-        // this pass would find it bound to a root it does not hold and drop
-        // the rollback floor. The online roles are the same both ways.
+    if let Err(e) = store_root(root_path, &trusted.raw, &next.raw) {
+        // Restore the primary binding for older readers. If this fails,
+        // the previous hash still protects this pass and the next one.
         if let Err(undo) = rebind_store(base_dir, &next, trusted, stored) {
             policy_warn(&format!("WARNING: {undo}"));
         }
@@ -1645,7 +1649,7 @@ fn rebind_store(
     stored: &mut Option<crate::trusted_versions::TrustedVersions>,
 ) -> Result<(), UpdateError> {
     let from_sha = sha256_hex(from.raw.as_bytes());
-    let Some(store) = stored.as_mut().filter(|v| v.root_sha256 == Some(from_sha)) else {
+    let Some(store) = stored.as_mut().filter(|v| v.binds_to(&from_sha)) else {
         return Ok(());
     };
     let online = [
@@ -1659,6 +1663,7 @@ fn rebind_store(
         return Ok(());
     }
     let moved = crate::trusted_versions::TrustedVersions {
+        previous_root_sha256: Some(from_sha),
         root_sha256: Some(sha256_hex(to.raw.as_bytes())),
         ..store.clone()
     };
@@ -1676,17 +1681,20 @@ fn rebind_store(
 /// File beside `root.json` that holds the trusted root's exact signed bytes
 /// when `root.json` itself had keys stripped (see [`store_root`]).
 const SIGNED_ROOT_FILE: &str = "root.signed.json";
+const PREVIOUS_SIGNED_ROOT: &str = "root.signed.previous.json";
 
 /// Read the trusted root from `root_path` (`metadata/root.json`), as the exact
 /// bytes it was signed as.
 ///
-/// When `root.signed.json` sits beside it and is the root that `root.json` was
-/// stripped from, that copy is the trusted root. Otherwise `root.json` is: a
-/// signed copy that does not match it is left over from an interrupted write
-/// or from a root provisioned since, and is ignored.
+/// Try the current signed copy, then the backup from an interrupted
+/// rotation. Only use a copy that strips to the active `root.json`, since
+/// provisioning can replace that file independently.
 pub(crate) fn read_trusted_root(root_path: &Path) -> std::io::Result<String> {
     let root = fs::read_to_string(root_path)?;
-    if let Ok(signed) = fs::read_to_string(root_path.with_file_name(SIGNED_ROOT_FILE)) {
+    for name in [SIGNED_ROOT_FILE, PREVIOUS_SIGNED_ROOT] {
+        let Ok(signed) = fs::read_to_string(root_path.with_file_name(name)) else {
+            continue;
+        };
         if crate::tuf_keys::strip_unusable_keys(&signed)
             .is_some_and(|stripped| same_json(&stripped, &root))
         {
@@ -1720,28 +1728,48 @@ fn same_json(a: &str, b: &str) -> bool {
 /// The old `root.json`'s mtime is kept: the expiry clock guard reads it as a
 /// time this device has already seen, and stamping it with a clock that may
 /// be wrong would switch the guard off until real time caught up.
-fn store_root(root_path: &Path, raw: &str) -> std::io::Result<()> {
-    let mtime = fs::metadata(root_path).and_then(|m| m.modified()).ok();
+fn store_root(root_path: &Path, previous: &str, raw: &str) -> std::io::Result<()> {
+    use crate::trusted_versions::{replace_file, sync_parent, write_atomic};
+
+    let mtime = fs::metadata(root_path)?.modified()?;
     let signed_path = root_path.with_file_name(SIGNED_ROOT_FILE);
-    match crate::tuf_keys::strip_unusable_keys(raw) {
-        Some(stripped) => {
-            crate::trusted_versions::write_atomic(&signed_path, raw.as_bytes())?;
-            crate::trusted_versions::write_atomic(root_path, stripped.as_bytes())?;
+    let backup = root_path.with_file_name(PREVIOUS_SIGNED_ROOT);
+    let stripped = crate::tuf_keys::strip_unusable_keys(raw);
+    if stripped.is_some() {
+        // Replacing the sidecar must leave the old signed bytes recoverable
+        // until root.json is durable. Always back up the matched bytes, even
+        // on a retry where the primary sidecar may already be stale.
+        if crate::tuf_keys::strip_unusable_keys(previous).is_some() {
+            write_atomic(&backup, previous.as_bytes())?;
         }
-        None => {
-            crate::trusted_versions::write_atomic(root_path, raw.as_bytes())?;
-            match fs::remove_file(&signed_path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-                _ => {}
+        write_atomic(&signed_path, raw.as_bytes())?;
+    }
+    replace_file(
+        root_path,
+        stripped.as_deref().unwrap_or(raw).as_bytes(),
+        Some(mtime),
+    )?;
+
+    // The new root is visible. Never undo the store binding after this point.
+    // If durability is uncertain, retain both copies for restart recovery.
+    if let Err(e) = sync_parent(root_path) {
+        policy_warn(&format!("WARNING: could not sync root directory: {e}"));
+        return Ok(());
+    }
+    let cleanup = |path: &Path| {
+        if let Err(e) = fs::remove_file(path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                policy_warn(&format!(
+                    "WARNING: could not remove {}: {e}",
+                    path.display()
+                ));
             }
         }
+    };
+    if stripped.is_none() {
+        cleanup(&signed_path);
     }
-    if let Some(mtime) = mtime {
-        File::options()
-            .write(true)
-            .open(root_path)?
-            .set_modified(mtime)?;
-    }
+    cleanup(&backup);
     Ok(())
 }
 
@@ -4195,6 +4223,7 @@ mod tests {
             snapshot: Some(snapshot),
             targets: Some(targets),
             last_update_unix: Some(1),
+            previous_root_sha256: None,
             root_sha256: Some(sha256_hex(
                 &fs::read(base.join("metadata").join("root.json")).unwrap(),
             )),
@@ -5419,6 +5448,7 @@ mod tests {
                 snapshot: Some(1),
                 targets: Some(1),
                 last_update_unix: None,
+                previous_root_sha256: None,
                 root_sha256: Some(sha256_hex(make_test_root_json().0.as_bytes())),
             },
         )
@@ -5452,6 +5482,7 @@ mod tests {
                 snapshot: Some(1),
                 targets: Some(1),
                 last_update_unix: None,
+                previous_root_sha256: None,
                 root_sha256: Some(sha256_hex(make_test_root_json().0.as_bytes())),
             },
         )
@@ -5509,6 +5540,77 @@ mod tests {
             err.to_string().contains("older than the trusted version 5"),
             "{err}"
         );
+    }
+
+    fn assert_replay_refused(tmp: &tempfile::TempDir) {
+        let err = policy_update(
+            &TestRepo::new(),
+            tmp.path(),
+            &policy_with(VersionMode::Enforce),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("older than the trusted version 5"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cleanup_failure_after_root_rename_keeps_the_rollback_floor() {
+        let tmp = harness_base();
+        store_under_harness_root(&tmp, 5);
+        let path = tmp.path().join("metadata/root.json");
+        fs::create_dir(path.with_file_name(SIGNED_ROOT_FILE)).unwrap();
+        let k = test_keypair();
+        let v2 = rotated_root(2, &[&k], 1, &k, FUTURE, &[&k]);
+        let mut files = TestRepo::new().files();
+        files.insert("metadata/2.root.json".into(), v2.clone().into_bytes());
+        let (url, _seen) = serve_repo(files);
+        let mut stored = load_trusted_store(tmp.path());
+        let trusted = TrustedRoot::parse("root", local_root(&tmp)).unwrap();
+        let result = next_root(&url, None, tmp.path(), &path, &trusted, &mut stored);
+        assert_eq!(local_root(&tmp), v2);
+        assert_replay_refused(&tmp);
+        assert_eq!(result.unwrap().unwrap().raw, v2);
+    }
+
+    #[test]
+    fn failed_second_stripped_root_keeps_the_signed_root_and_rollback_floor() {
+        let v2 = root_with_new_keytype(2);
+        let (result, tmp) = update_with_roots(None, &[(2, &v2)], &UpdatePolicy::default());
+        result.unwrap();
+        let mut store = stored_versions(&tmp);
+        store.timestamp = Some(5);
+        crate::trusted_versions::save(&crate::trusted_versions::store_path(tmp.path()), &store)
+            .unwrap();
+        let path = tmp.path().join("metadata/root.json");
+        fs::create_dir(path.with_file_name("root.json.new")).unwrap();
+        let mut files = TestRepo::new().files();
+        files.insert(
+            "metadata/3.root.json".into(),
+            root_with_new_keytype(3).into_bytes(),
+        );
+        let (url, _seen) = serve_repo(files);
+        let trusted = TrustedRoot::parse("root", v2.clone()).unwrap();
+        assert!(next_root(&url, None, tmp.path(), &path, &trusted, &mut Some(store)).is_err());
+        assert_replay_refused(&tmp);
+        assert_eq!(read_trusted_root(&path).unwrap(), v2);
+    }
+
+    #[test]
+    fn interruption_after_store_rebind_keeps_the_rollback_floor() {
+        let tmp = harness_base();
+        store_under_harness_root(&tmp, 5);
+        let trusted = TrustedRoot::parse("root", local_root(&tmp)).unwrap();
+        let next = TrustedRoot::parse("next", root_with_new_keytype(2)).unwrap();
+        rebind_store(
+            tmp.path(),
+            &trusted,
+            &next,
+            &mut load_trusted_store(tmp.path()),
+        )
+        .unwrap();
+        assert_replay_refused(&tmp);
     }
 
     #[test]
