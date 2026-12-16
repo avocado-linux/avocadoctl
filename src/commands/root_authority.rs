@@ -17,7 +17,7 @@ pub fn handle_command(config: &Config, output: &OutputManager) {
         .join(METADATA_DIR_NAME)
         .join(ROOT_JSON_FILENAME);
 
-    let content = match std::fs::read_to_string(&root_path) {
+    let content = match crate::update::read_trusted_root(&root_path) {
         Ok(c) => c,
         Err(_) => {
             output.info(
@@ -29,7 +29,7 @@ pub fn handle_command(config: &Config, output: &OutputManager) {
     };
 
     let signed_root: tough::schema::Signed<tough::schema::Root> =
-        match serde_json::from_str(&content) {
+        match crate::tuf_keys::parse_signed(&content).map(|(signed, _)| signed) {
             Ok(r) => r,
             Err(e) => {
                 output.error(
@@ -56,17 +56,8 @@ pub fn handle_command(config: &Config, output: &OutputManager) {
     println!();
     println!("      {:<18} {:<12} ROLES", "KEY ID", "TYPE");
 
-    for (key_id_decoded, key) in &root.keys {
-        let key_id_hex = hex_encode(key_id_decoded.as_ref());
-        let short_id = &key_id_hex[..std::cmp::min(16, key_id_hex.len())];
-
-        let key_type = match key {
-            tough::schema::key::Key::Ed25519 { .. } => "ed25519",
-            tough::schema::key::Key::Rsa { .. } => "rsa",
-            tough::schema::key::Key::Ecdsa { .. } | tough::schema::key::Key::EcdsaOld { .. } => {
-                "ecdsa"
-            }
-        };
+    for (key_id_hex, key_type) in crate::tuf_keys::listed_keytypes(&content) {
+        let short_id: String = key_id_hex.chars().take(16).collect();
 
         let mut roles_for_key = Vec::new();
         for (role_type, role_keys) in &root.roles {
@@ -94,8 +85,8 @@ pub fn handle_command(config: &Config, output: &OutputManager) {
 
     if output.is_verbose() {
         println!("    Full key IDs:");
-        for key_id_decoded in root.keys.keys() {
-            println!("      {}", hex_encode(key_id_decoded.as_ref()));
+        for (key_id_hex, _) in crate::tuf_keys::listed_keytypes(&content) {
+            println!("      {key_id_hex}");
         }
         println!();
         println!("    Metadata path: {}", root_path.display());
@@ -125,7 +116,9 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 fn parse_root_json(content: &str) -> Result<tough::schema::Signed<tough::schema::Root>, String> {
-    serde_json::from_str(content).map_err(|e| format!("Failed to parse root.json: {e}"))
+    crate::tuf_keys::parse_signed(content)
+        .map(|(signed, _)| signed)
+        .map_err(|e| format!("Failed to parse root.json: {e}"))
 }
 
 #[cfg(test)]
