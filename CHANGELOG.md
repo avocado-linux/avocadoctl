@@ -10,8 +10,27 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-22
+
 ### Added
 
+- **TUF root rotation on the device.** Before `timestamp.json`, every update
+  now fetches `metadata/<N+1>.root.json` until none is left (403, 404 and 410
+  mean none). Each new root must be exactly version N+1 and carry a threshold
+  of root-role signatures from the previous root and from itself; it is stored
+  atomically, and expiry is checked on the root the walk ends on. A next root
+  that cannot be fetched or does not verify stops the walk with a warning and
+  the update continues under the newest verified root, so a device whose
+  provisioned root does not start the repository's chain keeps updating. When
+  a rotation keeps the timestamp and snapshot keys, the trusted-version floor
+  moves with the root, including across a pass that fails or is interrupted
+  after the rotation. Root bodies are capped at 1 MiB (#65).
+- **The system CA store is trusted for update fetches.** Every update fetch
+  (TUF metadata and targets) trusts the bundled Mozilla roots plus the system
+  store (honours `SSL_CERT_FILE` and `SSL_CERT_DIR`), so a Connect served with
+  a private CA works once the CA is in the image's trust store. A missing or
+  broken system store only warns; devices on public-CA endpoints are
+  unaffected (#51).
 - **OS update health gate and outcome record.** A bundle whose `update` section
   carries `health` (units, commands, a default-route check, a settle delay and
   a deadline) is no longer committed at the first merge. The boot pass moves
@@ -62,6 +81,33 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ### Changed
 
+- **Update fetches offer post-quantum key exchange.** TLS for update fetches
+  now runs on aws-lc-rs instead of ring, and its key exchange offers the hybrid
+  `X25519MLKEM768` group first, keeping X25519 for servers without ML-KEM.
+  ring is no longer in the dependency graph. Fetches no longer reuse pooled
+  connections, so a socket dropped by NAT cannot hang the next update while it
+  holds the update lock (#51, #65).
+- **TUF keytypes are data.** One key of a type this build does not know no
+  longer makes `root.json`, or a targets file with delegations, fail to parse.
+  Keys this build cannot use (anything but Ed25519 today) are skipped and
+  logged, and a role is met by `threshold` distinct usable keys. When a walked
+  root has keys an older `avocadoctl` cannot parse, `root.json` gets a copy
+  without them and the exact signed bytes go to `metadata/root.signed.json`,
+  so a device rolled back to an older build on its other slot keeps updating.
+  This build cannot verify ML-DSA: a root that needs an ML-DSA key to meet its
+  threshold is refused with a warning and the device stays on its current
+  root (#65).
+- **A failed commit rolls the update back.** A commit action that failed was
+  only logged: the new runtime was activated and the marker cleared, and a few
+  boots later the bootloader reverted the uncommitted slot, bringing up the old
+  OS with the new runtime's extensions. A failed commit, on the boot path and
+  in the health gate, now restores the previous runtime and reboots when the
+  boot target moved, and the outcome record carries the note `commit failed`.
+  The commit actions are tried up to three times, two seconds apart, so a
+  transient NVRAM error does not roll back a good OS. On efibootmgr a
+  BootOrder promotion is undone when a later commit action fails, and a failed
+  undo is reported in the error. `commit_failed` remains a valid outcome for
+  records written by earlier releases (#53).
 - **Health gate and OS apply hardening.** The gate's deadline now counts from
   the start of `update health-check`, settle delay included, and no unit probe
   or command runs past it: each one's 30 second limit is cut to the time left,
@@ -130,6 +176,21 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ### Fixed
 
+- **A failed staged OS update no longer leaves its staging directory.** A
+  failed staged apply left `.os-update-staging` behind until the next attempt,
+  and `runtime gc` does not remove it; on a small `/var` that leftover is the
+  space the device was short of. Every return now removes it. A refusal before
+  the directory is created never touches it, so a streamed update's spool files
+  are kept (#54).
+- **Extension merge hooks run in a fixed order, sysusers before tmpfiles.**
+  Post-merge hooks were collected in HashMap order, which changed from one
+  merge to the next, so `systemd-tmpfiles --create` could run before
+  `systemd-sysusers` and fail on users that did not exist yet. Extensions are
+  now scanned by merge priority (manifest order), then name, and after
+  daemon-reload every `systemd-sysusers` command runs before any
+  `systemd-tmpfiles` command, including commands inside a compound hook such
+  as `systemd-sysusers; systemctl restart x.service`. Other hooks keep their
+  order (#57).
 - **EFI slot entries on kernels before 6.13.** These kernels leave `PARTUUID`
   out of partition uevents, so an efibootmgr activation could not find the
   booted disk and failed on a device with no `boot-a`/`boot-b` entries. On
@@ -275,7 +336,8 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 - HITL refresh decodes `/proc/mounts` octal escapes before unmounting, so an
   extension whose name contains a space is actually unmounted.
 
-[Unreleased]: https://github.com/avocado-linux/avocadoctl/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/avocado-linux/avocadoctl/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/avocado-linux/avocadoctl/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/avocado-linux/avocadoctl/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/avocado-linux/avocadoctl/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/avocado-linux/avocadoctl/compare/v0.12.0...v0.13.0
