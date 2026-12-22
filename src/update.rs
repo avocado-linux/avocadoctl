@@ -7,6 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -1840,6 +1841,19 @@ fn agent() -> &'static ureq::Agent {
 /// rebuild. A missing or broken system store costs nothing: the bundled roots
 /// are always there, and ureq skips certificates it cannot parse.
 fn build_agent<C: AsRef<[u8]>>(system: &[C]) -> ureq::Agent {
+    build_agent_with_stall(system, STALL_LIMIT)
+}
+
+/// How long a fetch may go without progress before it is abandoned. A partial
+/// image download stays on disk and resumes, so giving up costs little.
+const STALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// The body limit for the OS bundle streamed to partitions. It leaves no
+/// partial file, so giving up downloads the whole bundle again. A sender backs
+/// off between retransmits, so a short outage can look like a much longer gap.
+const STREAM_STALL_LIMIT: Duration = Duration::from_secs(300);
+
+fn build_agent_with_stall<C: AsRef<[u8]>>(system: &[C], stall: Duration) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::new_with_certs(&trust_roots(system)))
         .build();
@@ -1849,6 +1863,15 @@ fn build_agent<C: AsRef<[u8]>>(system: &[C]) -> ureq::Agent {
         // never expires pooled connections (algesten/ureq#1172), so a socket
         // idle for hours behind a NAT would be reused and hang.
         .max_idle_connections(0)
+        // ureq has no timeouts by default, so a dead link hangs the update and
+        // holds its lock. The body limit restarts on every read, so it bounds a
+        // stall and not the size of a download. The wait for the reply is bounded
+        // through send_request: ureq 3.2 would also apply recv_response to the
+        // whole body, which caps a large download on a slow link.
+        .timeout_resolve(Some(stall))
+        .timeout_connect(Some(stall))
+        .timeout_send_request(Some(stall))
+        .timeout_recv_body(Some(stall))
         .build()
         .new_agent()
 }
@@ -1903,7 +1926,20 @@ fn fetch_url_bytes(url: &str, auth_token: Option<&str>) -> Result<Vec<u8>, Updat
 
 /// Fetch a URL and return the response body for streaming.
 fn fetch_url_response(url: &str, auth_token: Option<&str>) -> Result<ureq::Body, UpdateError> {
-    let req = agent().get(url);
+    open_stream(agent(), url, auth_token, STREAM_STALL_LIMIT)
+}
+
+fn open_stream(
+    agent: &ureq::Agent,
+    url: &str,
+    auth_token: Option<&str>,
+    stall: Duration,
+) -> Result<ureq::Body, UpdateError> {
+    let req = agent
+        .get(url)
+        .config()
+        .timeout_recv_body(Some(stall))
+        .build();
     let response = match auth_token {
         Some(token) => req.header("Authorization", format!("Bearer {token}")),
         None => req,
@@ -2333,6 +2369,92 @@ mod tests {
             }
         });
         url
+    }
+
+    /// Sends the response head, then `chunks` pieces of one byte each `gap`
+    /// apart, then holds the socket open without sending the rest.
+    fn serve_slow_body(length: usize, chunks: usize, gap: Duration) -> String {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/t.raw", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+            sock.write_all(head.as_bytes()).unwrap();
+            for _ in 0..chunks {
+                std::thread::sleep(gap);
+                let _ = sock.write_all(b"x");
+            }
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        url
+    }
+
+    /// Reads a whole body with a one second stall limit.
+    fn read_with_one_second_stall_limit(url: &str) -> Result<String, ureq::Error> {
+        let no_roots: &[rustls::pki_types::CertificateDer<'static>] = &[];
+        build_agent_with_stall(no_roots, Duration::from_secs(1))
+            .get(url)
+            .call()?
+            .into_body()
+            .read_to_string()
+    }
+
+    #[test]
+    fn a_download_that_stops_sending_is_abandoned() {
+        let url = serve_slow_body(10, 2, Duration::from_millis(100));
+        let started = std::time::Instant::now();
+
+        let result = read_with_one_second_stall_limit(&url);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_server_that_never_answers_is_abandoned() {
+        use std::net::TcpListener;
+        // Listening but never accepting: the connection opens, no reply comes.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/t.raw", listener.local_addr().unwrap());
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(read_with_one_second_stall_limit(&url).is_err()));
+
+        let failed = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("still waiting for the reply after 5 s");
+
+        assert!(failed);
+    }
+
+    #[test]
+    fn a_slow_download_that_keeps_sending_outlives_the_stall_limit() {
+        // Six bytes 400 ms apart: 2.4 s in all, no gap near the 1 s limit.
+        let url = serve_slow_body(6, 6, Duration::from_millis(400));
+
+        assert_eq!(read_with_one_second_stall_limit(&url).unwrap(), "xxxxxx");
+    }
+
+    #[test]
+    fn a_streamed_download_outlives_the_stall_limit_of_a_resumable_one() {
+        let url = serve_slow_body(2, 2, Duration::from_millis(1500));
+        let no_roots: &[rustls::pki_types::CertificateDer<'static>] = &[];
+        let agent = build_agent_with_stall(no_roots, Duration::from_secs(1));
+
+        let mut body = String::new();
+        open_stream(&agent, &url, None, Duration::from_secs(5))
+            .unwrap()
+            .as_reader()
+            .read_to_string(&mut body)
+            .unwrap();
+
+        assert_eq!(body, "xx");
     }
 
     fn fetch_tls(

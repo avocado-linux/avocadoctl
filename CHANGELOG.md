@@ -12,6 +12,12 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ### Added
 
+- **Update downloads give up on a stalled link.** A name lookup, connect, request
+  or download that makes no progress for 60 s now fails instead of hanging and
+  holding the update lock. It limits the gap between reads, not the total time,
+  and a partial image download resumes on the next attempt. An OS bundle
+  streamed to partitions cannot resume, so its download may stall for 5 minutes
+  before it fails.
 - **Reboot policy for OS updates.** The new `reboot` setting under
   `[avocado.update]` takes `auto` or `manual` and defaults to `auto`, which
   keeps today's behavior (`reboot = "auto"`). With `reboot = "manual"`,
