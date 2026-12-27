@@ -2108,7 +2108,7 @@ fn test_disable_all_then_refresh() {
 
     // The os-releases directory should still exist but be empty, so base directory should still be skipped
     // Read the actual VERSION_ID from the system to make the test environment-agnostic
-    let os_release_content = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let os_release_content = std::fs::read_to_string("/usr/lib/os-release").unwrap_or_default();
     let version_id = os_release_content
         .lines()
         .find(|line| line.starts_with("VERSION_ID="))
