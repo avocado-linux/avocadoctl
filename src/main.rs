@@ -8,6 +8,7 @@ pub mod hash;
 pub mod health_gate;
 pub mod manifest;
 pub mod metadata;
+mod os_release;
 pub mod os_update;
 pub mod outcome;
 mod output;

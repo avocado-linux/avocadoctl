@@ -69,25 +69,10 @@ fn print_colored_info(message: &str) {
 use image_adaptor::is_running_in_initrd;
 use image_adaptor::is_scope_enabled_for_current_environment;
 
-/// Read the running rootfs's AVOCADO_OS_BUILD_ID from the appropriate os-release file.
+/// Read the running rootfs's AVOCADO_OS_BUILD_ID (see [`crate::os_release`]).
 /// Returns None if the field is not present (e.g. initial provisioned rootfs).
 fn read_running_os_build_id() -> Option<String> {
-    let paths: &[&str] = if is_running_in_initrd() {
-        &["/sysroot/etc/os-release", "/sysroot/usr/lib/os-release"]
-    } else {
-        &["/etc/os-release", "/usr/lib/os-release"]
-    };
-
-    for path in paths {
-        if let Ok(contents) = fs::read_to_string(path) {
-            if let Some(value) =
-                crate::os_update::parse_os_release_field(&contents, "AVOCADO_OS_BUILD_ID")
-            {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
+    crate::os_release::field("AVOCADO_OS_BUILD_ID")
 }
 
 /// Create the ext subcommand definition
@@ -1670,23 +1655,24 @@ fn display_active_runtime(config: &Config, output: &OutputManager) {
                 }
             }
             // Show the running system's AVOCADO_OS_BUILD_ID for comparison
-            let os_release_path = if is_running_in_initrd() {
-                "/etc/os-release-initrd"
+            let (label, running) = if is_running_in_initrd() {
+                (
+                    "Initramfs Build ID (running)",
+                    std::fs::read_to_string("/etc/os-release-initrd")
+                        .ok()
+                        .and_then(|c| {
+                            crate::os_update::parse_os_release_field(&c, "AVOCADO_OS_BUILD_ID")
+                                .map(str::to_string)
+                        }),
+                )
             } else {
-                "/etc/os-release"
+                (
+                    "OS Build ID (running)",
+                    crate::os_release::field("AVOCADO_OS_BUILD_ID"),
+                )
             };
-            if let Ok(contents) = std::fs::read_to_string(os_release_path) {
-                for line in contents.lines() {
-                    if let Some(value) = line.strip_prefix("AVOCADO_OS_BUILD_ID=") {
-                        let label = if is_running_in_initrd() {
-                            "Initramfs Build ID (running)"
-                        } else {
-                            "OS Build ID (running)"
-                        };
-                        println!("  {label}:  {}", value.trim_matches('"'));
-                        break;
-                    }
-                }
+            if let Some(value) = running {
+                println!("  {label}:  {value}");
             }
             if output.is_verbose() {
                 println!("  Build ID: {}", manifest.id);
@@ -2422,25 +2408,18 @@ fn cleanup_stale_extension_symlinks(
     Ok(())
 }
 
-/// Read VERSION_ID from /etc/os-release
+/// Read VERSION_ID from /usr/lib/os-release (see [`crate::os_release`]).
 pub(crate) fn read_os_version_id() -> String {
-    let os_release_path = "/etc/os-release";
+    read_os_version_id_in(Path::new("/"))
+}
 
-    if let Ok(contents) = fs::read_to_string(os_release_path) {
-        for line in contents.lines() {
-            if line.starts_with("VERSION_ID=") {
-                // Parse VERSION_ID value, removing quotes if present
-                let value = line.trim_start_matches("VERSION_ID=");
-                let value = value.trim_matches('"').trim_matches('\'');
-                if !value.is_empty() {
-                    return value.to_string();
-                }
-            }
-        }
-    }
-
-    // Return default if VERSION_ID not found or file doesn't exist
-    "unknown".to_string()
+/// VERSION_ID from `usr/lib/os-release` under `root`, or "unknown".
+///
+/// This reads the root that avocadoctl runs in, also in the initrd, as it did
+/// before. Only the path changes: `/usr/lib/os-release` is the target of the
+/// `/etc/os-release` symlink.
+fn read_os_version_id_in(root: &Path) -> String {
+    crate::os_release::field_in(root, false, "VERSION_ID").unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Scan all extension sources in priority order with verbosity control
@@ -4743,6 +4722,29 @@ fn mount_point_under_any(mount_point: &str, bases: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::mount_point_under_any;
+
+    /// The legacy os-releases directory comes from VERSION_ID. A configuration
+    /// extension that ships etc/os-release must not change it, and every other
+    /// image layout must give the value older avocadoctl read.
+    #[test]
+    fn version_id_compatibility_matrix() {
+        use crate::os_release::test_support::{make_root, Layout};
+        for layout in Layout::ALL {
+            let tmp = tempfile::TempDir::new().unwrap();
+            make_root(tmp.path(), false, layout);
+            assert_eq!(
+                super::read_os_version_id_in(tmp.path()),
+                "2.0",
+                "{layout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_id_is_unknown_without_any_os_release() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert_eq!(super::read_os_version_id_in(tmp.path()), "unknown");
+    }
 
     #[test]
     fn boot_rollback_that_moved_restores_the_previous_runtime() {

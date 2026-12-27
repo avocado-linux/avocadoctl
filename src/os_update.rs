@@ -973,22 +973,37 @@ pub fn clear_pending_update_at(path: &Path) -> Result<(), OsUpdateError> {
     Ok(())
 }
 
-/// Verify an os-release field matches the expected value.
-/// In the initrd, the rootfs is mounted at /sysroot, so check there.
+/// Verify an os-release field of the running rootfs matches the expected value.
+/// Reads `/usr/lib/os-release` (`/sysroot/usr/lib/os-release` in the initrd),
+/// not the `/etc/os-release` that a configuration extension can replace: see
+/// [`crate::os_release`].
+///
+/// This is the rootfs check of the OS update skip, of runtime activation and of
+/// the boot-time commit or rollback of a pending OS update.
 pub fn verify_os_release(verify: &VerifyConfig) -> Result<bool, OsUpdateError> {
-    if Path::new("/etc/initrd-release").exists() {
-        let paths = [
-            Path::new("/sysroot/etc/os-release"),
-            Path::new("/sysroot/usr/lib/os-release"),
-        ];
-        for path in &paths {
-            if path.exists() {
-                return verify_os_release_from(verify, path);
-            }
-        }
-        Ok(false)
-    } else {
-        verify_os_release_from(verify, Path::new("/etc/os-release"))
+    verify_os_release_in(
+        verify,
+        Path::new("/"),
+        Path::new("/etc/initrd-release").exists(),
+    )
+}
+
+/// [`verify_os_release`] against the rootfs under `root`.
+pub(crate) fn verify_os_release_in(
+    verify: &VerifyConfig,
+    root: &Path,
+    in_initrd: bool,
+) -> Result<bool, OsUpdateError> {
+    match crate::os_release::read_in(root, in_initrd) {
+        Ok(contents) => Ok(parse_os_release_field(&contents, &verify.field)
+            .is_some_and(|actual| actual == verify.expected)),
+        // In the initrd a missing os-release has always meant "no match", not
+        // an error.
+        Err(e) if in_initrd && e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(OsUpdateError::UpdateFailed(format!(
+            "Failed to read os-release {}: {e}",
+            crate::os_release::path_in(root, in_initrd).display()
+        ))),
     }
 }
 
@@ -1013,8 +1028,12 @@ pub fn verify_os_release_from(
     verify: &VerifyConfig,
     os_release_path: &Path,
 ) -> Result<bool, OsUpdateError> {
-    let contents = fs::read_to_string(os_release_path)
-        .map_err(|e| OsUpdateError::UpdateFailed(format!("Failed to read os-release: {e}")))?;
+    let contents = fs::read_to_string(os_release_path).map_err(|e| {
+        OsUpdateError::UpdateFailed(format!(
+            "Failed to read os-release {}: {e}",
+            os_release_path.display()
+        ))
+    })?;
 
     let actual = parse_os_release_field(&contents, &verify.field);
     match actual {
@@ -4533,9 +4552,7 @@ pub fn is_direct_boot_host() -> bool {
 /// success and silently did not happen. `None` when the host is not
 /// direct-boot or either build id is unknown.
 pub fn direct_boot_os_mismatch(os_bundle: &crate::manifest::OsBundleRef) -> Option<String> {
-    let running = fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|c| parse_os_release_field(&c, "AVOCADO_OS_BUILD_ID").map(str::to_string));
+    let running = crate::os_release::field("AVOCADO_OS_BUILD_ID");
     direct_boot_os_mismatch_on(os_bundle, &proc_cmdline(), running.as_deref())
 }
 
@@ -5146,6 +5163,50 @@ PRETTY_NAME="Avocado Linux 2024.1"
             expected: "test-build-123".to_string(),
         };
         assert!(verify_os_release_from(&verify, &os_release).unwrap());
+    }
+
+    /// Compatibility matrix for the rootfs check behind the OS update skip,
+    /// runtime activation and the boot-time commit or rollback (trial) of a
+    /// pending OS update. Covers the host and the initrd.
+    #[test]
+    fn verify_os_release_compatibility_matrix() {
+        use crate::os_release::test_support::{make_root, Layout};
+        let verify = |expected: &str| VerifyConfig {
+            verify_type: "os-release".to_string(),
+            field: "AVOCADO_OS_BUILD_ID".to_string(),
+            expected: expected.to_string(),
+        };
+        for in_initrd in [false, true] {
+            for layout in Layout::ALL {
+                let tmp = TempDir::new().unwrap();
+                make_root(tmp.path(), in_initrd, layout);
+                let ctx = format!("{layout:?} in_initrd={in_initrd}");
+                assert_eq!(
+                    verify_os_release_in(&verify("real-build"), tmp.path(), in_initrd).unwrap(),
+                    layout.expected_build_id().is_some(),
+                    "{ctx}"
+                );
+                assert!(
+                    !verify_os_release_in(&verify("extension-build"), tmp.path(), in_initrd)
+                        .unwrap(),
+                    "{ctx}"
+                );
+            }
+        }
+    }
+
+    /// No os-release at all: an error on the host, "no match" in the initrd,
+    /// as before.
+    #[test]
+    fn verify_os_release_without_any_file() {
+        let verify = VerifyConfig {
+            verify_type: "os-release".to_string(),
+            field: "AVOCADO_OS_BUILD_ID".to_string(),
+            expected: "real-build".to_string(),
+        };
+        let tmp = TempDir::new().unwrap();
+        assert!(verify_os_release_in(&verify, tmp.path(), false).is_err());
+        assert!(!verify_os_release_in(&verify, tmp.path(), true).unwrap());
     }
 
     #[test]
@@ -9064,14 +9125,14 @@ PRETTY_NAME="Avocado Linux 2024.1"
 
     #[test]
     fn streaming_digest_is_not_checked_when_the_running_os_already_satisfies_the_bundle() {
-        // verify_os_release reads the host's own /etc/os-release, so the
-        // bundle asks for the value that file already holds.
-        let os_release = fs::read_to_string("/etc/os-release").unwrap();
+        // verify_os_release reads the host's own os-release, so the bundle
+        // asks for the value that file already holds.
+        let os_release = crate::os_release::read_in(Path::new("/"), false).unwrap();
         let (field, expected) = os_release
             .lines()
             .find_map(|l| l.split_once('=').map(|(k, _)| k))
             .and_then(|k| parse_os_release_field(&os_release, k).map(|v| (k, v)))
-            .expect("/etc/os-release has a field");
+            .expect("the host os-release has a field");
         let bundle = serde_json::json!({
             "format_version": 1,
             "platform": "test-platform",

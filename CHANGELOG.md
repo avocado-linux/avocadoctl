@@ -10,6 +10,20 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A configuration extension can no longer change the OS identity that
+  avocadoctl reads.** systemd-confext merges over `/etc`, so an extension that
+  ships `etc/os-release` replaced the file avocadoctl read for
+  `AVOCADO_OS_BUILD_ID` and `VERSION_ID`. That value drives the OS update skip,
+  runtime activation, the direct-boot check, the legacy enable and disable
+  directory and the running build ID in the status output. avocadoctl now reads
+  `/usr/lib/os-release` (`/sysroot/usr/lib/os-release` in the initrd), which
+  systemd-sysext never lets an extension replace. On Avocado OS
+  `/etc/os-release` is a symlink to that file, so the values do not change on
+  any image without such an extension. When `/usr/lib/os-release` does not
+  exist, avocadoctl reads `/etc/os-release` as before and logs a warning.
+
 ## [0.16.0] - 2026-12-22
 
 ### Added
