@@ -105,6 +105,7 @@ error RemoveActiveRuntime ()
 error StagingFailed (reason: string)
 error UpdateFailed (reason: string)
 error RebootPending (runtime: string)
+error RuntimeRejected (runtime: string, reason: string)
 ```
 
 **org.avocado.Hitl** -- Hardware-in-the-loop testing:

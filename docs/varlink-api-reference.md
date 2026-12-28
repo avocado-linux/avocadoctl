@@ -422,6 +422,7 @@ type Runtime (
 | `org.avocado.Runtimes.StagingFailed` | `reason: string` | Staging a new runtime failed |
 | `org.avocado.Runtimes.UpdateFailed` | `reason: string` | Activating a runtime failed |
 | `org.avocado.Runtimes.RebootPending` | `runtime: string` | An OS update is waiting for its reboot (`runtime` is the pending runtime ID) and the request would change the OS or remove the pending runtime or the one it replaces |
+| `org.avocado.Runtimes.RuntimeRejected` | `runtime: string`, `reason: string` | The device rejected this runtime, after a failed health trial or by hand, and the request would add or activate it again. `avocadoctl runtime unreject` clears the rejection |
 
 ---
 
@@ -554,7 +555,8 @@ method Remove(id: string) -> ()
 ```
 
 Remove a staged (non-active) runtime. `id` may be a full runtime ID or a unique prefix.
-Returns `RemoveActiveRuntime` if the ID matches the currently active runtime.
+Returns `RemoveActiveRuntime` if the ID matches the currently active runtime. While a health trial
+is open, the trial runtime and the runtime it replaced are refused with `StagingFailed`.
 
 ```c
 sd_json_variant *params = NULL;
