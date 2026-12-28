@@ -151,7 +151,8 @@ needs no OS change, it is put on trial without a reboot:
 3. When the refresh returns, whether it succeeded or failed,
    `avocado-update-health.service` is started. It is not started earlier,
    because until then the services of the replaced runtime are still running and
-   the gate would judge those.
+   the gate would judge those. A refresh that failed can leave them running
+   too, so a condition that the replaced runtime also meets can still pass.
 4. On a pass the gate records `verified`. On a failure it makes the previous
    runtime active again, refreshes the extensions and their services the same
    way, and records `rolled_back`. No slot action runs and nothing reboots.
@@ -159,6 +160,8 @@ needs no OS change, it is put on trial without a reboot:
 If `avocadoctl` stops between the switch and the gate start, the trial stays
 open. The gate decides it after the next boot. Adding or activating the same
 runtime again before that refreshes the extensions and then starts the gate.
+If the active runtime was never switched, the retry only starts the gate, which
+records `interrupted`; add or activate the runtime again after that.
 The same request while the refresh or the gate is still running changes
 nothing.
 
