@@ -609,9 +609,12 @@ pub fn run_gate(host: &impl GateHost) -> GateExit {
             return exit;
         }
     }
-    let failure = match &marker.health {
-        None => None,
-        Some(config) => match evaluate(config, host) {
+    let failure = match (&marker.reject_reason, &marker.health) {
+        // The extension refresh failed, so the services running now may be
+        // those of the replaced runtime: their health says nothing.
+        (Some(reason), _) if marker.is_runtime_trial() => Some(reason.clone()),
+        (_, None) => None,
+        (_, Some(config)) => match evaluate(config, host) {
             Verdict::Pass => None,
             Verdict::Fail(reason) => Some(reason),
         },
@@ -1914,6 +1917,24 @@ fe80000000000000a000000000000000 80 00000000000000000000000000000000 00 00000000
         assert_eq!(r.outcome, Outcome::FailedNoRollback);
         assert_eq!(r.runtime_id.as_deref(), Some("r2"));
         assert!(!host.calls().contains(&"reboot"));
+    }
+
+    #[test]
+    fn runtime_gate_failed_refresh_rolls_back_without_judging_the_health() {
+        for health in ["", RUNTIME_HEALTH] {
+            let extra = format!(
+                r#","kind":"runtime","runtime_id":"r2","previous_runtime_id":"r1","reject_reason":"refresh failed"{health}"#
+            );
+            let host = GateFake::new(PendingLoad::Present(ids_marker(&extra)));
+
+            let exit = run_gate(&host);
+
+            assert_eq!(exit, GateExit::RuntimeRolledBack("refresh failed".into()));
+            assert_eq!(host.now.get(), Duration::ZERO, "health was polled");
+            let r = host.record_of();
+            assert_eq!(r.outcome, Outcome::RolledBack);
+            assert_eq!(r.reason.as_deref(), Some("refresh failed"));
+        }
     }
 
     #[test]

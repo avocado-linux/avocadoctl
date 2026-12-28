@@ -449,7 +449,8 @@ pub struct PendingUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_id: Option<String>,
     /// Why the marker was moved to `Rejected`, recorded by the next boot's
-    /// rollback in place of the generic stream-digest reason.
+    /// rollback in place of the generic stream-digest reason. On a runtime
+    /// trial, why its extension refresh failed: the gate fails the trial on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_reason: Option<String>,
     /// The runtime the boot pass promoted when it entered the trial. A

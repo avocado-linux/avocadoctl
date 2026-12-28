@@ -760,8 +760,8 @@ fn activate_with_trial(
     Ok(began.activated(base_dir))
 }
 
-/// Refresh the extensions of a runtime that just went active, then start the
-/// gate of its trial, whether the refresh succeeded or not.
+/// Refresh the extensions of a runtime that just went active, then hand the
+/// result to its trial, which fails when the refresh did.
 pub(crate) fn refresh_activated(
     config: &Config,
     active_before: Option<RuntimeManifest>,
@@ -771,9 +771,11 @@ pub(crate) fn refresh_activated(
     let Some(trial) = trial else {
         return super::ext::refresh_extensions_with_previous(config, active_before, true);
     };
-    let previous = trial.previous(Path::new(&config.get_avocado_base_dir()), active_before);
+    let base_dir = config.get_avocado_base_dir();
+    let base_path = Path::new(&base_dir);
+    let previous = trial.previous(base_path, active_before);
     let result = super::ext::refresh_extensions_with_previous(config, previous, true);
-    trial.finish(trial_host);
+    trial.finish(base_path, result.as_ref().map(|_| ()), trial_host);
     result
 }
 
@@ -788,18 +790,23 @@ fn refresh_activated_streaming(
     let Some(trial) = trial else {
         return super::ext::refresh_extensions_streaming_with_previous(config, active_before, true);
     };
-    let previous = trial.previous(Path::new(&config.get_avocado_base_dir()), active_before);
+    let base_dir = config.get_avocado_base_dir();
+    let previous = trial.previous(Path::new(&base_dir), active_before);
     let (rx, refresh) =
         super::ext::refresh_extensions_streaming_with_previous(config, previous, true);
     let trial_host = trial_host.clone();
     let handle = thread::spawn(move || {
-        let result = refresh.join();
-        trial.finish(&trial_host);
-        result.unwrap_or_else(|_| {
+        let result = refresh.join().unwrap_or_else(|_| {
             Err(AvocadoError::MergeFailed {
                 reason: "internal panic".into(),
             })
-        })
+        });
+        trial.finish(
+            Path::new(&base_dir),
+            result.as_ref().map(|_| ()),
+            &trial_host,
+        );
+        result
     });
     (rx, handle)
 }
@@ -2327,7 +2334,7 @@ mod runtime_trial_tests {
     }
 
     #[test]
-    fn runtime_trial_activate_starts_the_gate_when_the_refresh_fails() {
+    fn runtime_trial_activate_marks_the_trial_failed_and_starts_the_gate_when_the_refresh_fails() {
         let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
         for (name, call) in PATHS {
             let (tmp, config) = health_base();
@@ -2349,6 +2356,12 @@ mod runtime_trial_tests {
                 calls.last().map(String::as_str),
                 Some("start marker=true active=Some(\"rt-new\")"),
                 "{name}: {calls:?}"
+            );
+            let marker = marker_json(tmp.path());
+            let reason = marker["reject_reason"].as_str().unwrap_or_default();
+            assert!(
+                reason.starts_with("extension refresh failed: "),
+                "{name}: {marker}"
             );
         }
     }
