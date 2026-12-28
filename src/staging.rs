@@ -145,7 +145,11 @@ pub fn verify_runtime_integrity(
     if verbose {
         eprintln!("Note: No spot hash cache found — falling back to full SHA256 verification");
     }
-    validate_manifest_images(manifest, base_dir)?;
+    // Without the OS bundle: nothing here needs it, and after a streamed or a
+    // skipped OS update images/ holds none, or a copy nobody checked.
+    let mut extensions_only = manifest.clone();
+    extensions_only.os_bundle = None;
+    validate_manifest_images(&extensions_only, base_dir)?;
 
     // Full check passed — generate and save spot cache for next time
     if let Ok(cache) = generate_spot_hashes(manifest, base_dir, spot_check_bytes) {
@@ -1188,6 +1192,37 @@ mod tests {
 
         // Should have generated the spot cache as a side effect
         assert!(SpotHashCache::load(&runtime_dir).is_some());
+    }
+
+    #[test]
+    fn a_missing_cache_is_rebuilt_whatever_the_state_of_the_os_bundle() {
+        let tmp = TempDir::new().unwrap();
+        let images_dir = tmp.path().join("images");
+        fs::create_dir_all(&images_dir).unwrap();
+        let image_id = "a1b2c3d4-e5f6-5789-abcd-ef0123456789";
+        fs::write(images_dir.join(format!("{image_id}.raw")), b"image data").unwrap();
+        let mut manifest = make_manifest("test-id", "dev", "0.1.0");
+        manifest.os_bundle = Some(
+            serde_json::from_value(serde_json::json!({
+                "image_id": "8a73e347-0000-5000-8000-000000000001",
+                "sha256": "ab".repeat(32),
+            }))
+            .unwrap(),
+        );
+        let runtime_dir = tmp.path().join("runtimes").join("test-id");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        unix_fs::symlink("runtimes/test-id", tmp.path().join("active")).unwrap();
+
+        verify_spot_hashes(&manifest, tmp.path(), 4096, false).unwrap();
+
+        // A damaged copy, such as a partial one left by a power cut.
+        fs::remove_file(runtime_dir.join(SPOT_HASHES_FILENAME)).unwrap();
+        fs::write(
+            images_dir.join("8a73e347-0000-5000-8000-000000000001.raw"),
+            b"not the bundle",
+        )
+        .unwrap();
+        verify_spot_hashes(&manifest, tmp.path(), 4096, false).unwrap();
     }
 
     #[test]

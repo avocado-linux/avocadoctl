@@ -14,7 +14,11 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 - **OS updates with `stream_os_to_partition` no longer fail.** The bundle is not
   downloaded in this mode, but the update still required it in `images/` and
-  failed with `1 image(s) missing after staging` before it wrote anything.
+  failed with `1 image(s) missing after staging` before it wrote a partition.
+- **Extensions merge when `spot_hashes.json` is lost and the OS bundle in
+  `images/` is missing or damaged.** The full check that replaces a lost
+  `spot_hashes.json` also checked the bundle, which a streamed or skipped OS
+  update does not store, so no extension was merged.
 
 ## [0.16.0] - 2026-12-22
 
