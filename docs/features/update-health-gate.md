@@ -276,9 +276,17 @@ record have no marker, so each gets a new `update_id` of its own. A record that
 names a runtime also carries `kind` (`os` or `runtime`), `runtime_id` and
 `previous_runtime_id`.
 
+When the signed `targets.json` of the update has a top-level `_deployment_id`
+string, the marker keeps it and the record carries it as `deployment_id`, so the
+server can match the outcome with the deployment that caused it. The key is
+absent for an update whose metadata has no such field and for an activation or
+rejection made on the device. A second deployment of a runtime that is already
+in its trial, or waiting on a reboot, does not replace it.
+
 While a trial is open, the text output adds `Trial: runtime <id> (update <id>,
-<kind>)` and the JSON object adds `trial` with `runtime_id`, `update_id` and
-`kind`, beside the outcome of the update before it. For an OS trial
+<kind>)` and the JSON object adds `trial` with `runtime_id`, `update_id`,
+`kind` and, when the marker has one, `deployment_id`, beside the outcome of the
+update before it. For an OS trial
 `runtime_id` is the runtime the boot pass promoted. Rejected runtimes are
 listed as `Rejected: <id> - <reason>` lines, or under `rejected` in the JSON.
 
