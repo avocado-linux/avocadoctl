@@ -681,7 +681,8 @@ fn run_update(
         &new_manifest,
         &staging_dir,
         base_dir,
-        os_bundle_skipped,
+        // A streamed bundle goes straight to the partitions, never to images/.
+        os_bundle_skipped || stream_os_to_partition,
         verbose,
     )
     .map_err(|e| UpdateError::StagingFailed(e.to_string()))?;
@@ -3987,37 +3988,16 @@ mod tests {
     #[test]
     fn streaming_digest_a_consistent_targets_entry_lets_the_bundle_be_fetched() {
         // The control for the two refusals above: with a signed entry that
-        // agrees with the manifest the update goes on to fetch the bundle (the
-        // harness serves none, so the fetch is where it stops). A file with the
-        // manifest's hash already in images/ stands in for the staging step
-        // that would otherwise stop the run first.
+        // agrees with the manifest the update goes on to fetch the bundle, with
+        // no copy of it in images/ (the harness serves none, so the fetch is
+        // where it stops).
         let body = b"not a real bundle";
         let sha = sha256_hex(body);
         let repo =
             TestRepo::new().with_os_bundle(STREAM_IMAGE_ID, &sha, Some((&sha, body.len() as u64)));
-        let (url, seen) = serve_repo(repo.files());
-        let tmp = harness_base();
-        fs::create_dir_all(tmp.path().join(IMAGES_DIR_NAME)).unwrap();
-        fs::write(
-            tmp.path()
-                .join(IMAGES_DIR_NAME)
-                .join(format!("{STREAM_IMAGE_ID}.raw")),
-            body,
-        )
-        .unwrap();
 
-        let result = perform_update(
-            &url,
-            tmp.path(),
-            None,
-            None,
-            true,
-            false,
-            0,
-            &UpdatePolicy::default(),
-        );
+        let (result, paths) = stream_update(&repo);
 
-        let paths = seen.lock().unwrap().clone();
         assert!(
             matches!(result, Err(UpdateError::FetchFailed(..))),
             "{result:?}"
@@ -4943,14 +4923,6 @@ mod tests {
         files.insert(format!("targets/{STREAM_IMAGE_ID}.raw"), body.to_vec());
         let (url, _seen) = serve_repo(files);
         let tmp = harness_base();
-        fs::create_dir_all(tmp.path().join(IMAGES_DIR_NAME)).unwrap();
-        fs::write(
-            tmp.path()
-                .join(IMAGES_DIR_NAME)
-                .join(format!("{STREAM_IMAGE_ID}.raw")),
-            body,
-        )
-        .unwrap();
         let mut config = Config::default();
         config.avocado.update.verify_written = false;
 

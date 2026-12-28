@@ -10,6 +10,12 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **OS updates with `stream_os_to_partition` no longer fail.** The bundle is not
+  downloaded in this mode, but the update still required it in `images/` and
+  failed with `1 image(s) missing after staging` before it wrote anything.
+
 ## [0.16.0] - 2026-12-22
 
 ### Added
