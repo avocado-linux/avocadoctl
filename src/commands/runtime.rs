@@ -903,10 +903,7 @@ fn handle_reject(matches: &ArgMatches, config: &Config, output: &OutputManager) 
         Ok(done) => {
             let short_id = &done.runtime_id[..8.min(done.runtime_id.len())];
             if done.was_active {
-                output.info(
-                    "Runtime Reject",
-                    &format!("Warning: {short_id} is the active runtime and stays active."),
-                );
+                eprintln!("warning: {short_id} is the active runtime and stays active.");
             }
             output.success("Runtime Reject", &format!("Rejected runtime {short_id}."));
         }
@@ -922,7 +919,7 @@ fn handle_unreject(matches: &ArgMatches, config: &Config, output: &OutputManager
     let base_dir = config.get_avocado_base_dir();
     match unreject_runtime(Path::new(&base_dir), id) {
         Ok(true) => output.success("Runtime Unreject", &format!("Cleared rejection of {id}.")),
-        Ok(false) => output.info("Runtime Unreject", &format!("{id} was not rejected.")),
+        Ok(false) => output.status(&format!("{id} was not rejected.")),
         Err(e) => {
             output.error("Runtime Unreject", &e.to_string());
             std::process::exit(1);

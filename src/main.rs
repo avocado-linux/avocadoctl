@@ -197,6 +197,15 @@ fn main() {
         return;
     }
 
+    // `runtime reject` and `runtime unreject` only edit local record files too.
+    if let Some(("runtime", runtime_matches)) = matches.subcommand() {
+        if let Some("reject" | "unreject") = runtime_matches.subcommand_name() {
+            runtime::handle_command(runtime_matches, &config, &output);
+            json_ok(&output);
+            return;
+        }
+    }
+
     // In test mode, skip the varlink daemon and call service functions directly.
     // This allows existing integration tests (which use AVOCADO_TEST_MODE=1 with mock
     // executables) to keep running without needing a live daemon.
