@@ -375,6 +375,7 @@ impl TrialRig {
                 ("AVOCADO_TEST_MODE", "1"),
                 ("AVOCADO_BASE_DIR", &text(base.to_path_buf())),
                 ("AVOCADO_TEST_TMPDIR", &text(base.join("tmp"))),
+                ("TMPDIR", &text(base.join("tmp"))),
                 ("AVOCADO_MERGED_ROOT", &text(base.join("merged"))),
                 ("PATH", &path),
             ],
@@ -409,6 +410,10 @@ fn runtime_trial_rollback_restarts_the_units_of_the_restored_runtime() {
         .position(|c| c == "mock-systemctl restart app.service")
         .unwrap_or_else(|| panic!("the unit was not restarted: {calls:?}, {out:?}"));
     assert!(merge < restart, "{calls:?}");
+    // The merge links the extensions here; a shared directory makes tests that
+    // run in parallel fail each other.
+    let link = rig.base().join("tmp/test_extensions/00-app-1.0");
+    assert!(link.is_symlink(), "merged outside the rig");
 }
 
 #[test]
