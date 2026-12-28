@@ -472,7 +472,7 @@ pub fn install_images_from_staging(
     if let Some(ref os_bundle) = manifest.os_bundle {
         if skip_os_bundle {
             println!(
-                "    OS bundle skipped (OS already at target version): {}",
+                "    OS bundle not installed to images: {}",
                 os_bundle.image_id
             );
         } else {
