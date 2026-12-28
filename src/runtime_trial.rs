@@ -166,6 +166,8 @@ pub fn begin(
             previous_runtime_id.map(str::to_string),
         );
         rec.note = Some(GATE_UNAVAILABLE.to_string());
+        // The device agent reports only a record that carries an update id.
+        rec.update_id = Some(uuid::Uuid::new_v4().to_string());
         Box::new(rec)
     };
     if host.gate_state() != GateState::Enabled {
@@ -398,6 +400,18 @@ mod tests {
         assert_eq!(rec.kind, Some(UpdateKind::Runtime));
         assert_eq!(rec.runtime_id.as_deref(), Some("r2"));
         assert_eq!(rec.note.as_deref(), Some("gate unavailable"));
+        assert!(rec.update_id.is_some_and(|id| !id.is_empty()));
+    }
+
+    #[test]
+    fn runtime_trial_begin_with_unavailable_gate_gives_each_record_a_new_update_id() {
+        let dir = TempDir::new().unwrap();
+        let host = FakeHost::new(GateState::Unavailable);
+        let id_of = || match begin(dir.path(), &manifest("r2", true), Some("r1"), &host) {
+            Begin::GateUnavailable(rec) => rec.update_id.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(id_of(), id_of());
     }
 
     #[test]
