@@ -7,10 +7,11 @@
 use crate::boot_verify::{gate_unit_state, GateState};
 use crate::manifest::{RuntimeManifest, RUNTIMES_DIR_NAME};
 use crate::os_update::{
-    load_pending_update_from, pending_update_path_in, write_pending_update_at, PendingLoad,
-    PendingUpdate, Phase,
+    load_pending_update_from, pending_update_path_in, write_pending_update_at, OsUpdateError,
+    PendingLoad, PendingUpdate, Phase,
 };
 use crate::outcome::{self, Outcome, OutcomeRecord, UpdateKind};
+use crate::service::error::AvocadoError;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -74,9 +75,45 @@ impl TrialRefresh {
             })
     }
 
-    /// The refresh returned: start the gate.
-    pub fn finish(self, host: &impl RuntimeTrialHost) {
-        start_gate(host);
+    /// The refresh returned: keep its result in the marker, then start the
+    /// gate. After a failed refresh the replaced runtime's services may still
+    /// be the ones running, so the gate fails the trial on the kept error
+    /// instead of judging them. When the result cannot be kept the gate is not
+    /// started: the trial stays open for a retry or for the next boot, whose
+    /// merge brings up the trial runtime.
+    pub fn finish(
+        self,
+        base: &Path,
+        refreshed: Result<(), &AvocadoError>,
+        host: &impl RuntimeTrialHost,
+    ) {
+        let failure = refreshed
+            .err()
+            .map(|e| format!("extension refresh failed: {e}"));
+        match self.keep_failure(base, failure) {
+            Ok(()) => start_gate(host),
+            Err(e) => eprintln!(
+                "warning: could not keep the refresh result in the runtime trial marker: {e}; \
+                 {GATE_UNIT} is not started"
+            ),
+        }
+    }
+
+    /// Make the marker of this trial carry `failure`. `None` drops the failure
+    /// an earlier refresh of the same trial left.
+    fn keep_failure(&self, base: &Path, failure: Option<String>) -> Result<(), OsUpdateError> {
+        let path = pending_update_path_in(base);
+        match load_pending_update_from(&path) {
+            PendingLoad::Present(mut m)
+                if m.is_runtime_trial()
+                    && m.update_id.as_deref().unwrap_or_default() == self.update_id
+                    && m.reject_reason != failure =>
+            {
+                m.reject_reason = failure;
+                write_pending_update_at(&m, &path)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -273,7 +310,7 @@ pub fn resume(base: &Path, runtime_id: &str, host: &impl RuntimeTrialHost) -> Op
     }
     let active = RuntimeManifest::load_active(base).map(|m| m.id);
     if active.as_deref() != Some(runtime_id) {
-        refresh.finish(host);
+        start_gate(host);
         return None;
     }
     Some(refresh)
@@ -491,18 +528,77 @@ mod tests {
     #[test]
     fn runtime_trial_begin_finishing_the_refresh_requests_one_start() {
         let host = FakeHost::new(GateState::Enabled);
-        let (_dir, refresh) = open_trial(&host);
+        let (dir, refresh) = open_trial(&host);
         assert_eq!(*host.starts.borrow(), 0);
-        refresh.finish(&host);
+        refresh.finish(dir.path(), Ok(()), &host);
         assert_eq!(*host.starts.borrow(), 1);
+        assert_eq!(kept_failure(dir.path()), None);
+    }
+
+    fn kept_failure(base: &std::path::Path) -> Option<String> {
+        match marker(base) {
+            PendingLoad::Present(m) => m.reject_reason,
+            _ => panic!("marker missing"),
+        }
+    }
+
+    fn refresh_error() -> AvocadoError {
+        AvocadoError::MergeFailed {
+            reason: "no such hook".to_string(),
+        }
+    }
+
+    #[test]
+    fn runtime_trial_failed_refresh_is_kept_in_the_marker_until_a_retry_succeeds() {
+        let host = FakeHost::new(GateState::Enabled);
+        let (dir, refresh) = open_trial(&host);
+        let error = refresh_error();
+
+        refresh.finish(dir.path(), Err(&error), &host);
+
+        assert_eq!(
+            kept_failure(dir.path()),
+            Some(format!("extension refresh failed: {error}"))
+        );
+        assert_eq!(*host.starts.borrow(), 1);
+
+        // The gate never ran, and the retried refresh succeeds.
+        let retried = resume(dir.path(), "r2", &host).expect("the trial is still open");
+        retried.finish(dir.path(), Ok(()), &host);
+        assert_eq!(kept_failure(dir.path()), None);
+        assert_eq!(*host.starts.borrow(), 2);
+    }
+
+    #[test]
+    fn runtime_trial_failed_refresh_that_cannot_be_kept_starts_no_gate() {
+        let host = FakeHost::new(GateState::Enabled);
+        let (dir, refresh) = open_trial(&host);
+        // A directory where the new marker is staged makes the write fail.
+        std::fs::create_dir(dir.path().join("pending-update.json.new")).unwrap();
+
+        refresh.finish(dir.path(), Err(&refresh_error()), &host);
+
+        assert_eq!(*host.starts.borrow(), 0);
+        assert_eq!(kept_failure(dir.path()), None);
+    }
+
+    #[test]
+    fn runtime_trial_failed_refresh_leaves_the_marker_of_another_trial_alone() {
+        let host = FakeHost::new(GateState::Enabled);
+        let (dir, refresh) = open_trial(&host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), None, &host);
+
+        refresh.finish(dir.path(), Err(&refresh_error()), &host);
+
+        assert_eq!(kept_failure(dir.path()), None);
     }
 
     #[test]
     fn runtime_trial_begin_failed_start_request_does_not_panic_or_return_an_error() {
         let mut host = FakeHost::new(GateState::Enabled);
         host.start_error = Some("refused".to_string());
-        let (_dir, refresh) = open_trial(&host);
-        refresh.finish(&host);
+        let (dir, refresh) = open_trial(&host);
+        refresh.finish(dir.path(), Ok(()), &host);
         assert_eq!(*host.starts.borrow(), 1);
     }
 
@@ -519,7 +615,7 @@ mod tests {
         let mut host = FakeHost::new(GateState::Enabled);
         host.running = true;
         let (dir, refresh) = open_trial(&host);
-        refresh.finish(&host);
+        refresh.finish(dir.path(), Ok(()), &host);
         assert_eq!(resume(dir.path(), "r2", &host), None);
         assert_eq!(*host.starts.borrow(), 1);
     }
