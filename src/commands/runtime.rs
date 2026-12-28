@@ -869,6 +869,9 @@ pub(crate) fn reject_runtime(
         None,
     );
     record.reason = Some(reason);
+    // The device agent reports only a record that carries an update id. A new
+    // one, so an open trial never takes this record for its own decision.
+    record.update_id = Some(uuid::Uuid::new_v4().to_string());
     outcome::record_best_effort(base_dir, &record);
 
     Ok(RejectedRuntime {
@@ -1387,6 +1390,19 @@ mod tests {
         assert_eq!(rec.kind, Some(crate::outcome::UpdateKind::Runtime));
         assert_eq!(rec.runtime_id.as_deref(), Some("r2-bbbb"));
         assert_eq!(rec.reason.as_deref(), Some("camera check failed"));
+        assert!(rec.update_id.is_some_and(|id| !id.is_empty()));
+    }
+
+    #[test]
+    fn runtime_reject_gives_each_record_a_new_update_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        install_runtime(tmp.path(), "r2-bbbb");
+        let reject = || {
+            reject_runtime(tmp.path(), "r2-bbbb", None).unwrap();
+            last_outcome(tmp.path()).unwrap().update_id.unwrap()
+        };
+
+        assert_ne!(reject(), reject());
     }
 
     #[test]
