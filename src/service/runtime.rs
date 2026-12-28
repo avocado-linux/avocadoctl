@@ -742,7 +742,13 @@ fn activate_with_trial(
     let previous_runtime_id = RuntimeManifest::load_active(base_dir)
         .map(|active| active.id)
         .filter(|id| *id != manifest.id);
-    let began = begin(base_dir, manifest, previous_runtime_id.as_deref(), host);
+    let began = begin(
+        base_dir,
+        manifest,
+        previous_runtime_id.as_deref(),
+        None,
+        host,
+    );
     if let Err(e) = staging::activate_runtime(&manifest.id, base_dir) {
         if matches!(began, Begin::Started(_)) {
             let _ = crate::os_update::clear_pending_update_at(
@@ -974,7 +980,7 @@ fn runtime_requires_os_change(
 
     // Mark the runtime as pending — it will be promoted to active on next boot
     // after the OS build ID is verified.
-    crate::os_update::set_pending_runtime_id(&manifest.id, base_dir).map_err(|e| {
+    crate::os_update::set_pending_runtime_id(&manifest.id, None, base_dir).map_err(|e| {
         AvocadoError::StagingFailed {
             reason: format!("Failed to set pending runtime: {e}"),
         }

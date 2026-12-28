@@ -55,6 +55,10 @@ pub struct OutcomeRecord {
     /// The `update_id` of the marker this outcome was recorded for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_id: Option<String>,
+    /// The `deployment_id` of that marker, for the server to match the outcome
+    /// with the deployment that caused it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +90,7 @@ impl OutcomeRecord {
             recorded_at_unix,
             boot_id,
             update_id: None,
+            deployment_id: None,
             runtime_id: None,
             previous_runtime_id: None,
             kind: None,
@@ -127,6 +132,7 @@ impl OutcomeRecord {
         record.previous_slot = Some(marker.previous_slot.clone());
         record.new_slot = marker.new_slot.clone();
         record.update_id = marker.update_id.clone();
+        record.deployment_id = marker.deployment_id.clone();
         record
     }
 }
@@ -232,6 +238,7 @@ mod tests {
             recorded_at_unix: 1_700_000_000,
             boot_id: Some("boot-1".to_string()),
             update_id: None,
+            deployment_id: None,
             runtime_id: None,
             previous_runtime_id: None,
             kind: None,

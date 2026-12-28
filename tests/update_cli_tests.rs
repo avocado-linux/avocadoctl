@@ -320,7 +320,7 @@ impl TrialRig {
             "os_build_id": "os-1", "verify": null, "previous_slot": "",
             "format_version": 2, "kind": "runtime", "phase": "trial",
             "runtime_id": "r2", "previous_runtime_id": "r1", "update_id": "u-2",
-            "health": health("false", 1),
+            "deployment_id": "dep-1", "health": health("false", 1),
         });
         fs::write(marker_path(base), marker.to_string()).unwrap();
 
@@ -409,6 +409,20 @@ fn runtime_trial_rollback_restarts_the_units_of_the_restored_runtime() {
         .position(|c| c == "mock-systemctl restart app.service")
         .unwrap_or_else(|| panic!("the unit was not restarted: {calls:?}, {out:?}"));
     assert!(merge < restart, "{calls:?}");
+}
+
+#[test]
+fn runtime_trial_outcome_carries_the_deployment_id_of_its_marker() {
+    for (active, outcome) in [("r2", "rolled_back"), ("r1", "interrupted")] {
+        let rig = TrialRig::new(active);
+
+        let out = rig.run_gate();
+
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let status = status_json(rig.base());
+        assert_eq!(status["outcome"], outcome, "{status}");
+        assert_eq!(status["deployment_id"], "dep-1", "{status}");
+    }
 }
 
 #[test]

@@ -572,7 +572,7 @@ fn handle_activate(matches: &ArgMatches, config: &Config, output: &OutputManager
                 std::process::exit(1);
             }
 
-            if let Err(e) = crate::os_update::set_pending_runtime_id(&matched.id, base_path) {
+            if let Err(e) = crate::os_update::set_pending_runtime_id(&matched.id, None, base_path) {
                 output.error(
                     "Runtime Activate",
                     &format!("Failed to set pending runtime: {e}"),
