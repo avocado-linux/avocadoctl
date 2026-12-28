@@ -152,7 +152,10 @@ needs no OS change, it is put on trial without a reboot:
    `avocado-update-health.service` is started. It is not started earlier,
    because until then the services of the replaced runtime are still running and
    the gate would judge those. A refresh that failed can leave them running
-   too, so a condition that the replaced runtime also meets can still pass.
+   too, so its error is first stored in the marker (`reject_reason`) and the
+   gate fails the trial on it without checking any condition. The recorded
+   `reason` is `extension refresh failed: <error>`. If the error cannot be
+   stored, the gate is not started and the trial stays open.
 4. On a pass the gate records `verified`. On a failure it makes the previous
    runtime active again, refreshes the extensions and their services the same
    way, and records `rolled_back`. No slot action runs and nothing reboots.
@@ -263,7 +266,7 @@ null}`); an unreadable file is an error that names the file.
 |---------|---------|
 | `verified` | The update committed. `note` is `gate unavailable`, `trial unavailable` or `no conditions` when no health trial ran. |
 | `commit_failed` | Written by earlier releases when a commit action failed after the conditions held. A failed commit now rolls back and records `rolled_back` with the note `commit failed`. |
-| `rolled_back` | The update was undone and the boot target moved; the device rebooted (a streamed refusal rolls back in the running OS and does not reboot). `reason` is the failing condition, `commit failed: <error>` (with the note `commit failed`), `booted OS does not match the pending update`, `stream digest mismatch`, or `stream refused after an activating write: <error>`. For a runtime trial, the previous runtime is active again and nothing rebooted. |
+| `rolled_back` | The update was undone and the boot target moved; the device rebooted (a streamed refusal rolls back in the running OS and does not reboot). `reason` is the failing condition, `commit failed: <error>` (with the note `commit failed`), `booted OS does not match the pending update`, `stream digest mismatch`, or `stream refused after an activating write: <error>`. For a runtime trial, the previous runtime is active again and nothing rebooted; `reason` is the failing condition or `extension refresh failed: <error>`. |
 | `rollback_failed` | The rollback actions failed, or for a runtime trial the previous runtime could not be activated or its extensions could not be refreshed. `reason` is `<why the rollback started>; rollback failed: <error>`. |
 | `interrupted` | The update was interrupted while writing, before the slot was activated. For a runtime trial, the trial runtime was not the active one when the gate ran, so its health was not judged. |
 | `failed_no_rollback` | The update failed but the marker had no rollback actions, so the boot target did not move. For a runtime trial, the previous runtime is not on disk or there was none, so the trial runtime stays active. |

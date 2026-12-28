@@ -136,7 +136,9 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   `kind` runtime and phase `trial`, the active runtime is switched, and
   `avocado-update-health.service` judges the new runtime with no reboot. A pass
   records `verified`; a failure re-activates the previous runtime and refreshes
-  the extensions, and records `rolled_back` with the failing condition. A
+  the extensions, and records `rolled_back` with the failing condition. An
+  extension refresh that fails after the switch fails the trial the same way,
+  with the reason `extension refresh failed: <error>`. A
   previous runtime that is gone records `failed_no_rollback` and keeps the
   trial runtime, and a failed re-activation records `rollback_failed`. A
   runtime without `health` activates as before, and so does one activated when
