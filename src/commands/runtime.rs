@@ -369,6 +369,19 @@ fn handle_add(matches: &ArgMatches, config: &Config, output: &OutputManager) {
                 println!();
                 output.success("Runtime Add", "Runtime added successfully.");
             }
+            Ok(UpdateOutcome::ActivatedOnTrial(trial)) => {
+                if let Err(e) = crate::service::runtime::refresh_activated(
+                    config,
+                    RuntimeManifest::load_active(base_path),
+                    Some(trial),
+                    &crate::runtime_trial::SystemHost,
+                ) {
+                    output.error("Runtime Add", &format!("{e}"));
+                    std::process::exit(1);
+                }
+                println!();
+                output.success("Runtime Add", "Runtime added successfully.");
+            }
             Err(e) => {
                 println!();
                 output.error("Runtime Add", &format!("{e}"));
