@@ -157,6 +157,15 @@ fn acquire_gate_lock(base_dir: &Path) -> Result<File, String> {
     }
 }
 
+/// The runtime on trial. The boot pass moves an OS trial's runtime to
+/// `promoted_runtime_id`.
+fn trial_runtime_id(marker: &PendingUpdate) -> Option<&str> {
+    marker
+        .runtime_id
+        .as_deref()
+        .or(marker.promoted_runtime_id.as_deref())
+}
+
 /// Render the recorded outcome of the last update. A missing record is not an
 /// error; an unreadable one is.
 pub fn render_status(base_dir: &Path, json: bool) -> Result<String, String> {
@@ -185,8 +194,8 @@ pub fn render_status(base_dir: &Path, json: bool) -> Result<String, String> {
         let obj = value.as_object_mut().expect("outcome is an object");
         if let Some(m) = &trial {
             let mut t = serde_json::Map::new();
-            if let Some(id) = &m.runtime_id {
-                t.insert("runtime_id".into(), id.clone().into());
+            if let Some(id) = trial_runtime_id(m) {
+                t.insert("runtime_id".into(), id.into());
             }
             if let Some(id) = &m.update_id {
                 t.insert("update_id".into(), id.clone().into());
@@ -236,7 +245,7 @@ pub fn render_status(base_dir: &Path, json: bool) -> Result<String, String> {
             .unwrap_or_default();
         out.push_str(&format!(
             "\nTrial: runtime {} (update {}, {kind})",
-            m.runtime_id.as_deref().unwrap_or("unknown"),
+            trial_runtime_id(m).unwrap_or("unknown"),
             m.update_id.as_deref().unwrap_or("unknown"),
         ));
     }
@@ -529,6 +538,27 @@ mod tests {
         assert_eq!(
             v["trial"],
             serde_json::json!({"runtime_id": "r2", "update_id": "u-2", "kind": "runtime"})
+        );
+    }
+
+    #[test]
+    fn status_trial_of_an_os_update_names_the_promoted_runtime() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            os_update::pending_update_path_in(dir.path()),
+            r#"{"os_build_id":"b","verify":null,"previous_slot":"a","phase":"trial",
+                "promoted_runtime_id":"r2","previous_runtime_id":"r1","update_id":"u-2"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            status_json(dir.path())["trial"],
+            serde_json::json!({"runtime_id": "r2", "update_id": "u-2", "kind": "os"})
+        );
+        let text = render_status(dir.path(), false).unwrap();
+        assert!(
+            text.contains("Trial: runtime r2 (update u-2, os)"),
+            "{text}"
         );
     }
 
