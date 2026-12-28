@@ -586,6 +586,7 @@ fn activate_runtime_with_hosts(
     }
     refuse_rejected_runtime(base_path, &matched.id)?;
     if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, matched)? {
+        drop(lock);
         return resumed_or_no_op();
     }
     // Read the setting as the file holds it now, before the OS is written.
@@ -2053,6 +2054,7 @@ mod runtime_trial_tests {
             let vars = [
                 ("PATH", path),
                 ("AVOCADO_TEST_MODE", "1".into()),
+                ("AVOCADO_MERGED_ROOT", base.join("merged").into_os_string()),
                 ("AVOCADO_TEST_TMPDIR", base.join("tmp").into_os_string()),
             ];
             std::fs::create_dir_all(base.join("tmp")).unwrap();
@@ -2102,6 +2104,9 @@ mod runtime_trial_tests {
         base: PathBuf,
         gate: GateState,
         calls: Calls,
+        /// Another activation of this runtime that ends during the gate probe.
+        /// The gate start then notes whether the update lock is free.
+        switched_by_another: Option<&'static str>,
     }
 
     /// Shared with the clone the streaming paths move into their thread.
@@ -2120,6 +2125,7 @@ mod runtime_trial_tests {
                 base: base.to_path_buf(),
                 gate: GateState::Enabled,
                 calls: Calls::default(),
+                switched_by_another: None,
             }
         }
 
@@ -2139,12 +2145,24 @@ mod runtime_trial_tests {
         }
 
         fn gate_running(&self) -> bool {
+            if let Some(id) = self.switched_by_another {
+                staging::activate_runtime(id, &self.base).unwrap();
+            }
             false
         }
 
         fn start_gate_unit(&self) -> Result<(), String> {
             self.snapshot("start");
             append(&self.base.join("tool-calls"), "start gate");
+            if self.switched_by_another.is_some() {
+                // Retried: a child forked by another test can hold a released
+                // lock for a moment.
+                let free = (0..50).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    update::acquire_update_lock(&self.base).is_ok()
+                });
+                append(&self.base.join("lock"), if free { "free" } else { "held" });
+            }
             Ok(())
         }
     }
@@ -2353,6 +2371,55 @@ mod runtime_trial_tests {
 
             assert_gate_started_after_the_merge(tmp.path(), name);
             assert_eq!(std::fs::read(&marker).unwrap(), before, "{name}");
+        }
+    }
+
+    #[test]
+    fn runtime_trial_activate_resumed_refresh_does_not_hold_the_update_lock() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = health_base();
+        plant_marker(tmp.path(), "runtime", "trial", "rt-new");
+        let _tools = MockTools::install(tmp.path());
+        let mut host = Host::new(tmp.path());
+        host.switched_by_another = Some("rt-new");
+
+        activate_runtime_with_hosts("rt-new", None, &config, &SystemReboot, &host).unwrap();
+
+        assert_gate_started_after_the_merge(tmp.path(), "activate");
+        let lock = std::fs::read_to_string(tmp.path().join("lock")).unwrap();
+        assert_eq!(lock, "free\n");
+    }
+
+    #[test]
+    fn runtime_trial_of_a_first_runtime_starts_its_units_before_the_gate() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS.into_iter().take(2) {
+            let (tmp, config) = base(&[("rt-new", true)], None);
+            let manifest = manifest_json("rt-new", true).replace(
+                r#""extensions":[]"#,
+                r#""extensions":[{"name":"app","version":"1.0"}]"#,
+            );
+            let staged = tmp.path().join("runtimes/rt-new/manifest.json");
+            std::fs::write(staged, manifest).unwrap();
+            std::fs::create_dir_all(tmp.path().join("images")).unwrap();
+            std::fs::write(tmp.path().join("images/app-1.0.raw"), "app").unwrap();
+            let releases = tmp.path().join("merged/usr/lib/extension-release.d");
+            std::fs::create_dir_all(&releases).unwrap();
+            std::fs::write(
+                releases.join("extension-release.app-1.0"),
+                "AVOCADO_ENABLE_SERVICES=\"app.service\"\n",
+            )
+            .unwrap();
+            let _tools = MockTools::install(tmp.path());
+
+            call(tmp.path(), &config, &Host::new(tmp.path())).unwrap();
+
+            assert_gate_started_after_the_merge(tmp.path(), name);
+            let calls = std::fs::read_to_string(tmp.path().join("tool-calls")).unwrap();
+            assert!(
+                calls.contains("mock-systemctl restart\n"),
+                "{name}: {calls}"
+            );
         }
     }
 

@@ -5,7 +5,6 @@
 //! behind [`RuntimeTrialHost`] so the policy runs against a fake in tests.
 
 use crate::boot_verify::{gate_unit_state, GateState};
-use crate::health_gate::{HealthHost, SystemHealthHost};
 use crate::manifest::{RuntimeManifest, RUNTIMES_DIR_NAME};
 use crate::os_update::{
     load_pending_update_from, pending_update_path_in, write_pending_update_at, PendingLoad,
@@ -16,7 +15,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 const GATE_UNIT: &str = "avocado-update-health.service";
 const GATE_UNAVAILABLE: &str = "gate unavailable";
@@ -57,7 +55,9 @@ impl TrialRefresh {
 
     /// The runtime to compare the refresh against: `active_before`, except on a
     /// resumed trial, where the trial runtime was already active and the marker
-    /// names the runtime it replaced.
+    /// names the runtime it replaced. With no replaced runtime at all it is the
+    /// trial runtime without its extensions: a refresh starts services only
+    /// when it has a runtime to compare with, and the gate needs them running.
     pub fn previous(
         &self,
         base: &Path,
@@ -67,6 +67,11 @@ impl TrialRefresh {
             .as_ref()
             .and_then(|id| RuntimeManifest::load_from(&base.join(RUNTIMES_DIR_NAME).join(id)))
             .or(active_before)
+            .or_else(|| {
+                let mut bare = RuntimeManifest::load_active(base)?;
+                bare.extensions.clear();
+                Some(bare)
+            })
     }
 
     /// The refresh returned: start the gate.
@@ -117,6 +122,16 @@ pub trait RuntimeTrialHost {
     fn start_gate_unit(&self) -> Result<(), String>;
 }
 
+/// Whether `systemctl show` reports the gate unit as neither running nor about
+/// to run. An answer without a state does not count as idle.
+fn gate_is_idle(shown: &str) -> bool {
+    let value = |key: &str| shown.lines().find_map(|line| line.strip_prefix(key));
+    // A start job still in the queue, as early in a boot, leaves the state
+    // `inactive`.
+    let queued = !matches!(value("Job="), None | Some("" | "0"));
+    !queued && matches!(value("ActiveState="), Some("inactive" | "failed"))
+}
+
 #[derive(Clone, Copy)]
 pub struct SystemHost;
 
@@ -126,8 +141,17 @@ impl RuntimeTrialHost for SystemHost {
     }
 
     fn gate_running(&self) -> bool {
-        let state = SystemHealthHost::new().unit_state(GATE_UNIT, Duration::from_secs(5));
-        !matches!(state.as_str(), "inactive" | "failed")
+        let shown = Command::new("systemctl")
+            .args([
+                "show",
+                "--property=ActiveState",
+                "--property=Job",
+                GATE_UNIT,
+            ])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        !gate_is_idle(&shown)
     }
 
     fn start_gate_unit(&self) -> Result<(), String> {
@@ -222,18 +246,24 @@ pub fn begin(
 /// of the replaced runtime. When the trial runtime is not even active there is
 /// nothing to refresh, and the gate is started here to close the trial.
 pub fn resume(base: &Path, runtime_id: &str, host: &impl RuntimeTrialHost) -> Option<TrialRefresh> {
-    let PendingLoad::Present(marker) = load_pending_update_from(&pending_update_path_in(base))
-    else {
-        return None;
+    let open_trial = || match load_pending_update_from(&pending_update_path_in(base)) {
+        PendingLoad::Present(m)
+            if m.is_runtime_trial() && m.runtime_id.as_deref() == Some(runtime_id) =>
+        {
+            Some(m)
+        }
+        _ => None,
     };
-    if !marker.is_runtime_trial() || marker.runtime_id.as_deref() != Some(runtime_id) {
-        return None;
-    }
+    let marker = open_trial()?;
     let refresh = TrialRefresh::claim(
         marker.update_id.as_deref().unwrap_or_default(),
         marker.previous_runtime_id,
     )?;
     if host.gate_running() {
+        return None;
+    }
+    // The gate may have decided the trial between the first read and the claim.
+    if open_trial()?.update_id != marker.update_id {
         return None;
     }
     let active = RuntimeManifest::load_active(base).map(|m| m.id);
@@ -277,6 +307,8 @@ mod tests {
     struct FakeHost {
         gate: GateState,
         running: bool,
+        /// A gate run that ends, and clears its marker, just before the probe.
+        ends_before_probe: Option<std::path::PathBuf>,
         start_error: Option<String>,
         starts: RefCell<u32>,
     }
@@ -286,6 +318,7 @@ mod tests {
             Self {
                 gate,
                 running: false,
+                ends_before_probe: None,
                 start_error: None,
                 starts: RefCell::new(0),
             }
@@ -297,6 +330,9 @@ mod tests {
             self.gate
         }
         fn gate_running(&self) -> bool {
+            if let Some(marker) = &self.ends_before_probe {
+                std::fs::remove_file(marker).unwrap();
+            }
             self.running
         }
         fn start_gate_unit(&self) -> Result<(), String> {
@@ -496,6 +532,26 @@ mod tests {
         assert_eq!(active.as_ref().map(|m| m.id.as_str()), Some("r2"));
         let previous = resumed.previous(dir.path(), active);
         assert_eq!(previous.map(|m| m.id).as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn runtime_trial_resume_does_nothing_when_the_trial_ended_meanwhile() {
+        let mut host = FakeHost::new(GateState::Enabled);
+        let (dir, cut_short) = open_trial(&host);
+        drop(cut_short);
+        host.ends_before_probe = Some(pending_update_path_in(dir.path()));
+        assert_eq!(resume(dir.path(), "r2", &host), None);
+        assert_eq!(*host.starts.borrow(), 0);
+    }
+
+    #[test]
+    fn a_gate_with_a_queued_start_job_is_not_idle() {
+        assert!(gate_is_idle("ActiveState=inactive\n"));
+        assert!(gate_is_idle("Job=\nActiveState=inactive\n"));
+        assert!(gate_is_idle("Job=0\nActiveState=failed\n"));
+        assert!(!gate_is_idle("Job=412\nActiveState=inactive\n"));
+        assert!(!gate_is_idle("ActiveState=active\n"));
+        assert!(!gate_is_idle(""));
     }
 
     #[test]
