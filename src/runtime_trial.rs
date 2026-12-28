@@ -5,25 +5,89 @@
 //! behind [`RuntimeTrialHost`] so the policy runs against a fake in tests.
 
 use crate::boot_verify::{gate_unit_state, GateState};
-use crate::manifest::RuntimeManifest;
+use crate::health_gate::{HealthHost, SystemHealthHost};
+use crate::manifest::{RuntimeManifest, RUNTIMES_DIR_NAME};
 use crate::os_update::{
     load_pending_update_from, pending_update_path_in, write_pending_update_at, PendingLoad,
     PendingUpdate, Phase,
 };
 use crate::outcome::{self, Outcome, OutcomeRecord, UpdateKind};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 const GATE_UNIT: &str = "avocado-update-health.service";
 const GATE_UNAVAILABLE: &str = "gate unavailable";
 
+/// Update ids of the trials whose extension refresh is running. The daemon is
+/// the one process that activates runtimes on a device, so a crash empties it
+/// and a retry can take the refresh over.
+static REFRESHING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn refreshing() -> MutexGuard<'static, BTreeSet<String>> {
+    REFRESHING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The extension refresh an open trial still waits for.
+///
+/// Until the refresh returns, the services of the replaced runtime keep
+/// running, and a gate started now would judge those. The holder refreshes the
+/// extensions and then calls [`TrialRefresh::finish`], whether the refresh
+/// succeeded or not.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "the gate starts only when the refresh is finished"]
+pub struct TrialRefresh {
+    update_id: String,
+    /// The replaced runtime, when this takes over a refresh that was cut short.
+    resumed_from: Option<String>,
+}
+
+impl TrialRefresh {
+    /// `None` when the refresh of this trial is already running.
+    fn claim(update_id: &str, resumed_from: Option<String>) -> Option<Self> {
+        refreshing()
+            .insert(update_id.to_string())
+            .then(|| TrialRefresh {
+                update_id: update_id.to_string(),
+                resumed_from,
+            })
+    }
+
+    /// The runtime to compare the refresh against: `active_before`, except on a
+    /// resumed trial, where the trial runtime was already active and the marker
+    /// names the runtime it replaced.
+    pub fn previous(
+        &self,
+        base: &Path,
+        active_before: Option<RuntimeManifest>,
+    ) -> Option<RuntimeManifest> {
+        self.resumed_from
+            .as_ref()
+            .and_then(|id| RuntimeManifest::load_from(&base.join(RUNTIMES_DIR_NAME).join(id)))
+            .or(active_before)
+    }
+
+    /// The refresh returned: start the gate.
+    pub fn finish(self, host: &impl RuntimeTrialHost) {
+        start_gate(host);
+    }
+}
+
+impl Drop for TrialRefresh {
+    fn drop(&mut self) {
+        refreshing().remove(&self.update_id);
+    }
+}
+
 /// What `begin` decided for a runtime about to be activated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Begin {
     /// The manifest declares no health: activate as before, nothing written.
     Skipped,
     /// A runtime-kind marker in phase `trial` was written.
-    Started,
+    Started(TrialRefresh),
     /// The gate unit cannot run: activate without a trial. Carries the
     /// `verified` record to write once the activation has succeeded, so a
     /// failed activation leaves no record for a runtime that never went live.
@@ -31,25 +95,39 @@ pub enum Begin {
 }
 
 impl Begin {
-    /// Record the untried activation. Call only after the runtime is active.
-    pub fn record_after_activation(&self, base: &Path) {
-        if let Begin::GateUnavailable(rec) = self {
-            outcome::record_best_effort(base, rec);
+    /// Call only after the runtime is active: record an untried activation, or
+    /// hand over the refresh the trial waits for.
+    pub fn activated(self, base: &Path) -> Option<TrialRefresh> {
+        match self {
+            Begin::Skipped => None,
+            Begin::Started(refresh) => Some(refresh),
+            Begin::GateUnavailable(rec) => {
+                outcome::record_best_effort(base, &rec);
+                None
+            }
         }
     }
 }
 
 pub trait RuntimeTrialHost {
     fn gate_state(&self) -> GateState;
+    /// Whether a gate run is in progress.
+    fn gate_running(&self) -> bool;
     /// Ask systemd to start the gate unit, without waiting for it to finish.
     fn start_gate_unit(&self) -> Result<(), String>;
 }
 
+#[derive(Clone, Copy)]
 pub struct SystemHost;
 
 impl RuntimeTrialHost for SystemHost {
     fn gate_state(&self) -> GateState {
         gate_unit_state()
+    }
+
+    fn gate_running(&self) -> bool {
+        let state = SystemHealthHost::new().unit_state(GATE_UNIT, Duration::from_secs(5));
+        !matches!(state.as_str(), "inactive" | "failed")
     }
 
     fn start_gate_unit(&self) -> Result<(), String> {
@@ -70,7 +148,7 @@ impl RuntimeTrialHost for SystemHost {
 /// Call before the active runtime changes. A marker that cannot be written is
 /// treated like an unavailable gate: the runtime is activated untried and the
 /// caller records `verified` with the same note once the activation succeeded
-/// ([`Begin::record_after_activation`]), because activating it under a trial
+/// ([`Begin::activated`]), because activating it under a trial
 /// nothing can decide would leave the update refused forever.
 pub fn begin(
     base: &Path,
@@ -97,6 +175,9 @@ pub fn begin(
         );
         return Begin::GateUnavailable(unavailable_record());
     }
+    let update_id = uuid::Uuid::new_v4().to_string();
+    // Before the marker is on disk, so no retry finds the trial unclaimed.
+    let refresh = TrialRefresh::claim(&update_id, None).expect("a new update id is unclaimed");
     let marker = PendingUpdate {
         os_build_id: manifest
             .os_bundle
@@ -116,7 +197,7 @@ pub fn begin(
         phase: Phase::Trial,
         health: Some(health.clone()),
         previous_runtime_id: previous_runtime_id.map(str::to_string),
-        update_id: Some(uuid::Uuid::new_v4().to_string()),
+        update_id: Some(update_id),
         reject_reason: None,
         promoted_runtime_id: None,
         applied_boot_id: None,
@@ -129,12 +210,41 @@ pub fn begin(
         );
         return Begin::GateUnavailable(unavailable_record());
     }
-    Begin::Started
+    Begin::Started(refresh)
+}
+
+/// Answer a retry of `runtime_id` while its trial is open. `None` when there is
+/// nothing to redo: another trial, a refresh still running, or a gate already
+/// judging. Otherwise the activation was cut short before its gate started, and
+/// the caller redoes the refresh: starting the gate alone could judge services
+/// of the replaced runtime. When the trial runtime is not even active there is
+/// nothing to refresh, and the gate is started here to close the trial.
+pub fn resume(base: &Path, runtime_id: &str, host: &impl RuntimeTrialHost) -> Option<TrialRefresh> {
+    let PendingLoad::Present(marker) = load_pending_update_from(&pending_update_path_in(base))
+    else {
+        return None;
+    };
+    if !marker.is_runtime_trial() || marker.runtime_id.as_deref() != Some(runtime_id) {
+        return None;
+    }
+    let refresh = TrialRefresh::claim(
+        marker.update_id.as_deref().unwrap_or_default(),
+        marker.previous_runtime_id,
+    )?;
+    if host.gate_running() {
+        return None;
+    }
+    let active = RuntimeManifest::load_active(base).map(|m| m.id);
+    if active.as_deref() != Some(runtime_id) {
+        refresh.finish(host);
+        return None;
+    }
+    Some(refresh)
 }
 
 /// Ask the host to start the gate. A failed request is logged, never an error:
 /// the marker is on disk, so the next boot's gate run still decides the trial.
-pub fn start_gate(host: &impl RuntimeTrialHost) {
+fn start_gate(host: &impl RuntimeTrialHost) {
     if let Err(e) = host.start_gate_unit() {
         eprintln!("warning: could not start {GATE_UNIT}: {e}");
     }
@@ -164,6 +274,7 @@ mod tests {
 
     struct FakeHost {
         gate: GateState,
+        running: bool,
         start_error: Option<String>,
         starts: RefCell<u32>,
     }
@@ -172,6 +283,7 @@ mod tests {
         fn new(gate: GateState) -> Self {
             Self {
                 gate,
+                running: false,
                 start_error: None,
                 starts: RefCell::new(0),
             }
@@ -181,6 +293,9 @@ mod tests {
     impl RuntimeTrialHost for FakeHost {
         fn gate_state(&self) -> GateState {
             self.gate
+        }
+        fn gate_running(&self) -> bool {
+            self.running
         }
         fn start_gate_unit(&self) -> Result<(), String> {
             *self.starts.borrow_mut() += 1;
@@ -238,7 +353,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Enabled);
         let result = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
-        assert_eq!(result, Begin::Started);
+        assert!(matches!(result, Begin::Started(_)), "{result:?}");
         let PendingLoad::Present(m) = marker(dir.path()) else {
             panic!("marker missing");
         };
@@ -261,9 +376,9 @@ mod tests {
             PendingLoad::Present(m) => m.update_id.unwrap(),
             _ => panic!("marker missing"),
         };
-        begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
         let first = id_of(&dir);
-        begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
         assert_ne!(first, id_of(&dir));
     }
 
@@ -275,7 +390,7 @@ mod tests {
         assert!(matches!(result, Begin::GateUnavailable(_)), "{result:?}");
         assert!(matches!(marker(dir.path()), PendingLoad::Missing));
         assert!(matches!(outcome_of(dir.path()), Loaded::Missing));
-        result.record_after_activation(dir.path());
+        assert_eq!(result.activated(dir.path()), None);
         let Loaded::Present(rec) = outcome_of(dir.path()) else {
             panic!("outcome missing");
         };
@@ -299,14 +414,31 @@ mod tests {
     fn runtime_trial_begin_never_starts_the_gate_itself() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Enabled);
-        begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
         assert_eq!(*host.starts.borrow(), 0);
     }
 
+    /// `r2` active in its open trial over `r1`, and the refresh it waits for.
+    fn open_trial(host: &FakeHost) -> (TempDir, TrialRefresh) {
+        let dir = TempDir::new().unwrap();
+        for id in ["r1", "r2"] {
+            let rt = dir.path().join("runtimes").join(id);
+            std::fs::create_dir_all(&rt).unwrap();
+            let json = serde_json::to_string(&manifest(id, true)).unwrap();
+            std::fs::write(rt.join("manifest.json"), json).unwrap();
+        }
+        let began = begin(dir.path(), &manifest("r2", true), Some("r1"), host);
+        crate::staging::activate_runtime("r2", dir.path()).unwrap();
+        let refresh = began.activated(dir.path()).expect("a trial was started");
+        (dir, refresh)
+    }
+
     #[test]
-    fn runtime_trial_begin_start_gate_requests_one_start() {
+    fn runtime_trial_begin_finishing_the_refresh_requests_one_start() {
         let host = FakeHost::new(GateState::Enabled);
-        start_gate(&host);
+        let (_dir, refresh) = open_trial(&host);
+        assert_eq!(*host.starts.borrow(), 0);
+        refresh.finish(&host);
         assert_eq!(*host.starts.borrow(), 1);
     }
 
@@ -314,15 +446,58 @@ mod tests {
     fn runtime_trial_begin_failed_start_request_does_not_panic_or_return_an_error() {
         let mut host = FakeHost::new(GateState::Enabled);
         host.start_error = Some("refused".to_string());
-        start_gate(&host);
+        let (_dir, refresh) = open_trial(&host);
+        refresh.finish(&host);
         assert_eq!(*host.starts.borrow(), 1);
+    }
+
+    #[test]
+    fn runtime_trial_resume_is_refused_while_the_first_refresh_runs() {
+        let host = FakeHost::new(GateState::Enabled);
+        let (dir, _running) = open_trial(&host);
+        assert_eq!(resume(dir.path(), "r2", &host), None);
+        assert_eq!(*host.starts.borrow(), 0);
+    }
+
+    #[test]
+    fn runtime_trial_resume_is_refused_while_the_gate_runs() {
+        let mut host = FakeHost::new(GateState::Enabled);
+        host.running = true;
+        let (dir, refresh) = open_trial(&host);
+        refresh.finish(&host);
+        assert_eq!(resume(dir.path(), "r2", &host), None);
+        assert_eq!(*host.starts.borrow(), 1);
+    }
+
+    #[test]
+    fn runtime_trial_resume_takes_over_a_refresh_that_was_cut_short() {
+        let host = FakeHost::new(GateState::Enabled);
+        let (dir, cut_short) = open_trial(&host);
+        drop(cut_short);
+
+        let resumed = resume(dir.path(), "r2", &host).expect("the refresh is still owed");
+
+        assert_eq!(*host.starts.borrow(), 0, "the gate waits for the refresh");
+        let active = RuntimeManifest::load_active(dir.path());
+        assert_eq!(active.as_ref().map(|m| m.id.as_str()), Some("r2"));
+        let previous = resumed.previous(dir.path(), active);
+        assert_eq!(previous.map(|m| m.id).as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn runtime_trial_resume_only_answers_for_the_trial_runtime() {
+        let host = FakeHost::new(GateState::Enabled);
+        let (dir, cut_short) = open_trial(&host);
+        drop(cut_short);
+        assert_eq!(resume(dir.path(), "r1", &host), None);
+        assert_eq!(*host.starts.borrow(), 0);
     }
 
     #[test]
     fn runtime_trial_begin_refusal_names_the_trial_runtime() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Enabled);
-        begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
         assert_eq!(
             refusal(dir.path()).as_deref(),
             Some("runtime r2 is in its health trial")
@@ -339,7 +514,7 @@ mod tests {
     fn runtime_trial_begin_refusal_is_none_for_an_os_marker() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Enabled);
-        begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
         let path = pending_update_path_in(dir.path());
         let PendingLoad::Present(mut m) = load_pending_update_from(&path) else {
             panic!("marker missing");

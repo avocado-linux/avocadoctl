@@ -70,18 +70,21 @@ fn os_update_failure(context: &str, e: crate::os_update::OsUpdateError) -> Updat
 
 /// What a `perform_update` call actually did.
 ///
-/// Callers must treat these differently: only `Activated` warrants an extension
-/// refresh. Returning a bare bool made `AlreadyCurrent` indistinguishable from
-/// `Activated`, so a wholly redundant update still refreshed extensions — which
-/// tears down and re-merges every sysext/confext, including the one the calling
-/// agent is running from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Callers must treat these differently: only `Activated` and
+/// `ActivatedOnTrial` warrant an extension refresh. Returning a bare bool made
+/// `AlreadyCurrent` indistinguishable from `Activated`, so a wholly redundant
+/// update still refreshed extensions — which tears down and re-merges every
+/// sysext/confext, including the one the calling agent is running from.
+#[derive(Debug, PartialEq, Eq)]
 pub enum UpdateOutcome {
     /// An OS bundle was applied. Reboot to activate it; the runtime is staged
     /// and will be promoted after the OS build id is verified on next boot.
     RebootRequired,
     /// A new runtime was staged and activated. Refresh extensions.
     Activated,
+    /// Like `Activated`, for a runtime now in its health trial. Refresh
+    /// extensions, then finish the carried refresh, which starts the gate.
+    ActivatedOnTrial(crate::runtime_trial::TrialRefresh),
     /// The requested runtime is already active and intact. Nothing changed, so
     /// callers must not refresh.
     AlreadyCurrent,
@@ -568,7 +571,8 @@ fn run_update(
         }
     }
     // While a runtime is in its health trial, re-applying that runtime is a
-    // no-op answered as such, and every other runtime (needing an OS change or
+    // no-op answered as such, unless the activation was cut short before its
+    // gate started, and every other runtime (needing an OS change or
     // not) is refused. Same position and guarantees as the pending-reboot check
     // above: after the metadata chain, before any image fetch, nothing written.
     if let Ok(content) = fs::read_to_string(staging_dir.join("manifest.json")) {
@@ -582,6 +586,15 @@ fn run_update(
                     _ => None,
                 };
                 if trial_runtime.as_deref() == Some(manifest.id.as_str()) {
+                    if let Some(refresh) =
+                        crate::runtime_trial::resume(base_dir, &manifest.id, host)
+                    {
+                        println!(
+                            "  Runtime {} is in its health trial, but its extension refresh did not finish; refreshing again.",
+                            short_runtime_id(&manifest.id)
+                        );
+                        return Ok((UpdateOutcome::ActivatedOnTrial(refresh), accepted));
+                    }
                     println!(
                         "  Runtime {} is in its health trial, nothing to do.",
                         short_runtime_id(&manifest.id)
@@ -1125,7 +1138,8 @@ fn finish_update(
     } else {
         // No OS update — activate the runtime immediately. A runtime that
         // declares health is activated under a trial: the marker goes down
-        // before the active runtime switches and the gate starts after.
+        // before the active runtime switches, and the caller starts the gate
+        // once it has refreshed the extensions.
         let previous_runtime_id = RuntimeManifest::load_active(base_dir)
             .map(|active| active.id)
             .filter(|id| *id != new_manifest.id);
@@ -1136,7 +1150,7 @@ fn finish_update(
             host,
         );
         if let Err(e) = staging::activate_runtime(&new_manifest.id, base_dir) {
-            if began == crate::runtime_trial::Begin::Started {
+            if matches!(began, crate::runtime_trial::Begin::Started(_)) {
                 // The marker would name a trial no gate is ever started for.
                 let _ = crate::os_update::clear_pending_update_at(
                     &crate::os_update::pending_update_path_in(base_dir),
@@ -1144,10 +1158,7 @@ fn finish_update(
             }
             return Err(UpdateError::StagingFailed(e.to_string()));
         }
-        began.record_after_activation(base_dir);
-        if began == crate::runtime_trial::Begin::Started {
-            crate::runtime_trial::start_gate(host);
-        }
+        let trial = began.activated(base_dir);
 
         let short_id = &new_manifest.id[..8.min(new_manifest.id.len())];
         println!(
@@ -1155,7 +1166,10 @@ fn finish_update(
             new_manifest.runtime.name, new_manifest.runtime.version,
         );
 
-        Ok(UpdateOutcome::Activated)
+        Ok(match trial {
+            Some(refresh) => UpdateOutcome::ActivatedOnTrial(refresh),
+            None => UpdateOutcome::Activated,
+        })
     }
 }
 
@@ -5260,6 +5274,10 @@ mod tests {
             self.gate
         }
 
+        fn gate_running(&self) -> bool {
+            false
+        }
+
         fn start_gate_unit(&self) -> Result<(), String> {
             self.snapshot("start");
             Ok(())
@@ -5306,7 +5324,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_trial_add_with_health_writes_the_marker_then_activates_then_starts_the_gate() {
+    fn runtime_trial_add_with_health_marks_and_activates_and_leaves_the_gate_to_the_refresh() {
         let repo = TestRepo::new().with_health();
         let tmp = harness_base();
         let old = "0ld-runtime";
@@ -5315,14 +5333,16 @@ mod tests {
 
         let (result, _) = add_with_host(&repo, tmp.path(), &host);
 
-        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+        let UpdateOutcome::ActivatedOnTrial(refresh) = result.unwrap() else {
+            panic!("the activation did not report its trial");
+        };
         let new = repo.runtime_id();
+        let probe = format!("gate_state marker=false active=Some({old:?})");
+        assert_eq!(*host.calls.borrow(), vec![probe.clone()]);
+        refresh.finish(&host);
         assert_eq!(
             *host.calls.borrow(),
-            vec![
-                format!("gate_state marker=false active=Some({old:?})"),
-                format!("start marker=true active=Some({new:?})"),
-            ]
+            vec![probe, format!("start marker=true active=Some({new:?})")]
         );
         let marker = read_marker(tmp.path());
         assert_eq!(marker["kind"], "runtime");
@@ -5419,7 +5439,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_trial_add_resend_of_the_trial_runtime_is_a_no_op_that_fetches_no_image() {
+    fn runtime_trial_add_resend_of_an_inactive_trial_runtime_starts_the_gate_and_fetches_nothing() {
         let body = b"not a real bundle";
         let repo = os_bundle_repo(body).with_health();
         let tmp = marker_base("runtime", "trial", repo.runtime_id());
@@ -5436,7 +5456,34 @@ mod tests {
         );
         assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
         assert!(!tmp.path().join("runtimes").join(repo.runtime_id()).exists());
-        assert!(host.calls.borrow().is_empty(), "{:?}", host.calls);
+        // The switch never happened, so the gate closes the trial as interrupted.
+        assert_eq!(*host.calls.borrow(), vec!["start marker=true active=None"]);
+    }
+
+    #[test]
+    fn runtime_trial_add_resend_redoes_only_a_refresh_that_was_cut_short() {
+        let repo = TestRepo::new().with_health();
+        let tmp = harness_base();
+        let host = TrialHost::new(tmp.path());
+        let (first, _) = add_with_host(&repo, tmp.path(), &host);
+        let first = first.unwrap();
+        let before = fs::read(tmp.path().join("pending-update.json")).unwrap();
+
+        let (during, _) = add_with_host(&repo, tmp.path(), &host);
+        assert_eq!(during.unwrap(), UpdateOutcome::AlreadyCurrent);
+
+        drop(first);
+        let (after, _) = add_with_host(&repo, tmp.path(), &host);
+        let after = after.unwrap();
+        assert!(
+            matches!(after, UpdateOutcome::ActivatedOnTrial(_)),
+            "{after:?}"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("pending-update.json")).unwrap(),
+            before
+        );
+        assert!(host.calls.borrow().iter().all(|c| !c.starts_with("start")));
     }
 
     #[test]

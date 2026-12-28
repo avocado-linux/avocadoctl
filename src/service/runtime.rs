@@ -3,6 +3,7 @@ use crate::config::RebootPolicy;
 use crate::gc;
 use crate::manifest::{RuntimeManifest, IMAGES_DIR_NAME};
 use crate::reboot::{self, RebootHost, SystemReboot};
+use crate::runtime_trial::{self, RuntimeTrialHost, SystemHost, TrialRefresh};
 use crate::service::error::AvocadoError;
 use crate::service::types::{ApplyResult, RuntimeEntry, RuntimeExtensionInfo};
 use crate::update::UpdateOutcome;
@@ -156,7 +157,7 @@ fn apply_update_outcome(
     policy: RebootPolicy,
     override_reboot: Option<bool>,
     host: &impl RebootHost,
-    on_activated: impl FnOnce() -> Result<Vec<String>, AvocadoError>,
+    on_activated: impl FnOnce(Option<TrialRefresh>) -> Result<Vec<String>, AvocadoError>,
 ) -> Result<ApplyResult, AvocadoError> {
     match outcome {
         UpdateOutcome::RebootRequired => Ok(request_os_reboot(
@@ -171,7 +172,11 @@ fn apply_update_outcome(
             reboot_required: false,
         }),
         UpdateOutcome::Activated => Ok(ApplyResult {
-            log: on_activated()?,
+            log: on_activated(None)?,
+            reboot_required: false,
+        }),
+        UpdateOutcome::ActivatedOnTrial(trial) => Ok(ApplyResult {
+            log: on_activated(Some(trial))?,
             reboot_required: false,
         }),
     }
@@ -225,6 +230,17 @@ pub fn add_from_url_streaming(
         eprintln!("✗ Update failed: {e}");
         e
     })?;
+    let refresh = |trial| {
+        if config.auto_gc() {
+            let _ = garbage_collect(config);
+        }
+        no_reboot_stream(refresh_activated_streaming(
+            config,
+            previous,
+            trial,
+            &SystemHost,
+        ))
+    };
 
     match outcome {
         UpdateOutcome::RebootRequired => Ok(reboot_stream(reboot_streaming(
@@ -238,14 +254,8 @@ pub fn add_from_url_streaming(
         UpdateOutcome::AlreadyCurrent => Ok(no_reboot_stream(message_streaming(
             "Runtime already at target version, nothing to do.",
         ))),
-        UpdateOutcome::Activated => {
-            if config.auto_gc() {
-                let _ = garbage_collect(config);
-            }
-            Ok(no_reboot_stream(
-                super::ext::refresh_extensions_streaming_with_previous(config, previous, true),
-            ))
-        }
+        UpdateOutcome::Activated => Ok(refresh(None)),
+        UpdateOutcome::ActivatedOnTrial(trial) => Ok(refresh(Some(trial))),
     }
 }
 
@@ -261,7 +271,7 @@ pub fn add_from_manifest_streaming(
 fn add_from_manifest_streaming_with(
     manifest_path: &str,
     config: &Config,
-    trial_host: &impl crate::runtime_trial::RuntimeTrialHost,
+    trial_host: &(impl RuntimeTrialHost + Clone + Send + 'static),
 ) -> Result<StreamHandle, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
@@ -284,7 +294,8 @@ fn add_from_manifest_streaming_with(
     }
     refuse_rejected_runtime(base_path, &manifest.id)?;
     if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, &manifest)? {
-        return Ok(message_streaming(&trial_runtime_message(&manifest.id)));
+        return Ok(resume_trial_streaming(&manifest.id, config, trial_host)
+            .unwrap_or_else(|| message_streaming(&trial_runtime_message(&manifest.id))));
     }
 
     staging::validate_manifest_images(&manifest, base_path)?;
@@ -299,14 +310,14 @@ fn add_from_manifest_streaming_with(
     }
 
     let previous = RuntimeManifest::load_active(base_path);
-    activate_with_trial(&manifest, base_path, trial_host)?;
+    let trial = activate_with_trial(&manifest, base_path, trial_host)?;
     // The extension refresh can run long; the lock guards only staging and activation.
     drop(lock);
     if config.auto_gc() {
         let _ = garbage_collect(config);
     }
-    Ok(super::ext::refresh_extensions_streaming_with_previous(
-        config, previous, true,
+    Ok(refresh_activated_streaming(
+        config, previous, trial, trial_host,
     ))
 }
 
@@ -330,7 +341,7 @@ fn activate_runtime_streaming_with(
     id_prefix: &str,
     override_reboot: Option<bool>,
     config: &Config,
-    trial_host: &impl crate::runtime_trial::RuntimeTrialHost,
+    trial_host: &(impl RuntimeTrialHost + Clone + Send + 'static),
 ) -> Result<Option<RebootStream>, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
@@ -338,9 +349,10 @@ fn activate_runtime_streaming_with(
 
     let (matched, is_active) = resolve_runtime_with_active(id_prefix, &runtimes)?;
     // Nothing pending: the no-op touches nothing, so it needs no lock and
-    // stays an answer while an update holds it.
+    // stays an answer while an update holds it. A trial this activation left
+    // open without a gate run is taken up again.
     if is_active && crate::os_update::pending_reboot_runtime(base_path).is_none() {
-        return Ok(None);
+        return Ok(resume_trial_streaming(&matched.id, config, trial_host).map(no_reboot_stream));
     }
     let lock = update::acquire_update_lock(base_path)?;
     // Before the active-runtime shortcut: a pending runtime is never the active
@@ -352,7 +364,7 @@ fn activate_runtime_streaming_with(
     }
     refuse_rejected_runtime(base_path, &matched.id)?;
     if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, matched)? {
-        return Ok(None);
+        return Ok(resume_trial_streaming(&matched.id, config, trial_host).map(no_reboot_stream));
     }
     // Read the setting as the file holds it now, before the OS is written.
     let (policy, _warning) = decided_policy(config);
@@ -383,12 +395,12 @@ fn activate_runtime_streaming_with(
     )?;
 
     let previous = RuntimeManifest::load_active(base_path);
-    activate_with_trial(matched, base_path, trial_host)?;
+    let trial = activate_with_trial(matched, base_path, trial_host)?;
     // The extension refresh can run long; the lock guards only the activation.
     drop(lock);
-    Ok(Some(no_reboot_stream(
-        super::ext::refresh_extensions_streaming_with_previous(config, previous, true),
-    )))
+    Ok(Some(no_reboot_stream(refresh_activated_streaming(
+        config, previous, trial, trial_host,
+    ))))
 }
 
 // ── Batch service functions ──────────────────────────────────────────────────
@@ -424,8 +436,8 @@ pub fn add_from_url(
         e
     })?;
 
-    apply_update_outcome(outcome, policy, override_reboot, &SystemReboot, || {
-        let result = super::ext::refresh_extensions_with_previous(config, previous, true);
+    apply_update_outcome(outcome, policy, override_reboot, &SystemReboot, |trial| {
+        let result = refresh_activated(config, previous, trial, &SystemHost);
         if config.auto_gc() {
             let _ = garbage_collect(config);
         }
@@ -446,7 +458,7 @@ pub fn add_from_manifest(
 fn add_from_manifest_with(
     manifest_path: &str,
     config: &Config,
-    trial_host: &impl crate::runtime_trial::RuntimeTrialHost,
+    trial_host: &impl RuntimeTrialHost,
 ) -> Result<Vec<String>, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
@@ -469,7 +481,9 @@ fn add_from_manifest_with(
     }
     refuse_rejected_runtime(base_path, &manifest.id)?;
     if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, &manifest)? {
-        return Ok(vec![trial_runtime_message(&manifest.id)]);
+        drop(lock);
+        return resume_trial(&manifest.id, config, trial_host)
+            .unwrap_or_else(|| Ok(vec![trial_runtime_message(&manifest.id)]));
     }
 
     staging::validate_manifest_images(&manifest, base_path)?;
@@ -484,10 +498,10 @@ fn add_from_manifest_with(
     }
 
     let previous = RuntimeManifest::load_active(base_path);
-    activate_with_trial(&manifest, base_path, trial_host)?;
+    let trial = activate_with_trial(&manifest, base_path, trial_host)?;
     // The extension refresh can run long; the lock guards only staging and activation.
     drop(lock);
-    let result = super::ext::refresh_extensions_with_previous(config, previous, true);
+    let result = refresh_activated(config, previous, trial, trial_host);
     if config.auto_gc() {
         let _ = garbage_collect(config);
     }
@@ -541,7 +555,7 @@ fn activate_runtime_with_hosts(
     override_reboot: Option<bool>,
     config: &Config,
     host: &impl RebootHost,
-    trial_host: &impl crate::runtime_trial::RuntimeTrialHost,
+    trial_host: &impl RuntimeTrialHost,
 ) -> Result<ApplyResult, AvocadoError> {
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
@@ -552,9 +566,16 @@ fn activate_runtime_with_hosts(
         log: Vec::new(),
         reboot_required: false,
     };
+    let resumed_or_no_op = || match resume_trial(&matched.id, config, trial_host) {
+        Some(refreshed) => Ok(ApplyResult {
+            log: refreshed?,
+            reboot_required: false,
+        }),
+        None => Ok(no_op()),
+    };
     // See the streaming path: no lock for a no-op with nothing pending.
     if is_active && crate::os_update::pending_reboot_runtime(base_path).is_none() {
-        return Ok(no_op());
+        return resumed_or_no_op();
     }
     let lock = update::acquire_update_lock(base_path)?;
     // See the streaming path: the pending check precedes the active shortcut.
@@ -565,7 +586,7 @@ fn activate_runtime_with_hosts(
     }
     refuse_rejected_runtime(base_path, &matched.id)?;
     if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, matched)? {
-        return Ok(no_op());
+        return resumed_or_no_op();
     }
     // Read the setting as the file holds it now, before the OS is written.
     let (policy, warning) = decided_policy(config);
@@ -594,12 +615,12 @@ fn activate_runtime_with_hosts(
     )?;
 
     let previous = RuntimeManifest::load_active(base_path);
-    activate_with_trial(matched, base_path, trial_host)?;
+    let trial = activate_with_trial(matched, base_path, trial_host)?;
     // The extension refresh can run long; the lock guards only the activation.
     drop(lock);
     Ok(with_policy_warning(
         ApplyResult {
-            log: super::ext::refresh_extensions_with_previous(config, previous, true)?,
+            log: refresh_activated(config, previous, trial, trial_host)?,
             reboot_required: false,
         },
         warning,
@@ -698,14 +719,15 @@ fn trial_runtime_message(runtime_id: &str) -> String {
 
 /// Activate a runtime that needs no OS change. One that declares health goes
 /// live under a trial: the marker is written before the active runtime
-/// switches and the gate is started after. A failed switch removes the marker
-/// again so it never names a trial no gate will decide.
+/// switches, and the returned refresh starts the gate once the caller has
+/// refreshed the extensions. A failed switch removes the marker again so it
+/// never names a trial no gate will decide.
 fn activate_with_trial(
     manifest: &RuntimeManifest,
     base_dir: &Path,
-    host: &impl crate::runtime_trial::RuntimeTrialHost,
-) -> Result<(), AvocadoError> {
-    use crate::runtime_trial::{begin, start_gate, Begin};
+    host: &impl RuntimeTrialHost,
+) -> Result<Option<TrialRefresh>, AvocadoError> {
+    use crate::runtime_trial::{begin, Begin};
     // The marker `begin` writes is evaluated as root, so the health it carries
     // is checked here whichever path got the runtime staged.
     let staged_json = std::fs::read_to_string(
@@ -721,18 +743,90 @@ fn activate_with_trial(
         .filter(|id| *id != manifest.id);
     let began = begin(base_dir, manifest, previous_runtime_id.as_deref(), host);
     if let Err(e) = staging::activate_runtime(&manifest.id, base_dir) {
-        if began == Begin::Started {
+        if matches!(began, Begin::Started(_)) {
             let _ = crate::os_update::clear_pending_update_at(
                 &crate::os_update::pending_update_path_in(base_dir),
             );
         }
         return Err(e.into());
     }
-    began.record_after_activation(base_dir);
-    if began == Begin::Started {
-        start_gate(host);
-    }
-    Ok(())
+    Ok(began.activated(base_dir))
+}
+
+/// Refresh the extensions of a runtime that just went active, then start the
+/// gate of its trial, whether the refresh succeeded or not.
+pub(crate) fn refresh_activated(
+    config: &Config,
+    active_before: Option<RuntimeManifest>,
+    trial: Option<TrialRefresh>,
+    trial_host: &impl RuntimeTrialHost,
+) -> Result<Vec<String>, AvocadoError> {
+    let Some(trial) = trial else {
+        return super::ext::refresh_extensions_with_previous(config, active_before, true);
+    };
+    let previous = trial.previous(Path::new(&config.get_avocado_base_dir()), active_before);
+    let result = super::ext::refresh_extensions_with_previous(config, previous, true);
+    trial.finish(trial_host);
+    result
+}
+
+/// [`refresh_activated`] with streaming output. The gate starts from a thread
+/// of its own, so it starts even when the caller stops reading the stream.
+fn refresh_activated_streaming(
+    config: &Config,
+    active_before: Option<RuntimeManifest>,
+    trial: Option<TrialRefresh>,
+    trial_host: &(impl RuntimeTrialHost + Clone + Send + 'static),
+) -> StreamHandle {
+    let Some(trial) = trial else {
+        return super::ext::refresh_extensions_streaming_with_previous(config, active_before, true);
+    };
+    let previous = trial.previous(Path::new(&config.get_avocado_base_dir()), active_before);
+    let (rx, refresh) =
+        super::ext::refresh_extensions_streaming_with_previous(config, previous, true);
+    let trial_host = trial_host.clone();
+    let handle = thread::spawn(move || {
+        let result = refresh.join();
+        trial.finish(&trial_host);
+        result.unwrap_or_else(|_| {
+            Err(AvocadoError::MergeFailed {
+                reason: "internal panic".into(),
+            })
+        })
+    });
+    (rx, handle)
+}
+
+/// The stream of a retried activation whose trial still waits for its refresh;
+/// `None` when there is nothing to redo.
+fn resume_trial_streaming(
+    runtime_id: &str,
+    config: &Config,
+    trial_host: &(impl RuntimeTrialHost + Clone + Send + 'static),
+) -> Option<StreamHandle> {
+    let base_dir = config.get_avocado_base_dir();
+    let base_path = Path::new(&base_dir);
+    let trial = runtime_trial::resume(base_path, runtime_id, trial_host)?;
+    let active = RuntimeManifest::load_active(base_path);
+    Some(refresh_activated_streaming(
+        config,
+        active,
+        Some(trial),
+        trial_host,
+    ))
+}
+
+/// [`resume_trial_streaming`] without streaming output.
+fn resume_trial(
+    runtime_id: &str,
+    config: &Config,
+    trial_host: &impl RuntimeTrialHost,
+) -> Option<Result<Vec<String>, AvocadoError>> {
+    let base_dir = config.get_avocado_base_dir();
+    let base_path = Path::new(&base_dir);
+    let trial = runtime_trial::resume(base_path, runtime_id, trial_host)?;
+    let active = RuntimeManifest::load_active(base_path);
+    Some(refresh_activated(config, active, Some(trial), trial_host))
 }
 
 /// Refuse a manifest whose `health` section is out of bounds or carries a key
@@ -1132,7 +1226,7 @@ mod reboot_gate_tests {
     fn run(outcome: UpdateOutcome, policy: RebootPolicy) -> (ApplyResult, u32, bool) {
         let host = FakeHost(Cell::new(0));
         let refreshed = Cell::new(false);
-        let result = apply_update_outcome(outcome, policy, None, &host, || {
+        let result = apply_update_outcome(outcome, policy, None, &host, |_| {
             refreshed.set(true);
             Ok(vec!["refreshed".to_string()])
         })
@@ -1198,7 +1292,7 @@ mod reboot_gate_tests {
             policy,
             override_reboot,
             &host,
-            || Ok(vec![]),
+            |_| Ok(vec![]),
         )
         .unwrap();
         (result, host.0.get())
@@ -1903,16 +1997,109 @@ mod runtime_trial_tests {
     use super::*;
     use crate::boot_verify::GateState;
     use crate::runtime_trial::RuntimeTrialHost;
-    use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, MutexGuard};
     use tempfile::TempDir;
+
+    fn append(path: &Path, line: &str) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    /// Mock systemd tools that log to `<base>/tool-calls`, where the host logs
+    /// the gate start too. Hold the env lock while it lives.
+    struct MockTools {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl MockTools {
+        fn install(base: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = base.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            for tool in [
+                "mock-systemctl",
+                "mock-systemd-sysext",
+                "mock-systemd-confext",
+            ] {
+                let script = format!(
+                    "#!/bin/sh\necho \"{tool} $1\" >> '{}'\necho '{{}}'\n",
+                    base.join("tool-calls").display()
+                );
+                std::fs::write(bin.join(tool), script).unwrap();
+                std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let mut path = bin.into_os_string();
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            let vars = [
+                ("PATH", path),
+                ("AVOCADO_TEST_MODE", "1".into()),
+                ("AVOCADO_TEST_TMPDIR", base.join("tmp").into_os_string()),
+            ];
+            std::fs::create_dir_all(base.join("tmp")).unwrap();
+            let saved = vars
+                .into_iter()
+                .map(|(key, value)| {
+                    let old = std::env::var_os(key);
+                    std::env::set_var(key, value);
+                    (key, old)
+                })
+                .collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for MockTools {
+        fn drop(&mut self) {
+            for (key, old) in self.saved.drain(..) {
+                match old {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// Position of the merge and of the single gate start in the tool log.
+    fn assert_gate_started_after_the_merge(base: &Path, name: &str) {
+        let log = std::fs::read_to_string(base.join("tool-calls")).unwrap();
+        let calls: Vec<&str> = log.lines().collect();
+        assert!(
+            calls.contains(&"mock-systemd-sysext merge"),
+            "{name}: {calls:?}"
+        );
+        assert_eq!(calls.last(), Some(&"start gate"), "{name}: {calls:?}");
+        assert_eq!(
+            calls.iter().filter(|c| **c == "start gate").count(),
+            1,
+            "{name}: {calls:?}"
+        );
+    }
 
     /// A gate host that records what it saw when asked: whether the marker was
     /// on disk and which runtime was active.
+    #[derive(Clone)]
     struct Host {
         base: PathBuf,
         gate: GateState,
-        calls: RefCell<Vec<String>>,
+        calls: Calls,
+    }
+
+    /// Shared with the clone the streaming paths move into their thread.
+    #[derive(Clone, Default)]
+    struct Calls(Arc<Mutex<Vec<String>>>);
+
+    impl Calls {
+        fn borrow(&self) -> MutexGuard<'_, Vec<String>> {
+            self.0.lock().unwrap()
+        }
     }
 
     impl Host {
@@ -1920,7 +2107,7 @@ mod runtime_trial_tests {
             Self {
                 base: base.to_path_buf(),
                 gate: GateState::Enabled,
-                calls: RefCell::new(Vec::new()),
+                calls: Calls::default(),
             }
         }
 
@@ -1928,7 +2115,7 @@ mod runtime_trial_tests {
             let marker = crate::os_update::pending_update_path_in(&self.base).exists();
             let active = RuntimeManifest::load_active(&self.base).map(|m| m.id);
             self.calls
-                .borrow_mut()
+                .borrow()
                 .push(format!("{what} marker={marker} active={active:?}"));
         }
     }
@@ -1939,8 +2126,13 @@ mod runtime_trial_tests {
             self.gate
         }
 
+        fn gate_running(&self) -> bool {
+            false
+        }
+
         fn start_gate_unit(&self) -> Result<(), String> {
             self.snapshot("start");
+            append(&self.base.join("tool-calls"), "start gate");
             Ok(())
         }
     }
@@ -2085,6 +2277,74 @@ mod runtime_trial_tests {
     }
 
     #[test]
+    fn runtime_trial_activate_starts_the_gate_only_after_the_extensions_are_merged() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS {
+            let (tmp, config) = health_base();
+            let _tools = MockTools::install(tmp.path());
+            let src = TempDir::new().unwrap();
+
+            call(src.path(), &config, &Host::new(tmp.path())).unwrap();
+
+            assert_gate_started_after_the_merge(tmp.path(), name);
+        }
+    }
+
+    #[test]
+    fn runtime_trial_activate_starts_the_gate_when_the_refresh_fails() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS {
+            let (tmp, config) = health_base();
+            let _tools = MockTools::install(tmp.path());
+            std::fs::write(
+                tmp.path().join("bin/mock-systemd-sysext"),
+                "#!/bin/sh\nexit 1\n",
+            )
+            .unwrap();
+            let src = TempDir::new().unwrap();
+            let host = Host::new(tmp.path());
+
+            // The streaming calls report the failure in the stream's handle.
+            let result = call(src.path(), &config, &host);
+
+            assert!(result.is_err() || name.ends_with("streaming"), "{name}");
+            let calls = host.calls.borrow();
+            assert_eq!(
+                calls.last().map(String::as_str),
+                Some("start marker=true active=Some(\"rt-new\")"),
+                "{name}: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_trial_activate_retry_after_a_crash_refreshes_and_then_starts_the_gate() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS {
+            // Activated and marked, but no refresh and no gate run followed.
+            let (tmp, config) = base(&[("rt-old", false), ("rt-new", true)], Some("rt-new"));
+            let marker = marker_path(tmp.path());
+            std::fs::write(
+                &marker,
+                format!(
+                    r#"{{"os_build_id":"b","verify":null,"previous_slot":"","phase":"trial",
+                        "kind":"runtime","runtime_id":"rt-new","previous_runtime_id":"rt-old",
+                        "update_id":"crashed-{name}"}}"#
+                ),
+            )
+            .unwrap();
+            let before = std::fs::read(&marker).unwrap();
+            let _tools = MockTools::install(tmp.path());
+            let src = TempDir::new().unwrap();
+
+            call(src.path(), &config, &Host::new(tmp.path())).unwrap();
+
+            assert_gate_started_after_the_merge(tmp.path(), name);
+            assert_eq!(std::fs::read(&marker).unwrap(), before, "{name}");
+        }
+    }
+
+    #[test]
     fn runtime_trial_activate_without_health_starts_no_gate_and_writes_no_marker() {
         let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
         let (tmp, config) = base(&[("rt-old", false), ("rt-new", false)], Some("rt-old"));
@@ -2176,10 +2436,10 @@ mod runtime_trial_tests {
     }
 
     #[test]
-    fn runtime_trial_activate_the_trial_runtime_itself_succeeds_and_writes_nothing() {
+    fn runtime_trial_activate_an_inactive_trial_runtime_writes_nothing_and_starts_the_gate() {
         let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
-        // The trial runtime is staged but another one is active, so the
-        // already-active shortcut does not answer for it.
+        // The switch never happened: another runtime is active, so there is
+        // nothing to refresh and the gate closes the trial as interrupted.
         let (tmp, config) = base(&[("rt-old", false), ("rt-trial", true)], Some("rt-old"));
         plant_marker(tmp.path(), "runtime", "trial", "rt-trial");
         let before = std::fs::read(marker_path(tmp.path())).unwrap();
@@ -2207,7 +2467,10 @@ mod runtime_trial_tests {
 
         assert_eq!(std::fs::read(marker_path(tmp.path())).unwrap(), before);
         assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-old"));
-        assert!(host.calls.borrow().is_empty());
+        assert_eq!(
+            *host.calls.borrow(),
+            vec!["start marker=true active=Some(\"rt-old\")".to_string(); 4]
+        );
         assert!(!src.path().join("runtimes").exists());
     }
 
