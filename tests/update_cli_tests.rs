@@ -216,3 +216,85 @@ fn update_cli_unit_does_not_hold_the_boot_target() {
         "{unit}"
     );
 }
+
+fn runtime_manifest(id: &str, app_version: &str) -> Value {
+    json!({
+        "manifest_version": 1,
+        "id": id,
+        "built_at": "2026-01-01T00:00:00Z",
+        "runtime": {"name": "dev", "version": "1"},
+        "extensions": [{"name": "app", "version": app_version}],
+    })
+}
+
+fn stage_runtime(base: &Path, id: &str, app_version: &str) {
+    let dir = base.join("runtimes").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("manifest.json"),
+        runtime_manifest(id, app_version).to_string(),
+    )
+    .unwrap();
+}
+
+fn activate(base: &Path, id: &str) {
+    std::os::unix::fs::symlink(format!("runtimes/{id}"), base.join("active")).unwrap();
+}
+
+/// Run `args` as on a device: no test mode, and no daemon behind the socket.
+fn run_without_test_mode(base: &Path, args: &[&str]) -> std::process::Output {
+    let socket = format!("unix:{}", base.join("no-daemon.sock").display());
+    Command::new(get_binary_path())
+        .args(["--socket", &socket])
+        .args(args)
+        .env_remove("AVOCADO_TEST_MODE")
+        .env("AVOCADO_BASE_DIR", base)
+        .output()
+        .expect("Failed to execute avocadoctl")
+}
+
+#[test]
+fn runtime_reject_and_unreject_work_outside_test_mode() {
+    let dir = TempDir::new().unwrap();
+    stage_runtime(dir.path(), "r1-aaaa", "1.0");
+    stage_runtime(dir.path(), "r2-bbbb", "2.0");
+    activate(dir.path(), "r1-aaaa");
+
+    let out = run_without_test_mode(
+        dir.path(),
+        &["runtime", "reject", "r2-bbbb", "--reason", "camera failed"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let rejected = &status_json(dir.path())["rejected"];
+    assert_eq!(rejected[0]["runtime_id"], "r2-bbbb", "{rejected}");
+    assert_eq!(rejected[0]["reason"], "camera failed", "{rejected}");
+
+    let out = run_without_test_mode(dir.path(), &["runtime", "unreject", "r2-bbbb"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let status = status_json(dir.path());
+    assert!(status.get("rejected").is_none(), "{status}");
+}
+
+#[test]
+fn runtime_reject_of_the_active_runtime_warns_without_verbose_output() {
+    let dir = TempDir::new().unwrap();
+    stage_runtime(dir.path(), "r1-aaaa", "1.0");
+    activate(dir.path(), "r1-aaaa");
+
+    let out = run_without_test_mode(dir.path(), &["runtime", "reject", "r1-aaaa"]);
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is the active runtime"), "{stderr}");
+}
+
+#[test]
+fn runtime_unreject_of_a_runtime_that_is_not_rejected_says_so() {
+    let dir = TempDir::new().unwrap();
+
+    let out = run_without_test_mode(dir.path(), &["runtime", "unreject", "r2-bbbb"]);
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("r2-bbbb was not rejected"), "{stdout}");
+}
