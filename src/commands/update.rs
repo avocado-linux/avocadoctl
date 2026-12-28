@@ -90,10 +90,13 @@ impl GateHost for SystemGateHost {
         Ok(moved)
     }
     fn rollback_runtime(&self, marker: &PendingUpdate) -> Result<bool, String> {
+        // Read before the switch: the refresh compares it with the restored
+        // runtime to stop, restart and start the services that differ.
+        let trial = crate::manifest::RuntimeManifest::load_active(&self.base);
         if !reactivate_previous_runtime(marker, &self.base)? {
             return Ok(false);
         }
-        crate::service::ext::refresh_extensions(&self.config)
+        crate::service::ext::refresh_extensions_with_previous(&self.config, trial, true)
             .map_err(|e| format!("could not refresh extensions: {e}"))?;
         Ok(true)
     }

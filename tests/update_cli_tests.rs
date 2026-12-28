@@ -241,6 +241,10 @@ fn activate(base: &Path, id: &str) {
     std::os::unix::fs::symlink(format!("runtimes/{id}"), base.join("active")).unwrap();
 }
 
+fn active_target(base: &Path) -> PathBuf {
+    fs::read_link(base.join("active")).unwrap()
+}
+
 /// Run `args` as on a device: no test mode, and no daemon behind the socket.
 fn run_without_test_mode(base: &Path, args: &[&str]) -> std::process::Output {
     let socket = format!("unix:{}", base.join("no-daemon.sock").display());
@@ -297,4 +301,127 @@ fn runtime_unreject_of_a_runtime_that_is_not_rejected_says_so() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("r2-bbbb was not rejected"), "{stdout}");
+}
+
+/// A base with `r2` in its health trial over `r1`, both shipping another
+/// version of the extension `app`, whose release file declares `app.service`.
+struct TrialRig {
+    dir: TempDir,
+}
+
+impl TrialRig {
+    fn new(active: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path();
+        stage_runtime(base, "r1", "1.0");
+        stage_runtime(base, "r2", "2.0");
+        activate(base, active);
+        let marker = json!({
+            "os_build_id": "os-1", "verify": null, "previous_slot": "",
+            "format_version": 2, "kind": "runtime", "phase": "trial",
+            "runtime_id": "r2", "previous_runtime_id": "r1", "update_id": "u-2",
+            "health": health("false", 1),
+        });
+        fs::write(marker_path(base), marker.to_string()).unwrap();
+
+        let releases = base.join("merged/usr/lib/extension-release.d");
+        fs::create_dir_all(&releases).unwrap();
+        fs::create_dir_all(base.join("images")).unwrap();
+        for version in ["1.0", "2.0"] {
+            fs::write(base.join(format!("images/app-{version}.raw")), version).unwrap();
+            fs::write(
+                releases.join(format!("extension-release.app-{version}")),
+                "AVOCADO_ENABLE_SERVICES=\"app.service\"\n",
+            )
+            .unwrap();
+        }
+        let bin = base.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for tool in [
+            "mock-systemctl",
+            "mock-systemd-sysext",
+            "mock-systemd-confext",
+        ] {
+            use std::os::unix::fs::PermissionsExt;
+            let path = bin.join(tool);
+            let script = format!(
+                "#!/bin/sh\necho \"{tool} $*\" >> '{}'\necho '{{}}'\n",
+                base.join("calls").display()
+            );
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::create_dir_all(base.join("tmp")).unwrap();
+        Self { dir }
+    }
+
+    fn base(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn run_gate(&self) -> std::process::Output {
+        let base = self.base();
+        let fixtures = std::env::current_dir().unwrap().join("tests/fixtures");
+        let path = format!(
+            "{}:{}:{}",
+            base.join("bin").display(),
+            fixtures.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let text = |p: PathBuf| p.to_string_lossy().into_owned();
+        run_avocadoctl_with_env(
+            &["update", "health-check"],
+            &[
+                ("AVOCADO_TEST_MODE", "1"),
+                ("AVOCADO_BASE_DIR", &text(base.to_path_buf())),
+                ("AVOCADO_TEST_TMPDIR", &text(base.join("tmp"))),
+                ("AVOCADO_MERGED_ROOT", &text(base.join("merged"))),
+                ("PATH", &path),
+            ],
+        )
+    }
+
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(self.base().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[test]
+fn runtime_trial_rollback_restarts_the_units_of_the_restored_runtime() {
+    let rig = TrialRig::new("r2");
+
+    let out = rig.run_gate();
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(active_target(rig.base()), Path::new("runtimes/r1"));
+    assert_eq!(status_json(rig.base())["outcome"], "rolled_back");
+    let calls = rig.calls();
+    let merge = calls
+        .iter()
+        .position(|c| c.starts_with("mock-systemd-sysext merge"))
+        .unwrap_or_else(|| panic!("extensions were not merged again: {calls:?}, {out:?}"));
+    let restart = calls
+        .iter()
+        .position(|c| c == "mock-systemctl restart app.service")
+        .unwrap_or_else(|| panic!("the unit was not restarted: {calls:?}, {out:?}"));
+    assert!(merge < restart, "{calls:?}");
+}
+
+#[test]
+fn runtime_trial_of_a_runtime_that_is_not_active_is_interrupted_and_not_judged() {
+    let rig = TrialRig::new("r1");
+
+    let out = rig.run_gate();
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let status = status_json(rig.base());
+    assert_eq!(status["outcome"], "interrupted", "{status}");
+    assert!(status.get("rejected").is_none(), "{status}");
+    assert_eq!(active_target(rig.base()), Path::new("runtimes/r1"));
+    assert!(!marker_path(rig.base()).exists(), "marker not cleared");
+    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
 }
