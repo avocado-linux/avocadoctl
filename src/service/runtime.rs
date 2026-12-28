@@ -859,21 +859,33 @@ fn pending_manifest_message(runtime_id: &str) -> String {
     format!("Runtime {runtime_id} is already applied; a reboot is required to activate it.")
 }
 
-/// Refuse removing a runtime a pending reboot depends on: the pending one, which
-/// the boot pass promotes, and the previous one, which a rollback restores.
-/// Without the refusal `status` could silently show nothing pending.
+/// Refuse removing a runtime a pending update depends on: the pending or trial
+/// one, and the previous one, which a rollback restores. Without the refusal
+/// `status` could silently show nothing pending, and a failed trial would have
+/// nothing to go back to.
 fn refuse_pending_runtime_removal(base_dir: &Path, target_id: &str) -> Result<(), AvocadoError> {
     use crate::os_update::{load_pending_update_from, pending_update_path_in, PendingLoad, Phase};
-    if let PendingLoad::Present(p) = load_pending_update_from(&pending_update_path_in(base_dir)) {
-        if p.phase.effective() == Phase::Activated {
-            if let Some(pending) = p.runtime_id {
-                if pending == target_id || p.previous_runtime_id.as_deref() == Some(target_id) {
-                    return Err(AvocadoError::RebootPending { runtime: pending });
-                }
-            }
-        }
+    let PendingLoad::Present(p) = load_pending_update_from(&pending_update_path_in(base_dir))
+    else {
+        return Ok(());
+    };
+    // An OS trial keeps its runtime in `promoted_runtime_id`.
+    let Some(pending) = p.runtime_id.or(p.promoted_runtime_id) else {
+        return Ok(());
+    };
+    if pending != target_id && p.previous_runtime_id.as_deref() != Some(target_id) {
+        return Ok(());
     }
-    Ok(())
+    match p.phase.effective() {
+        Phase::Activated => Err(AvocadoError::RebootPending { runtime: pending }),
+        Phase::Trial => Err(AvocadoError::StagingFailed {
+            reason: format!(
+                "runtime {pending} is in its health trial; it and the runtime it replaced \
+                 cannot be removed until the trial ends"
+            ),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Check if activating a runtime requires an OS change (different os_build_id,
@@ -2342,6 +2354,50 @@ mod runtime_trial_tests {
             assert_gate_started_after_the_merge(tmp.path(), name);
             assert_eq!(std::fs::read(&marker).unwrap(), before, "{name}");
         }
+    }
+
+    #[test]
+    fn runtime_trial_removal_of_the_trial_or_the_previous_runtime_is_refused() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for ids in [
+            r#""kind":"runtime","runtime_id":"rt-trial""#,
+            r#""promoted_runtime_id":"rt-trial""#,
+        ] {
+            let (tmp, config) = base(
+                &[("rt-old", false), ("rt-trial", true), ("rt-free", false)],
+                Some("rt-free"),
+            );
+            std::fs::write(
+                marker_path(tmp.path()),
+                format!(
+                    r#"{{"os_build_id":"b","verify":null,"previous_slot":"a","phase":"trial",
+                        "previous_runtime_id":"rt-old",{ids}}}"#
+                ),
+            )
+            .unwrap();
+
+            for id in ["rt-old", "rt-trial"] {
+                match remove_runtime(id, &config) {
+                    Err(AvocadoError::StagingFailed { reason }) => assert!(
+                        reason.contains("runtime rt-trial is in its health trial"),
+                        "{ids} {id}: {reason}"
+                    ),
+                    other => panic!("{ids} {id}: expected a refusal, got {other:?}"),
+                }
+                assert!(tmp.path().join("runtimes").join(id).exists(), "{ids} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_trial_removal_of_an_unrelated_runtime_still_works() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base(&[("rt-trial", true), ("rt-free", false)], Some("rt-trial"));
+        plant_marker(tmp.path(), "runtime", "trial", "rt-trial");
+
+        remove_runtime("rt-free", &config).unwrap();
+
+        assert!(!tmp.path().join("runtimes").join("rt-free").exists());
     }
 
     #[test]
