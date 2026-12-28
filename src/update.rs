@@ -5393,6 +5393,45 @@ mod tests {
         assert_eq!(read_marker(tmp.path())["deployment_id"], "dep-1");
     }
 
+    /// A bundle that applies on any host: it has no artifacts to write and no
+    /// slot to activate.
+    fn os_bundle_without_artifacts() -> Vec<u8> {
+        let bundle = serde_json::json!({
+            "format_version": 1, "platform": "test", "architecture": "x86_64",
+            "os_build_id": "not-the-running-os",
+            "update": {
+                "strategy": "uboot-ab",
+                "slot_detection": { "type": "command", "command": ["echo", "a"] },
+                "artifacts": [], "activate": [],
+            },
+        });
+        let json = serde_json::to_vec(&bundle).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(json.len() as u64);
+        header.set_mode(0o644);
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_data(&mut header, "bundle.json", json.as_slice())
+            .unwrap();
+        zstd::encode_all(tar.into_inner().unwrap().as_slice(), 3).unwrap()
+    }
+
+    #[test]
+    fn deployment_id_of_an_os_update_is_kept_in_the_pending_marker() {
+        let body = os_bundle_without_artifacts();
+        let repo = os_bundle_repo(&body).with_deployment_id("dep-1");
+        let tmp = harness_base();
+        let images = tmp.path().join(IMAGES_DIR_NAME);
+        fs::create_dir_all(&images).unwrap();
+        fs::write(images.join(format!("{STREAM_IMAGE_ID}.raw")), &body).unwrap();
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::RebootRequired);
+        let marker = read_marker(tmp.path());
+        assert_eq!(marker["runtime_id"], repo.runtime_id());
+        assert_eq!(marker["deployment_id"], "dep-1");
+    }
+
     #[test]
     fn deployment_id_absent_or_not_a_usable_string_does_not_stop_the_update() {
         for id in [
