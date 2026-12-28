@@ -174,10 +174,13 @@ impl RuntimeTrialHost for SystemHost {
 /// caller records `verified` with the same note once the activation succeeded
 /// ([`Begin::activated`]), because activating it under a trial
 /// nothing can decide would leave the update refused forever.
+///
+/// `deployment_id` names the deployment that sent `manifest`, if one did.
 pub fn begin(
     base: &Path,
     manifest: &RuntimeManifest,
     previous_runtime_id: Option<&str>,
+    deployment_id: Option<&str>,
     host: &impl RuntimeTrialHost,
 ) -> Begin {
     let Some(health) = &manifest.health else {
@@ -192,6 +195,7 @@ pub fn begin(
         rec.note = Some(GATE_UNAVAILABLE.to_string());
         // The device agent reports only a record that carries an update id.
         rec.update_id = Some(uuid::Uuid::new_v4().to_string());
+        rec.deployment_id = deployment_id.map(str::to_string);
         Box::new(rec)
     };
     if host.gate_state() != GateState::Enabled {
@@ -224,6 +228,7 @@ pub fn begin(
         health: Some(health.clone()),
         previous_runtime_id: previous_runtime_id.map(str::to_string),
         update_id: Some(update_id),
+        deployment_id: deployment_id.map(str::to_string),
         reject_reason: None,
         promoted_runtime_id: None,
         applied_boot_id: None,
@@ -380,7 +385,7 @@ mod tests {
     fn runtime_trial_begin_without_health_is_skipped_and_writes_nothing() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Enabled);
-        let result = begin(dir.path(), &manifest("r2", false), Some("r1"), &host);
+        let result = begin(dir.path(), &manifest("r2", false), Some("r1"), None, &host);
         assert_eq!(result, Begin::Skipped);
         assert!(matches!(marker(dir.path()), PendingLoad::Missing));
         assert!(matches!(outcome_of(dir.path()), Loaded::Missing));
@@ -390,7 +395,7 @@ mod tests {
     fn runtime_trial_begin_with_health_and_gate_writes_a_runtime_trial_marker() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Enabled);
-        let result = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let result = begin(dir.path(), &manifest("r2", true), Some("r1"), None, &host);
         assert!(matches!(result, Begin::Started(_)), "{result:?}");
         let PendingLoad::Present(m) = marker(dir.path()) else {
             panic!("marker missing");
@@ -414,9 +419,9 @@ mod tests {
             PendingLoad::Present(m) => m.update_id.unwrap(),
             _ => panic!("marker missing"),
         };
-        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), None, &host);
         let first = id_of(&dir);
-        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), None, &host);
         assert_ne!(first, id_of(&dir));
     }
 
@@ -424,7 +429,7 @@ mod tests {
     fn runtime_trial_begin_with_unavailable_gate_writes_nothing_until_activation_is_recorded() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Unavailable);
-        let result = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let result = begin(dir.path(), &manifest("r2", true), Some("r1"), None, &host);
         assert!(matches!(result, Begin::GateUnavailable(_)), "{result:?}");
         assert!(matches!(marker(dir.path()), PendingLoad::Missing));
         assert!(matches!(outcome_of(dir.path()), Loaded::Missing));
@@ -443,7 +448,7 @@ mod tests {
     fn runtime_trial_begin_with_unavailable_gate_gives_each_record_a_new_update_id() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Unavailable);
-        let id_of = || match begin(dir.path(), &manifest("r2", true), Some("r1"), &host) {
+        let id_of = || match begin(dir.path(), &manifest("r2", true), Some("r1"), None, &host) {
             Begin::GateUnavailable(rec) => rec.update_id.unwrap(),
             other => panic!("{other:?}"),
         };
@@ -455,7 +460,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let missing = dir.path().join("no-such-dir");
         let host = FakeHost::new(GateState::Enabled);
-        let result = begin(&missing, &manifest("r2", true), Some("r1"), &host);
+        let result = begin(&missing, &manifest("r2", true), Some("r1"), None, &host);
         assert!(matches!(result, Begin::GateUnavailable(_)), "{result:?}");
         assert!(matches!(marker(&missing), PendingLoad::Missing));
     }
@@ -464,7 +469,7 @@ mod tests {
     fn runtime_trial_begin_never_starts_the_gate_itself() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Enabled);
-        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), None, &host);
         assert_eq!(*host.starts.borrow(), 0);
     }
 
@@ -477,7 +482,7 @@ mod tests {
             let json = serde_json::to_string(&manifest(id, true)).unwrap();
             std::fs::write(rt.join("manifest.json"), json).unwrap();
         }
-        let began = begin(dir.path(), &manifest("r2", true), Some("r1"), host);
+        let began = begin(dir.path(), &manifest("r2", true), Some("r1"), None, host);
         crate::staging::activate_runtime("r2", dir.path()).unwrap();
         let refresh = began.activated(dir.path()).expect("a trial was started");
         (dir, refresh)
@@ -567,7 +572,7 @@ mod tests {
     fn runtime_trial_begin_refusal_names_the_trial_runtime() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Enabled);
-        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), None, &host);
         assert_eq!(
             refusal(dir.path()).as_deref(),
             Some("runtime r2 is in its health trial")
@@ -584,7 +589,7 @@ mod tests {
     fn runtime_trial_begin_refusal_is_none_for_an_os_marker() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(GateState::Enabled);
-        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), &host);
+        let _ = begin(dir.path(), &manifest("r2", true), Some("r1"), None, &host);
         let path = pending_update_path_in(dir.path());
         let PendingLoad::Present(mut m) = load_pending_update_from(&path) else {
             panic!("marker missing");

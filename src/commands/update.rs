@@ -200,6 +200,9 @@ pub fn render_status(base_dir: &Path, json: bool) -> Result<String, String> {
             if let Some(id) = &m.update_id {
                 t.insert("update_id".into(), id.clone().into());
             }
+            if let Some(id) = &m.deployment_id {
+                t.insert("deployment_id".into(), id.clone().into());
+            }
             t.insert(
                 "kind".into(),
                 serde_json::to_value(m.kind).map_err(|e| format!("cannot serialize kind: {e}"))?,
@@ -538,6 +541,24 @@ mod tests {
         assert_eq!(
             v["trial"],
             serde_json::json!({"runtime_id": "r2", "update_id": "u-2", "kind": "runtime"})
+        );
+    }
+
+    #[test]
+    fn status_trial_shows_the_deployment_id_of_the_marker() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            os_update::pending_update_path_in(dir.path()),
+            r#"{"os_build_id":"b","verify":null,"previous_slot":"a","phase":"trial",
+                "promoted_runtime_id":"r2","update_id":"u-2","deployment_id":"dep-1"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            status_json(dir.path())["trial"],
+            serde_json::json!({
+                "runtime_id": "r2", "update_id": "u-2", "deployment_id": "dep-1", "kind": "os"
+            })
         );
     }
 

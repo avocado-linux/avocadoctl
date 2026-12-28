@@ -443,6 +443,11 @@ pub struct PendingUpdate {
     /// update of the same build and slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_id: Option<String>,
+    /// The deployment whose signed metadata started this update, copied into
+    /// every outcome recorded for it. Absent when the metadata named none, or
+    /// the update was started on the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
     /// Why the marker was moved to `Rejected`, recorded by the next boot's
     /// rollback in place of the generic stream-digest reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -652,6 +657,7 @@ fn apply_os_update_in(
         health: update.health.clone(),
         previous_runtime_id: None,
         update_id: Some(uuid::Uuid::new_v4().to_string()),
+        deployment_id: None,
         reject_reason: None,
         promoted_runtime_id: None,
         applied_boot_id: None,
@@ -824,9 +830,14 @@ pub fn clear_pending_update() -> Result<(), OsUpdateError> {
     clear_pending_update_at(&pending_update_path())
 }
 
-/// Set the runtime_id on an existing pending-update marker.
+/// Set the runtime_id on an existing pending-update marker, and the deployment
+/// that asked for it, if any.
 /// Called after apply_os_update writes the marker, to associate the pending runtime.
-pub fn set_pending_runtime_id(runtime_id: &str, base_dir: &Path) -> Result<(), OsUpdateError> {
+pub fn set_pending_runtime_id(
+    runtime_id: &str,
+    deployment_id: Option<&str>,
+    base_dir: &Path,
+) -> Result<(), OsUpdateError> {
     let path = base_dir.join(PENDING_UPDATE_FILENAME);
     let content = fs::read_to_string(&path).map_err(|e| {
         OsUpdateError::UpdateFailed(format!("Failed to read pending-update marker: {e}"))
@@ -841,6 +852,7 @@ pub fn set_pending_runtime_id(runtime_id: &str, base_dir: &Path) -> Result<(), O
         .and_then(|target| target.file_name().map(|n| n.to_string_lossy().into_owned()))
         .filter(|id| id != runtime_id);
     pending.runtime_id = Some(runtime_id.to_string());
+    pending.deployment_id = deployment_id.map(str::to_string);
     // Through the same atomic writer as everything else: this runs AFTER the
     // boot slot has been flipped, so an in-place truncating write that fails
     // half way would destroy the only marker the next boot can roll back from.
@@ -4256,6 +4268,7 @@ fn apply_os_update_streaming_in<R: Read>(
         health: update.health.clone(),
         previous_runtime_id: None,
         update_id: Some(uuid::Uuid::new_v4().to_string()),
+        deployment_id: None,
         reject_reason: None,
         promoted_runtime_id: None,
         applied_boot_id: None,
@@ -4800,7 +4813,7 @@ mod tests {
         )
         .unwrap();
         write_pending_update(&pending, tmp.path()).unwrap();
-        set_pending_runtime_id("runtime-7", tmp.path()).unwrap();
+        set_pending_runtime_id("runtime-7", None, tmp.path()).unwrap();
 
         let marker = tmp.path().join(PENDING_UPDATE_FILENAME);
         let back = read_pending_update_from(&marker).expect("marker still parses");
@@ -4827,7 +4840,7 @@ mod tests {
         std::os::unix::fs::symlink("runtimes/rt-1", tmp.path().join("active")).unwrap();
         marker_without_runtime(tmp.path());
 
-        set_pending_runtime_id("rt-2", tmp.path()).unwrap();
+        set_pending_runtime_id("rt-2", None, tmp.path()).unwrap();
 
         let back = read_pending_update_from(&tmp.path().join(PENDING_UPDATE_FILENAME)).unwrap();
         assert_eq!(back.runtime_id.as_deref(), Some("rt-2"));
@@ -4835,11 +4848,25 @@ mod tests {
     }
 
     #[test]
+    fn deployment_id_of_an_os_update_reaches_the_outcome_after_the_trial_starts() {
+        let tmp = TempDir::new().unwrap();
+        marker_without_runtime(tmp.path());
+        set_pending_runtime_id("rt-2", Some("dep-1"), tmp.path()).unwrap();
+        enter_trial(tmp.path()).unwrap();
+
+        let marker = read_pending_update_from(&tmp.path().join(PENDING_UPDATE_FILENAME)).unwrap();
+        let record = crate::health_gate::gate_record(&marker, crate::outcome::Outcome::RolledBack);
+
+        assert_eq!(record.deployment_id.as_deref(), Some("dep-1"));
+        assert_eq!(record.runtime_id.as_deref(), Some("rt-2"));
+    }
+
+    #[test]
     fn previous_runtime_id_stays_unset_without_an_active_runtime() {
         let tmp = TempDir::new().unwrap();
         marker_without_runtime(tmp.path());
 
-        set_pending_runtime_id("rt-2", tmp.path()).unwrap();
+        set_pending_runtime_id("rt-2", None, tmp.path()).unwrap();
 
         let back = read_pending_update_from(&tmp.path().join(PENDING_UPDATE_FILENAME)).unwrap();
         assert_eq!(back.runtime_id.as_deref(), Some("rt-2"));
@@ -5376,6 +5403,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             health: None,
             previous_runtime_id: None,
             update_id: None,
+            deployment_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
@@ -5416,6 +5444,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             health: None,
             previous_runtime_id: None,
             update_id: None,
+            deployment_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
@@ -5465,6 +5494,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             health: None,
             previous_runtime_id: None,
             update_id: None,
+            deployment_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
@@ -5510,6 +5540,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             health: None,
             previous_runtime_id: None,
             update_id: None,
+            deployment_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,

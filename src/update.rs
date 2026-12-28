@@ -822,6 +822,7 @@ fn run_update(
     // so we don't leave untrusted/broken runtimes on disk.
     let result = finish_update(
         &new_manifest,
+        deployment_id(&targets.signed),
         base_dir,
         url,
         auth_token,
@@ -1051,11 +1052,24 @@ fn os_requirement_satisfied(manifest: &RuntimeManifest, base_dir: &Path) -> bool
     crate::os_update::os_bundle_satisfied(os_bundle, base_dir)
 }
 
+/// The deployment the server signed into the top-level targets.json, reported
+/// back with the outcome. Read from there and not from the entry of
+/// `manifest.json`, which a delegated role may have signed. It decides nothing
+/// on the device, so a missing or unusable value is ignored.
+fn deployment_id(targets: &tough::schema::Targets) -> Option<&str> {
+    targets
+        ._extra
+        .get("_deployment_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
 /// Complete the update after the runtime has been staged.
 /// Separated so the caller can clean up the runtime directory on failure.
 #[allow(clippy::too_many_arguments)]
 fn finish_update(
     new_manifest: &RuntimeManifest,
+    deployment_id: Option<&str>,
     base_dir: &Path,
     url: &str,
     auth_token: Option<&str>,
@@ -1134,9 +1148,10 @@ fn finish_update(
         if reboot_required {
             // Write runtime_id into the pending-update marker so the next boot
             // can promote this runtime to active after verifying the OS.
-            crate::os_update::set_pending_runtime_id(&new_manifest.id, base_dir).map_err(|e| {
-                UpdateError::StagingFailed(format!("Failed to set pending runtime: {e}"))
-            })?;
+            crate::os_update::set_pending_runtime_id(&new_manifest.id, deployment_id, base_dir)
+                .map_err(|e| {
+                    UpdateError::StagingFailed(format!("Failed to set pending runtime: {e}"))
+                })?;
         }
     }
 
@@ -1162,6 +1177,7 @@ fn finish_update(
             base_dir,
             new_manifest,
             previous_runtime_id.as_deref(),
+            deployment_id,
             host,
         );
         if let Err(e) = staging::activate_runtime(&new_manifest.id, base_dir) {
@@ -3153,6 +3169,8 @@ mod tests {
         os_bundle: Option<RepoOsBundle>,
         /// The health section the manifest declares.
         health: Option<serde_json::Value>,
+        /// The `_deployment_id` field of targets.json, when it has one.
+        deployment_id: Option<serde_json::Value>,
     }
 
     struct RepoOsBundle {
@@ -3174,7 +3192,14 @@ mod tests {
                 overrides: std::collections::HashMap::new(),
                 os_bundle: None,
                 health: None,
+                deployment_id: None,
             }
+        }
+
+        /// Sign `id` into targets.json as the deployment id.
+        fn with_deployment_id(mut self, id: impl Into<serde_json::Value>) -> Self {
+            self.deployment_id = Some(id.into());
+            self
         }
 
         /// Make the manifest declare a health section.
@@ -3301,8 +3326,13 @@ mod tests {
                 envelope["signed"]["expires"] = expires.as_str().into();
                 delegation = sign_json(&envelope["signed"], &ckp).0;
             }
+            let mut targets: serde_json::Value =
+                serde_json::from_str(&make_targets_with_delegation(uuid, &ckp, &kp)).unwrap();
+            if let Some(id) = &self.deployment_id {
+                targets["signed"]["_deployment_id"] = id.clone();
+            }
             let targets = resign_role(
-                &make_targets_with_delegation(uuid, &ckp, &kp),
+                &serde_json::to_string(&targets).unwrap(),
                 self.targets.0,
                 &self.targets.1,
             );
@@ -6501,6 +6531,90 @@ mod tests {
         assert_eq!(marker["phase"], "trial");
         assert_eq!(marker["runtime_id"], new);
         assert_eq!(marker["previous_runtime_id"], old);
+    }
+
+    #[test]
+    fn deployment_id_of_the_signed_targets_is_kept_in_the_trial_marker() {
+        let repo = TestRepo::new().with_health().with_deployment_id("dep-1");
+        let tmp = harness_base();
+        let host = TrialHost::new(tmp.path());
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        result.unwrap();
+        assert_eq!(read_marker(tmp.path())["deployment_id"], "dep-1");
+    }
+
+    #[test]
+    fn deployment_id_absent_or_not_a_usable_string_does_not_stop_the_update() {
+        for id in [
+            None,
+            Some(serde_json::json!("")),
+            Some(serde_json::json!(7)),
+            Some(serde_json::Value::Null),
+        ] {
+            let mut repo = TestRepo::new().with_health();
+            repo.deployment_id = id.clone();
+            let tmp = harness_base();
+            let host = TrialHost::new(tmp.path());
+
+            let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+            result.unwrap();
+            let marker = read_marker(tmp.path());
+            assert_eq!(marker["phase"], "trial", "{id:?}");
+            assert!(marker.get("deployment_id").is_none(), "{id:?}: {marker}");
+        }
+    }
+
+    #[test]
+    fn deployment_id_changed_after_signing_refuses_the_update() {
+        let mut repo = TestRepo::new().with_deployment_id("dep-1");
+        repo.tamper("metadata/targets.json", |bytes| {
+            String::from_utf8(bytes)
+                .unwrap()
+                .replace("dep-1", "dep-2")
+                .into_bytes()
+        });
+        let tmp = harness_base();
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(!tmp.path().join("active").exists());
+    }
+
+    /// A second deployment of the runtime already in its trial changes nothing:
+    /// the trial still answers for the deployment that started it.
+    #[test]
+    fn deployment_id_of_an_open_trial_is_kept_when_another_deployment_sends_its_runtime() {
+        let tmp = harness_base();
+        let host = TrialHost::new(tmp.path());
+        let first = TestRepo::new().with_health().with_deployment_id("dep-1");
+        let (result, _) = add_with_host(&first, tmp.path(), &host);
+        result.unwrap();
+        let second = TestRepo::new().with_health().with_deployment_id("dep-2");
+
+        let (result, _) = add_with_host(&second, tmp.path(), &host);
+
+        result.unwrap();
+        assert_eq!(read_marker(tmp.path())["deployment_id"], "dep-1");
+    }
+
+    #[test]
+    fn deployment_id_is_in_the_record_of_an_activation_without_a_gate() {
+        let repo = TestRepo::new().with_health().with_deployment_id("dep-1");
+        let tmp = harness_base();
+        let mut host = TrialHost::new(tmp.path());
+        host.gate = crate::boot_verify::GateState::Unavailable;
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        result.unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(crate::outcome::outcome_path(tmp.path())).unwrap())
+                .unwrap();
+        assert_eq!(record["deployment_id"], "dep-1");
     }
 
     #[test]

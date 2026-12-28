@@ -159,6 +159,8 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   new `rejected` outcome; a record that carries them has `format_version` 2,
   and an OS record is written as before. `avocadoctl update status` shows a
   trial in progress and the rejected runtimes beside the last outcome.
+  A `_deployment_id` string in the signed top-level `targets.json` is kept with
+  the update and returned as `deployment_id` in both the trial and the outcome.
 - **`verify_written` update setting.** Under `[avocado.update]`, default
   `true`. Every slot write is flushed and read back, and compared with the
   artifact's sha256, before the slot is activated. It costs one extra read of
