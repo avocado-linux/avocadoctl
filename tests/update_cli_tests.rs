@@ -417,6 +417,28 @@ fn runtime_trial_rollback_restarts_the_units_of_the_restored_runtime() {
 }
 
 #[test]
+fn runtime_trial_whose_refresh_failed_is_rolled_back_even_when_its_health_passes() {
+    let rig = TrialRig::new("r2");
+    let mut marker: Value =
+        serde_json::from_slice(&fs::read(marker_path(rig.base())).unwrap()).unwrap();
+    marker["health"] = health("true", 1);
+    marker["reject_reason"] = json!("extension refresh failed: no such hook");
+    fs::write(marker_path(rig.base()), marker.to_string()).unwrap();
+
+    let out = rig.run_gate();
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let status = status_json(rig.base());
+    assert_eq!(status["outcome"], "rolled_back", "{status}");
+    assert_eq!(
+        status["reason"], "extension refresh failed: no such hook",
+        "{status}"
+    );
+    assert_eq!(status["rejected"][0]["runtime_id"], "r2", "{status}");
+    assert_eq!(active_target(rig.base()), Path::new("runtimes/r1"));
+}
+
+#[test]
 fn runtime_trial_outcome_carries_the_deployment_id_of_its_marker() {
     for (active, outcome) in [("r2", "rolled_back"), ("r1", "interrupted")] {
         let rig = TrialRig::new(active);

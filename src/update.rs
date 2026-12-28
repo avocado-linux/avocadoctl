@@ -5369,7 +5369,7 @@ mod tests {
         let new = repo.runtime_id();
         let probe = format!("gate_state marker=false active=Some({old:?})");
         assert_eq!(*host.calls.borrow(), vec![probe.clone()]);
-        refresh.finish(&host);
+        refresh.finish(tmp.path(), Ok(()), &host);
         assert_eq!(
             *host.calls.borrow(),
             vec![probe, format!("start marker=true active=Some({new:?})")]
