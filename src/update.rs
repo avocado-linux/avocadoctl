@@ -2928,8 +2928,8 @@ mod tests {
         /// An OS bundle the manifest asks for: (image id, sha256 the manifest
         /// records, signed targets entry as (sha256, length) when there is one).
         os_bundle: Option<RepoOsBundle>,
-        /// The manifest declares a health section.
-        health: bool,
+        /// The health section the manifest declares.
+        health: Option<serde_json::Value>,
     }
 
     struct RepoOsBundle {
@@ -2950,13 +2950,13 @@ mod tests {
                 delegation_expires: None,
                 overrides: std::collections::HashMap::new(),
                 os_bundle: None,
-                health: false,
+                health: None,
             }
         }
 
         /// Make the manifest declare a health section.
         fn with_health(mut self) -> Self {
-            self.health = true;
+            self.health = Some(serde_json::json!({ "units": ["app.service"] }));
             self
         }
 
@@ -3039,8 +3039,8 @@ mod tests {
                 "runtime": { "name": "harness", "version": "1.0.0" },
                 "extensions": []
             });
-            if self.health {
-                manifest["health"] = serde_json::json!({ "units": ["app.service"] });
+            if let Some(health) = &self.health {
+                manifest["health"] = health.clone();
             }
             if let Some(bundle) = &self.os_bundle {
                 manifest["os_bundle"] = serde_json::json!({
@@ -5484,6 +5484,24 @@ mod tests {
             before
         );
         assert!(host.calls.borrow().iter().all(|c| !c.starts_with("start")));
+    }
+
+    #[test]
+    fn runtime_trial_add_with_an_unknown_health_key_is_refused_before_activation() {
+        let mut repo = TestRepo::new().with_health();
+        repo.health = Some(serde_json::json!({
+            "units": ["app.service"], "future_condition": true
+        }));
+        let tmp = harness_base();
+        let host = TrialHost::new(tmp.path());
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        let message = staging_failure(result);
+        assert!(message.contains("future_condition"), "{message}");
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+        assert!(!tmp.path().join("pending-update.json").exists());
+        assert!(!tmp.path().join("runtimes").join(repo.runtime_id()).exists());
     }
 
     #[test]
