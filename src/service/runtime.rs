@@ -230,32 +230,40 @@ pub fn add_from_url_streaming(
         eprintln!("✗ Update failed: {e}");
         e
     })?;
-    let refresh = |trial| {
-        if config.auto_gc() {
-            let _ = garbage_collect(config);
-        }
-        no_reboot_stream(refresh_activated_streaming(
-            config,
-            previous,
-            trial,
-            &SystemHost,
-        ))
-    };
+    Ok(stream_update_outcome(
+        outcome,
+        policy,
+        override_reboot,
+        |trial| {
+            if config.auto_gc() {
+                let _ = garbage_collect(config);
+            }
+            refresh_activated_streaming(config, previous, trial, &SystemHost)
+        },
+    ))
+}
 
+/// [`apply_update_outcome`] with streaming output.
+fn stream_update_outcome(
+    outcome: UpdateOutcome,
+    policy: RebootPolicy,
+    override_reboot: Option<bool>,
+    on_activated: impl FnOnce(Option<TrialRefresh>) -> StreamHandle,
+) -> RebootStream {
     match outcome {
-        UpdateOutcome::RebootRequired => Ok(reboot_stream(reboot_streaming(
+        UpdateOutcome::RebootRequired => reboot_stream(reboot_streaming(
             policy,
             override_reboot,
             "OS update applied.",
-        ))),
+        )),
         // Nothing changed, so nothing to refresh. Refreshing here would tear down
         // and re-merge every extension — including the one the caller is running
         // from — for no reason.
-        UpdateOutcome::AlreadyCurrent => Ok(no_reboot_stream(message_streaming(
+        UpdateOutcome::AlreadyCurrent => no_reboot_stream(message_streaming(
             "Runtime already at target version, nothing to do.",
-        ))),
-        UpdateOutcome::Activated => Ok(refresh(None)),
-        UpdateOutcome::ActivatedOnTrial(trial) => Ok(refresh(Some(trial))),
+        )),
+        UpdateOutcome::Activated => no_reboot_stream(on_activated(None)),
+        UpdateOutcome::ActivatedOnTrial(trial) => no_reboot_stream(on_activated(Some(trial))),
     }
 }
 
@@ -2364,6 +2372,55 @@ mod runtime_trial_tests {
                 "{name}: {marker}"
             );
         }
+    }
+
+    /// The outcome of an update that put `rt-new` on trial.
+    fn trial_outcome(base: &Path) -> UpdateOutcome {
+        let manifest: RuntimeManifest =
+            serde_json::from_str(&manifest_json("rt-new", true)).unwrap();
+        let trial = activate_with_trial(&manifest, base, &Host::new(base)).unwrap();
+        UpdateOutcome::ActivatedOnTrial(trial.expect("a trial was started"))
+    }
+
+    #[test]
+    fn runtime_trial_of_an_update_is_handed_to_the_refresh() {
+        let (tmp, _config) = health_base();
+        let mut handed = None;
+
+        apply_update_outcome(
+            trial_outcome(tmp.path()),
+            RebootPolicy::Manual,
+            None,
+            &SystemReboot,
+            |trial| {
+                handed = trial;
+                Ok(vec![])
+            },
+        )
+        .unwrap();
+
+        assert!(handed.is_some(), "no gate would start");
+    }
+
+    #[test]
+    fn runtime_trial_of_a_streamed_update_is_handed_to_the_refresh() {
+        let (tmp, _config) = health_base();
+        let mut handed = None;
+
+        let stream = stream_update_outcome(
+            trial_outcome(tmp.path()),
+            RebootPolicy::Manual,
+            None,
+            |trial| {
+                handed = trial;
+                message_streaming("refreshed")
+            },
+        );
+        let reboot_required = stream.2;
+        drain_opt(Some(stream));
+
+        assert!(handed.is_some(), "no gate would start");
+        assert!(!reboot_required);
     }
 
     #[test]
