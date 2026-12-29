@@ -194,11 +194,24 @@ fn finish_os_apply(
         output.is_json(),
     );
     let (policy, _warning) = crate::service::runtime::policy_for_gate(config, before);
+    let base_dir = config.get_avocado_base_dir();
+    let base_path = Path::new(&base_dir);
+    let flag = reboot_override(matches);
+    // At the prompt the operator is asked again; the answer is what is kept.
+    let choice = if client_will_ask(flag, interactive) {
+        None
+    } else {
+        crate::os_update::remember_reboot_choice(base_path, flag)
+    };
     let outcome = crate::reboot::finish_os_apply(
         policy,
-        reboot_override(matches),
+        choice,
         interactive,
-        ask_reboot_now,
+        || {
+            let yes = ask_reboot_now();
+            crate::os_update::remember_reboot_choice(base_path, Some(yes));
+            yes
+        },
         &crate::reboot::SystemReboot,
     );
     if outcome == crate::reboot::GateOutcome::Deferred {

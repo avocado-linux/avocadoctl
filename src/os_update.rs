@@ -462,6 +462,11 @@ pub struct PendingUpdate {
     /// decides it has not happened yet. Absent on markers older than this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_boot_id: Option<String>,
+    /// The operator declined the reboot (`--no-reboot`, or no at the prompt).
+    /// A re-send of this update carries no reboot value, and this keeps it from
+    /// rebooting under `auto`; only an explicit `reboot: true` ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reboot_deferred: bool,
     /// What the marker guards. A marker without the key is an OS marker, which
     /// is every marker written before runtime trials existed; the key is
     /// written only for a runtime one.
@@ -662,6 +667,7 @@ fn apply_os_update_in(
         reject_reason: None,
         promoted_runtime_id: None,
         applied_boot_id: None,
+        reboot_deferred: false,
         kind: UpdateKind::Os,
     };
     write_pending_update(&pending, base_dir)?;
@@ -986,6 +992,30 @@ pub(crate) fn pending_reboot_runtime(base_dir: &Path) -> Option<String> {
         PendingLoad::Present(p) if p.phase.effective() == Phase::Activated => p.runtime_id,
         _ => None,
     }
+}
+
+/// Record an explicit reboot choice in a pending update and answer the choice
+/// this call is decided by: the explicit one, else `Some(false)` when an
+/// earlier call declined the reboot. A marker that cannot be written only warns;
+/// the choice still holds for this call.
+pub(crate) fn remember_reboot_choice(base_dir: &Path, choice: Option<bool>) -> Option<bool> {
+    let path = pending_update_path_in(base_dir);
+    let PendingLoad::Present(mut pending) = load_pending_update_from(&path) else {
+        return choice;
+    };
+    if pending.phase.effective() != Phase::Activated {
+        return choice;
+    }
+    let Some(reboot) = choice else {
+        return pending.reboot_deferred.then_some(false);
+    };
+    if pending.reboot_deferred == reboot {
+        pending.reboot_deferred = !reboot;
+        if let Err(e) = write_pending_update_at(&pending, &path) {
+            eprintln!("    Warning: could not record the reboot choice: {e}");
+        }
+    }
+    choice
 }
 
 /// Refuse an OS update while an earlier one is still waiting on a boot: in the
@@ -4273,6 +4303,7 @@ fn apply_os_update_streaming_in<R: Read>(
         reject_reason: None,
         promoted_runtime_id: None,
         applied_boot_id: None,
+        reboot_deferred: false,
         kind: UpdateKind::Os,
     };
     write_pending_update(&pending, base_dir)?;
@@ -5408,6 +5439,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
+            reboot_deferred: false,
             kind: UpdateKind::Os,
         };
         assert!(commit_os_update(&pending, false).is_ok());
@@ -5449,6 +5481,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
+            reboot_deferred: false,
             kind: UpdateKind::Os,
         };
         let path = tmp.path().join("pending.json");
@@ -5499,6 +5532,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
+            reboot_deferred: false,
             kind: UpdateKind::Os,
         };
 
@@ -5545,6 +5579,7 @@ PRETTY_NAME="Avocado Linux 2024.1"
             reject_reason: None,
             promoted_runtime_id: None,
             applied_boot_id: None,
+            reboot_deferred: false,
             kind: UpdateKind::Os,
         }
     }

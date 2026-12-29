@@ -157,11 +157,13 @@ fn reboot_message(policy: RebootPolicy, override_reboot: Option<bool>, applied: 
 /// is never interactive: a present override decides, otherwise `auto` reboots
 /// and `manual` leaves the device running.
 fn request_os_reboot(
+    base_dir: &Path,
     policy: RebootPolicy,
     override_reboot: Option<bool>,
     host: &impl RebootHost,
     applied: &str,
 ) -> ApplyResult {
+    let override_reboot = crate::os_update::remember_reboot_choice(base_dir, override_reboot);
     reboot::finish_os_apply(policy, override_reboot, false, || false, host);
     ApplyResult {
         log: vec![reboot_message(policy, override_reboot, applied)],
@@ -172,6 +174,7 @@ fn request_os_reboot(
 /// Turn the outcome of a TUF update into the batch result. `on_activated`
 /// runs the extension refresh, which only an activated runtime needs.
 fn apply_update_outcome(
+    base_dir: &Path,
     outcome: UpdateOutcome,
     policy: RebootPolicy,
     override_reboot: Option<bool>,
@@ -180,6 +183,7 @@ fn apply_update_outcome(
 ) -> Result<ApplyResult, AvocadoError> {
     match outcome {
         UpdateOutcome::RebootRequired => Ok(request_os_reboot(
+            base_dir,
             policy,
             override_reboot,
             host,
@@ -205,10 +209,12 @@ fn apply_update_outcome(
 /// to the gate, and completes. The message goes first so the caller sees it
 /// before an `auto` reboot takes the daemon down.
 fn reboot_streaming(
+    base_dir: &Path,
     policy: RebootPolicy,
     override_reboot: Option<bool>,
     applied: &str,
 ) -> StreamHandle {
+    let override_reboot = crate::os_update::remember_reboot_choice(base_dir, override_reboot);
     let msg = reboot_message(policy, override_reboot, applied);
     let (tx, rx) = mpsc::sync_channel(4);
     let handle = thread::spawn(move || {
@@ -251,6 +257,7 @@ pub fn add_from_url_streaming(
     })?;
     let (policy, _warning) = policy_for_gate(config, before);
     Ok(stream_update_outcome(
+        base_path,
         outcome,
         policy,
         override_reboot,
@@ -265,6 +272,7 @@ pub fn add_from_url_streaming(
 
 /// [`apply_update_outcome`] with streaming output.
 fn stream_update_outcome(
+    base_dir: &Path,
     outcome: UpdateOutcome,
     policy: RebootPolicy,
     override_reboot: Option<bool>,
@@ -272,6 +280,7 @@ fn stream_update_outcome(
 ) -> RebootStream {
     match outcome {
         UpdateOutcome::RebootRequired => reboot_stream(reboot_streaming(
+            base_dir,
             policy,
             override_reboot,
             "OS update applied.",
@@ -398,6 +407,7 @@ fn activate_runtime_streaming_with(
     let before = decided_policy(config);
     if reapplies_pending {
         return Ok(Some(reboot_stream(reboot_streaming(
+            base_path,
             before.0,
             override_reboot,
             "OS update already applied.",
@@ -407,6 +417,7 @@ fn activate_runtime_streaming_with(
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         let (policy, _warning) = policy_for_gate(config, before);
         return Ok(Some(reboot_stream(reboot_streaming(
+            base_path,
             policy,
             override_reboot,
             "OS change required.",
@@ -466,13 +477,20 @@ pub fn add_from_url(
     })?;
 
     let (policy, warning) = policy_for_gate(config, before);
-    apply_update_outcome(outcome, policy, override_reboot, &SystemReboot, |trial| {
-        let result = refresh_activated(config, previous, trial, &SystemHost);
-        if config.auto_gc() {
-            let _ = garbage_collect(config);
-        }
-        result
-    })
+    apply_update_outcome(
+        base_path,
+        outcome,
+        policy,
+        override_reboot,
+        &SystemReboot,
+        |trial| {
+            let result = refresh_activated(config, previous, trial, &SystemHost);
+            if config.auto_gc() {
+                let _ = garbage_collect(config);
+            }
+            result
+        },
+    )
     .map(|result| with_policy_warning(result, warning))
 }
 
@@ -623,7 +641,13 @@ fn activate_runtime_with_hosts(
     let (policy, warning) = decided_policy(config);
     if reapplies_pending {
         return Ok(with_policy_warning(
-            request_os_reboot(policy, override_reboot, host, "OS update already applied."),
+            request_os_reboot(
+                base_path,
+                policy,
+                override_reboot,
+                host,
+                "OS update already applied.",
+            ),
             warning,
         ));
     }
@@ -631,7 +655,13 @@ fn activate_runtime_with_hosts(
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         let (policy, warning) = policy_for_gate(config, (policy, warning));
         return Ok(with_policy_warning(
-            request_os_reboot(policy, override_reboot, host, "OS change required."),
+            request_os_reboot(
+                base_path,
+                policy,
+                override_reboot,
+                host,
+                "OS change required.",
+            ),
             warning,
         ));
     }
@@ -1283,10 +1313,17 @@ mod reboot_gate_tests {
     fn run(outcome: UpdateOutcome, policy: RebootPolicy) -> (ApplyResult, u32, bool) {
         let host = FakeHost(Cell::new(0));
         let refreshed = Cell::new(false);
-        let result = apply_update_outcome(outcome, policy, None, &host, |_| {
-            refreshed.set(true);
-            Ok(vec!["refreshed".to_string()])
-        })
+        let result = apply_update_outcome(
+            Path::new("/nonexistent"),
+            outcome,
+            policy,
+            None,
+            &host,
+            |_| {
+                refreshed.set(true);
+                Ok(vec!["refreshed".to_string()])
+            },
+        )
         .unwrap();
         (result, host.0.get(), refreshed.get())
     }
@@ -1345,6 +1382,7 @@ mod reboot_gate_tests {
     fn run_override(policy: RebootPolicy, override_reboot: Option<bool>) -> (ApplyResult, u32) {
         let host = FakeHost(Cell::new(0));
         let result = apply_update_outcome(
+            Path::new("/nonexistent"),
             UpdateOutcome::RebootRequired,
             policy,
             override_reboot,
@@ -1390,6 +1428,7 @@ mod reboot_gate_tests {
     fn override_reaches_the_activate_path_gate() {
         let host = FakeHost(Cell::new(0));
         let r = request_os_reboot(
+            Path::new("/nonexistent"),
             RebootPolicy::Auto,
             Some(false),
             &host,
@@ -1398,6 +1437,7 @@ mod reboot_gate_tests {
         assert!(r.reboot_required);
         assert_eq!(host.0.get(), 0);
         let r = request_os_reboot(
+            Path::new("/nonexistent"),
             RebootPolicy::Manual,
             Some(true),
             &host,
@@ -1410,10 +1450,22 @@ mod reboot_gate_tests {
     #[test]
     fn activate_path_os_change_goes_through_the_same_gate() {
         let host = FakeHost(Cell::new(0));
-        let manual = request_os_reboot(RebootPolicy::Manual, None, &host, "OS change required.");
+        let manual = request_os_reboot(
+            Path::new("/nonexistent"),
+            RebootPolicy::Manual,
+            None,
+            &host,
+            "OS change required.",
+        );
         assert!(manual.reboot_required);
         assert_eq!(host.0.get(), 0);
-        let auto = request_os_reboot(RebootPolicy::Auto, None, &host, "OS change required.");
+        let auto = request_os_reboot(
+            Path::new("/nonexistent"),
+            RebootPolicy::Auto,
+            None,
+            &host,
+            "OS change required.",
+        );
         assert!(auto.reboot_required);
         assert_eq!(host.0.get(), 1);
     }
@@ -2411,6 +2463,7 @@ mod runtime_trial_tests {
         let mut handed = None;
 
         apply_update_outcome(
+            Path::new("/nonexistent"),
             trial_outcome(tmp.path()),
             RebootPolicy::Manual,
             None,
@@ -2431,6 +2484,7 @@ mod runtime_trial_tests {
         let mut handed = None;
 
         let stream = stream_update_outcome(
+            Path::new("/nonexistent"),
             trial_outcome(tmp.path()),
             RebootPolicy::Manual,
             None,

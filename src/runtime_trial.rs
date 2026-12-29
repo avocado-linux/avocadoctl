@@ -269,6 +269,7 @@ pub fn begin(
         reject_reason: None,
         promoted_runtime_id: None,
         applied_boot_id: None,
+        reboot_deferred: false,
         kind: UpdateKind::Runtime,
     };
     if let Err(e) = write_pending_update_at(&marker, &pending_update_path_in(base)) {

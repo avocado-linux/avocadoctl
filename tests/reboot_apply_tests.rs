@@ -400,3 +400,27 @@ fn manual_read_before_the_apply_defers_even_if_the_file_then_says_auto() {
 
     assert_eq!(device.reboot_calls(), 0, "{stdout}");
 }
+
+#[test]
+fn a_re_sent_update_keeps_the_no_reboot_choice_until_an_explicit_reboot() {
+    let device = Device::start("auto");
+    device.add(&["--no-reboot"]);
+
+    // The same runtime offered again, with no reboot value: what an agent sends.
+    let stdout = device.add(&[]);
+
+    assert!(says_pending(&stdout), "{stdout}");
+    assert_eq!(device.reboot_calls(), 0, "{stdout}");
+    let stdout = succeeded(&device.client(&["runtime", "activate", RUNTIME_ID]));
+    assert!(says_pending(&stdout), "{stdout}");
+    assert_eq!(device.reboot_calls(), 0, "{stdout}");
+
+    device.add(&["--reboot"]);
+    assert_eq!(device.reboot_calls(), 1);
+    device.add(&[]);
+    assert_eq!(
+        device.reboot_calls(),
+        2,
+        "--reboot ended the choice, so auto applies again"
+    );
+}
