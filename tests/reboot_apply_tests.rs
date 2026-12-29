@@ -232,6 +232,11 @@ impl Device {
     /// A sorting-loader bundle whose first activation fails, leaving the marker
     /// activated with no runtime id. Its rollback touches `rolled-back`.
     fn with_failing_activation() -> Self {
+        Self::failing_first_activation("true")
+    }
+
+    /// The same, with a rollback that runs `then` after the touch.
+    fn failing_first_activation(then: &str) -> Self {
         let dir = TempDir::new().unwrap();
         let config = dir.path().join("avocadoctl.conf");
         fs::write(&config, config_text("auto")).unwrap();
@@ -240,7 +245,10 @@ impl Device {
             "test -e '{0}' || {{ touch '{0}'; exit 1; }}",
             failed.display()
         );
-        let rollback = format!("touch '{}'", dir.path().join("rolled-back").display());
+        let rollback = format!(
+            "touch '{}' && {then}",
+            dir.path().join("rolled-back").display()
+        );
         let bundle = os_bundle("sdboot-ab", &activate, Some(&rollback));
         Self::launch(dir, Signer::new(), bundle)
     }
@@ -631,20 +639,37 @@ fn a_failed_activation_is_rolled_back_by_a_refresh() {
 
 /// An agent only re-sends; nobody runs a refresh.
 #[test]
-fn a_failed_activation_is_rolled_back_by_a_re_send() {
+fn a_re_send_after_a_failed_activation_rolls_back_and_goes_on() {
     let device = Device::with_failing_activation();
     let out = device.client(&["runtime", "add", "--url", &device.url]);
     assert!(!out.status.success(), "{out:?}");
 
+    let stdout = device.add(&[]);
+
+    assert!(device.path("rolled-back").exists(), "{stdout}");
+    assert_eq!(device.reboot_calls(), 1, "{stdout}");
+}
+
+/// A slot may be selected that nothing has checked, so the marker must survive.
+#[test]
+fn a_failed_rollback_keeps_the_update_marked_rejected() {
+    let device = Device::failing_first_activation("false");
+    let out = device.client(&["runtime", "add", "--url", &device.url]);
+    assert!(!out.status.success(), "{out:?}");
+
+    for _ in 0..2 {
+        succeeded(&device.client(&["refresh"]));
+        let marker: serde_json::Value = serde_json::from_slice(&device.marker()).unwrap();
+        assert_eq!(marker["phase"], "rejected");
+    }
     let out = device.client(&["runtime", "add", "--url", &device.url]);
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{out:?}");
-    assert!(stderr.contains("rolled back"), "{stderr}");
-    assert!(device.path("rolled-back").exists());
-    // The test boot goes on, so the next re-send shows what the reboot allows.
-    device.add(&[]);
-    assert_eq!(device.reboot_calls(), 1);
+    assert!(stderr.contains("rolling back"), "{stderr}");
+    let marker: serde_json::Value = serde_json::from_slice(&device.marker()).unwrap();
+    assert_eq!(marker["phase"], "rejected");
+    assert_eq!(device.reboot_calls(), 0);
 }
 
 #[test]

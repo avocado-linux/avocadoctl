@@ -183,15 +183,7 @@ pub fn perform_update(
     // cannot unlink the inode we hold.
     let _lock = acquire_update_lock(base_dir)?;
 
-    match crate::commands::ext::settle_abandoned_apply(base_dir) {
-        Ok(false) => {}
-        Ok(true) => {
-            return Err(UpdateError::StagingFailed(
-                crate::commands::ext::ABANDONED_APPLY_ROLLED_BACK.to_string(),
-            ))
-        }
-        Err(e) => return Err(UpdateError::StagingFailed(e.to_string())),
-    }
+    crate::commands::ext::settle_abandoned_apply(base_dir).map_err(UpdateError::StagingFailed)?;
 
     let (outcome, accepted) = run_update(
         url,

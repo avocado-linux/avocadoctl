@@ -172,12 +172,8 @@ pub(crate) fn gate_override(
 
 /// [`crate::commands::ext::settle_abandoned_apply`] as a request's answer.
 fn settle_abandoned(base_dir: &Path) -> Result<(), AvocadoError> {
-    let reason = match crate::commands::ext::settle_abandoned_apply(base_dir) {
-        Ok(false) => return Ok(()),
-        Ok(true) => crate::commands::ext::ABANDONED_APPLY_ROLLED_BACK.to_string(),
-        Err(e) => e.to_string(),
-    };
-    Err(AvocadoError::StagingFailed { reason })
+    crate::commands::ext::settle_abandoned_apply(base_dir)
+        .map_err(|reason| AvocadoError::StagingFailed { reason })
 }
 
 /// What the daemon tells the caller once an OS apply is staged. The daemon

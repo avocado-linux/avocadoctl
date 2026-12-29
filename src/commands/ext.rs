@@ -605,17 +605,21 @@ fn merge_boot_pass_at(
         crate::os_update::PendingLoad::Present(p) => Some(p.clone()),
         _ => None,
     };
-    // The new OS of an abandoned apply never booted, so whatever the running one
-    // reports it does not match: decide it as a mismatch, which rolls back.
-    if !apply_running && crate::boot_verify::abandoned_apply(&load, current_boot_id) {
-        return crate::boot_verify::boot_pass(
-            load,
-            base_path,
-            || false,
-            crate::boot_verify::gate_unit_state,
-            in_initrd,
-            host,
-        );
+    if crate::boot_verify::abandoned_apply(&load, current_boot_id) {
+        if let (crate::os_update::PendingLoad::Present(m), Some(current)) = (&load, current_boot_id)
+        {
+            // The running apply owns the marker, a rejected one included.
+            if apply_running {
+                return Ok(crate::boot_verify::BootPass::Deferred {
+                    update_id: m.update_id.clone(),
+                    applied_boot_id: current.to_string(),
+                });
+            }
+            if let Err(e) = crate::boot_verify::roll_back_abandoned(m, base_path, host) {
+                output.error("OS Update", &e);
+            }
+            return Ok(crate::boot_verify::BootPass::Executed { moved: false });
+        }
     }
     crate::boot_verify::merge_boot_pass(
         load,
@@ -628,37 +632,28 @@ fn merge_boot_pass_at(
     )
 }
 
-/// What a request is answered when settling an abandoned apply rebooted.
-pub(crate) const ABANDONED_APPLY_ROLLED_BACK: &str =
-    "an earlier OS update never finished; it was rolled back and the device is rebooting. \
-     Send the request again after the reboot";
-
 /// Roll back an apply that left a marker and will never finish, so that a
 /// request does not wait on a refresh nobody runs. The caller holds the update
-/// lock, which proves no apply is running. Returns whether the device was sent
-/// to reboot.
-pub(crate) fn settle_abandoned_apply(base_path: &Path) -> Result<bool, SystemdError> {
+/// lock, which proves no apply is running. Nothing reboots, and the request goes
+/// on unless the rollback failed.
+pub(crate) fn settle_abandoned_apply(base_path: &Path) -> Result<(), String> {
     let current_boot_id = crate::outcome::current_boot_id();
     let load = crate::os_update::load_pending_update_from(
         &crate::os_update::pending_update_path_in(base_path),
     );
-    if !crate::boot_verify::abandoned_apply(&load, current_boot_id.as_deref()) {
-        return Ok(false);
+    let abandoned = crate::boot_verify::abandoned_apply(&load, current_boot_id.as_deref());
+    let crate::os_update::PendingLoad::Present(marker) = load else {
+        return Ok(());
+    };
+    if !abandoned {
+        return Ok(());
     }
     let output = OutputManager::new(false, false);
     let host = RealBootHost {
         output: &output,
         base_path,
     };
-    let pass = merge_boot_pass_at(
-        base_path,
-        current_boot_id.as_deref(),
-        false,
-        &host,
-        &output,
-        true,
-    )?;
-    Ok(report_merge_boot_pass(&pass, &output))
+    crate::boot_verify::roll_back_abandoned(&marker, base_path, &host)
 }
 
 /// Report what the merge-time boot pass did. Returns `true` when a rollback
@@ -5882,6 +5877,31 @@ OTHER_KEY=value
             "no reboot, rollback or slot change: {:?}",
             host.calls.borrow()
         );
+    }
+
+    /// The device still runs the previous slot, so there is nothing to reboot
+    /// into, and a reboot here would repeat on every re-send of a bad update.
+    #[test]
+    fn an_abandoned_apply_is_rolled_back_without_a_reboot() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = crate::os_update::pending_update_path_in(dir.path());
+        let mut marker = activated_marker_applied_in("boot-1");
+        marker.runtime_id = None;
+        crate::os_update::write_pending_update_at(&marker, &path).unwrap();
+        let host = RecordingBootHost::default();
+        let output = OutputManager::new(false, false);
+
+        let pass =
+            merge_boot_pass_at(dir.path(), Some("boot-1"), false, &host, &output, false).unwrap();
+
+        assert!(
+            matches!(
+                pass,
+                crate::boot_verify::BootPass::Executed { moved: false }
+            ),
+            "{pass:?}"
+        );
+        assert_eq!(*host.calls.borrow(), ["rollback", "record", "clear_marker"]);
     }
 
     #[test]

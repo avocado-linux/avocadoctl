@@ -902,7 +902,7 @@ fn promote_marker_phase(base_dir: &Path, phase: Phase) -> Result<(), OsUpdateErr
 
 /// Move the marker to `phase`; a `reject_reason` given here is kept in the
 /// marker for the boot that rolls a rejected update back.
-fn rewrite_marker_phase(
+pub(crate) fn rewrite_marker_phase(
     base_dir: &Path,
     phase: Phase,
     reject_reason: Option<&str>,

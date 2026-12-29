@@ -261,15 +261,66 @@ pub(crate) fn deferred_same_boot(load: &PendingLoad, current_boot_id: Option<&st
     }
 }
 
+/// Why a marker whose abandoned apply could not be rolled back is rejected; it
+/// is how a later request in the same boot knows to try again.
+const ABANDONED_ROLLBACK_FAILED: &str = "rolling back an unfinished update failed";
+
 /// Whether `load` is what an apply that failed or died after activating leaves
 /// in the running boot: it names no runtime, and it carries the rollback actions
 /// that can undo it. Without them nothing can, so such a marker stays deferred
-/// and keeps being reported.
+/// and keeps being reported. One whose rollback already failed counts too.
 pub(crate) fn abandoned_apply(load: &PendingLoad, current_boot_id: Option<&str>) -> bool {
-    deferred_same_boot(load, current_boot_id)
-        && matches!(load, PendingLoad::Present(m) if m.is_os_marker()
-            && m.runtime_id.is_none()
-            && m.rollback.as_ref().is_some_and(|actions| !actions.is_empty()))
+    let (PendingLoad::Present(m), Some(current)) = (load, current_boot_id) else {
+        return false;
+    };
+    let undecided = match m.phase.effective() {
+        Phase::Activated => true,
+        Phase::Rejected => m
+            .reject_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(ABANDONED_ROLLBACK_FAILED)),
+        _ => false,
+    };
+    undecided
+        && m.is_os_marker()
+        && m.applied_boot_id.as_deref() == Some(current)
+        && m.runtime_id.is_none()
+        && m.rollback
+            .as_ref()
+            .is_some_and(|actions| !actions.is_empty())
+}
+
+/// Undo an abandoned apply. The device still runs the previous slot, so nothing
+/// reboots and the caller goes on. A rollback that fails leaves the selected
+/// slot unknown: the marker is kept as rejected, so the next boot rolls back
+/// instead of running a slot nothing checked.
+pub(crate) fn roll_back_abandoned(
+    marker: &PendingUpdate,
+    base_dir: &Path,
+    host: &impl BootHost,
+) -> Result<(), String> {
+    let (outcome, reason, failed) = match host.rollback(marker) {
+        Ok(_) => (Outcome::RolledBack, INTERRUPTED.to_string(), None),
+        Err(e) => {
+            let failed = format!("{ABANDONED_ROLLBACK_FAILED}: {e}");
+            (
+                Outcome::RollbackFailed,
+                rollback_failed_reason(INTERRUPTED, &e),
+                Some(failed),
+            )
+        }
+    };
+    let mut record = gate_record(marker, outcome);
+    record.reason = Some(reason);
+    host.record(base_dir, record);
+    let Some(failed) = failed else {
+        return host.clear_marker(base_dir);
+    };
+    if let Err(e) = crate::os_update::rewrite_marker_phase(base_dir, Phase::Rejected, Some(&failed))
+    {
+        host.warn(&format!("could not mark the update rejected: {e}"));
+    }
+    Err(failed)
 }
 
 /// `boot_pass` for the merge path: a deferred marker is left alone.
