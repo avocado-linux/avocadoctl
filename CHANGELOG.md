@@ -82,7 +82,11 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   when the update is offered again, does not reboot under `auto`, also while
   the confext that says `manual` is unmerged. `--reboot` ends it, and a yes at
   a later prompt reboots. A prompt that gets no answer, because the terminal is
-  gone or its input ended, records nothing. The flags and the prompt reach the daemon through the new optional
+  gone or its input ended, records nothing. An unusable `reboot` value is not
+  remembered. Nothing is held back while a prompt is open: the same update
+  offered again in that time follows the setting and can reboot the device. A
+  no that cannot be recorded, because another request holds the update lock for
+  several seconds, is an error and a non-zero exit. The flags and the prompt reach the daemon through the new optional
   `reboot` input of `AddFromUrl` and `Activate`: `--reboot` sends `true`,
   `--no-reboot` sends `false`, and a command that will ask sends `false` with
   the new optional `promptFollows`. On no it applies the pending runtime again
@@ -117,8 +121,10 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   running, and refuses other runtimes the same way. If that marker was written
   by the running boot and carries rollback actions, the apply that wrote it
   will never finish: the next extension merge, add or activation rolls it back
-  and reboots, and an add or activation is answered with an error that says so.
-  A rollback does not consult the `reboot` setting. An extension merge (`avocadoctl refresh` or an add from
+  and goes on. Nothing reboots, since the device still runs the previous slot.
+  A rollback that fails keeps the marker as `rejected`, which the next boot
+  rolls back; until then a merge, add or activation tries again, and an add or
+  activation is answered with the error. An extension merge (`avocadoctl refresh` or an add from
   a manifest) before the reboot leaves a deferred update alone and logs one
   line, to the journal and the varlink stream, that names the update id and the
   boot that applied it. The pending-update marker gains an optional

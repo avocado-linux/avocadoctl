@@ -110,7 +110,8 @@ error RuntimeRejected (runtime: string, reason: string)
 
 A `reboot` of `false`, and a reboot deferred by the `manual` setting, are remembered for the pending
 update until `reboot: true`. `promptFollows: true` marks a `false` sent only because the caller is
-about to ask the operator, which is not remembered.
+about to ask the operator, which is not remembered; the same update offered again before the answer
+follows the `reboot` setting.
 
 **org.avocado.Hitl** -- Hardware-in-the-loop testing:
 ```varlink

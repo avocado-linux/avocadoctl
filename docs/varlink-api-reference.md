@@ -489,10 +489,12 @@ A `reboot` of `false`, and a reboot deferred by the `manual` setting, are rememb
 update: applying the same runtime again with no `reboot` value does not reboot, and only
 `reboot: true` ends it. A caller that asks an operator after the reply sends `reboot: false` with
 `promptFollows: true`, which holds the reboot back without remembering it. On an answer of no, it
-applies the pending runtime again with `reboot: false`.
+applies the pending runtime again with `reboot: false`. Nothing is held back until then: the same
+update offered again while the operator is still being asked follows the `reboot` setting.
 
 An apply that failed after activating its slot and recorded no runtime is rolled back by the next
-add or activation, which is answered with `StagingFailed` while the device reboots.
+add or activation, which then goes on; nothing reboots. If the rollback fails, the update is kept as
+rejected and the request is answered with `StagingFailed`.
 
 ```c
 sd_json_variant *params = NULL;
