@@ -86,7 +86,8 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   remembered. Nothing is held back while a prompt is open: the same update
   offered again in that time follows the setting and can reboot the device. A
   no that cannot be recorded, because another request holds the update lock for
-  several seconds, is an error and a non-zero exit. The flags and the prompt reach the daemon through the new optional
+  several seconds or the pending-update marker cannot be written, is an error
+  and a non-zero exit. The flags and the prompt reach the daemon through the new optional
   `reboot` input of `AddFromUrl` and `Activate`: `--reboot` sends `true`,
   `--no-reboot` sends `false`, and a command that will ask sends `false` with
   the new optional `promptFollows`. On no it applies the pending runtime again
@@ -123,8 +124,11 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   will never finish: the next extension merge, add or activation rolls it back
   and goes on. Nothing reboots, since the device still runs the previous slot.
   A rollback that fails keeps the marker as `rejected`, which the next boot
-  rolls back; until then a merge, add or activation tries again, and an add or
-  activation is answered with the error. An extension merge (`avocadoctl refresh` or an add from
+  rolls back; until then a merge, add or activation tries again, an add or
+  activation is answered with the error, `avocadoctl refresh` prints it, and
+  `status` and `runtime list` show it (`rollbackFailed` on each entry of the
+  JSON list). `runtime list` also shows a pending update that names no runtime
+  (`rebootPending` on each entry of the JSON list). An extension merge (`avocadoctl refresh` or an add from
   a manifest) before the reboot leaves a deferred update alone and logs one
   line, to the journal and the varlink stream, that names the update id and the
   boot that applied it. The pending-update marker gains an optional
@@ -147,6 +151,10 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ### Fixed
 
+- **A refresh during a running apply no longer deletes its marker.** An
+  extension merge took the `writing` marker of an apply that was still running
+  for an interrupted one and removed it, which failed the apply. The merge now
+  leaves the marker alone while the apply holds the update lock.
 - **OS updates with `stream_os_to_partition` no longer fail.** The bundle is not
   downloaded in this mode, but the update still required it in `images/` and
   failed with `1 image(s) missing after staging` before it wrote a partition.

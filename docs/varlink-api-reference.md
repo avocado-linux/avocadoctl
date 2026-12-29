@@ -494,7 +494,12 @@ update offered again while the operator is still being asked follows the `reboot
 
 An apply that failed after activating its slot and recorded no runtime is rolled back by the next
 add or activation, which then goes on; nothing reboots. If the rollback fails, the update is kept as
-rejected and the request is answered with `StagingFailed`.
+rejected and the request is answered with an error: `UpdateFailed` from `AddFromUrl`, and
+`StagingFailed` from `Activate` and `AddFromManifest`.
+
+A `reboot` of `false` that cannot be written to the pending update is answered with `UpdateFailed`,
+from `AddFromUrl` and `Activate`. The update is applied and nothing reboots, but applying it again
+may reboot the device.
 
 ```c
 sd_json_variant *params = NULL;
