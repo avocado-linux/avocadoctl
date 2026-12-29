@@ -86,17 +86,20 @@ fn file_meta(bytes: &[u8]) -> serde_json::Value {
 
 /// An `.aos` with no artifacts, so nothing is written to a block device:
 /// `activate` is the only step that touches the machine.
-fn os_bundle(activate: &str) -> Vec<u8> {
+fn os_bundle(strategy: &str, activate: &str, rollback: Option<&str>) -> Vec<u8> {
     let bundle = serde_json::json!({
         "format_version": 1,
         "platform": "test",
         "architecture": "x86_64",
         "os_build_id": "not-the-running-os",
         "update": {
-            "strategy": "uboot-ab",
+            "strategy": strategy,
             "slot_detection": { "type": "command", "command": ["echo", "a"] },
             "artifacts": [],
-            "activate": [{ "type": "command", "command": ["sh", "-c", activate] }]
+            "activate": [{ "type": "command", "command": ["sh", "-c", activate] }],
+            "rollback": rollback.map(|script| serde_json::json!(
+                [{ "type": "command", "command": ["sh", "-c", script] }]
+            ))
         }
     })
     .to_string();
@@ -212,17 +215,10 @@ impl Device {
     /// to the configuration file, i.e. while the OS apply is running.
     fn start_with(policy: &str, during_apply: Option<&str>) -> Self {
         let dir = TempDir::new().unwrap();
-        let base = dir.path().join("base");
         let config = dir.path().join("avocadoctl.conf");
         fs::write(&config, config_text(policy)).unwrap();
 
         let signer = Signer::new();
-        fs::create_dir_all(base.join("metadata")).unwrap();
-        fs::write(base.join("metadata/root.json"), signer.root()).unwrap();
-        let other = base.join("runtimes").join(OTHER_ID);
-        fs::create_dir_all(&other).unwrap();
-        fs::write(other.join("manifest.json"), manifest_json(OTHER_ID, None)).unwrap();
-
         let activate = match during_apply {
             Some(value) => format!(
                 "printf '[avocado.update]\\nreboot = \"{value}\"\\n' > '{}'",
@@ -230,7 +226,38 @@ impl Device {
             ),
             None => "true".to_string(),
         };
-        let url = serve(repository(&signer, os_bundle(&activate)));
+        Self::launch(dir, signer, os_bundle("uboot-ab", &activate, None))
+    }
+
+    /// A sorting-loader bundle whose first activation fails, leaving the marker
+    /// activated with no runtime id. Its rollback touches `rolled-back`.
+    fn with_failing_activation() -> Self {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("avocadoctl.conf");
+        fs::write(&config, config_text("auto")).unwrap();
+        let failed = dir.path().join("failed-once");
+        let activate = format!(
+            "test -e '{0}' || {{ touch '{0}'; exit 1; }}",
+            failed.display()
+        );
+        let rollback = format!("touch '{}'", dir.path().join("rolled-back").display());
+        let bundle = os_bundle("sdboot-ab", &activate, Some(&rollback));
+        Self::launch(dir, Signer::new(), bundle)
+    }
+
+    fn launch(dir: TempDir, signer: Signer, bundle: Vec<u8>) -> Self {
+        let base = dir.path().join("base");
+        let config = dir.path().join("avocadoctl.conf");
+
+        fs::create_dir_all(base.join("metadata")).unwrap();
+        fs::write(base.join("metadata/root.json"), signer.root()).unwrap();
+        let other = base.join("runtimes").join(OTHER_ID);
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("manifest.json"), manifest_json(OTHER_ID, None)).unwrap();
+
+        fs::create_dir_all(base.join("images")).unwrap();
+        fs::write(base.join(format!("images/{BUNDLE_ID}.raw")), &bundle).unwrap();
+        let url = serve(repository(&signer, bundle));
 
         let socket_path = dir.path().join("avocadoctl.sock");
         let socket = format!("unix:{}", socket_path.display());
@@ -269,6 +296,10 @@ impl Device {
             url,
             _dir: dir,
         }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.base.parent().unwrap().join(name)
     }
 
     fn client(&self, args: &[&str]) -> Output {
@@ -468,4 +499,54 @@ fn the_direct_cli_refuses_the_active_runtime_while_another_is_pending() {
         .unwrap();
 
     assert!(!out.status.success(), "{out:?}");
+}
+
+#[test]
+fn a_failed_activation_is_rolled_back_by_a_refresh() {
+    let device = Device::with_failing_activation();
+    let out = device.client(&["runtime", "add", "--url", &device.url]);
+    assert!(!out.status.success(), "{out:?}");
+    let status = succeeded(&device.client(&["status"]));
+    assert!(status.contains("Reboot pending: an OS update"), "{status}");
+
+    succeeded(&device.client(&["refresh"]));
+
+    // The daemon runs in test mode, where a rollback does not run `reboot`.
+    assert!(device.path("rolled-back").exists());
+    assert!(!device.base.join("pending-update.json").exists());
+}
+
+/// An agent only re-sends; nobody runs a refresh.
+#[test]
+fn a_failed_activation_is_rolled_back_by_a_re_send() {
+    let device = Device::with_failing_activation();
+    let out = device.client(&["runtime", "add", "--url", &device.url]);
+    assert!(!out.status.success(), "{out:?}");
+
+    let out = device.client(&["runtime", "add", "--url", &device.url]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr.contains("rolled back"), "{stderr}");
+    assert!(device.path("rolled-back").exists());
+    // The test boot goes on, so the next re-send shows what the reboot allows.
+    device.add(&[]);
+    assert_eq!(device.reboot_calls(), 1);
+}
+
+#[test]
+fn an_apply_still_running_is_neither_reported_nor_rolled_back() {
+    let device = Device::with_failing_activation();
+    let out = device.client(&["runtime", "add", "--url", &device.url]);
+    assert!(!out.status.success(), "{out:?}");
+    // Holding the update lock is what a running apply looks like from outside.
+    let lock = fs::File::create(device.base.join(".update.lock")).unwrap();
+    lock.try_lock().unwrap();
+
+    let status = succeeded(&device.client(&["status"]));
+    succeeded(&device.client(&["refresh"]));
+
+    assert!(!status.contains("Reboot pending"), "{status}");
+    assert!(!device.path("rolled-back").exists());
+    assert_eq!(device.reboot_calls(), 0);
 }

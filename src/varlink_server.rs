@@ -281,6 +281,15 @@ fn runtime_entry_to_varlink(
     }
 }
 
+/// The `rebootPending` reply field. A marker that names no runtime is also what
+/// an apply still writing looks like, so it is reported only once no apply runs.
+fn reboot_pending(base_dir: &Path) -> Option<bool> {
+    match crate::os_update::pending_reboot(base_dir)? {
+        None if crate::update::update_in_progress(base_dir) => None,
+        _ => Some(true),
+    }
+}
+
 /// Convert a runtime listing, reading the marker on this call so a pending
 /// reboot never outlives the marker and survives a daemon restart.
 fn runtimes_to_varlink(
@@ -309,7 +318,7 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
             Ok(runtimes) => {
                 let base_dir = self.config.get_avocado_base_dir();
                 let base_path = Path::new(&base_dir);
-                let pending = crate::os_update::pending_reboot(base_path).map(|_| true);
+                let pending = reboot_pending(base_path);
                 call.reply(runtimes_to_varlink(runtimes, base_path), pending)
             }
             Err(e) => map_rt_error!(call, e),

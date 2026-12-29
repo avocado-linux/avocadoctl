@@ -261,6 +261,17 @@ pub(crate) fn deferred_same_boot(load: &PendingLoad, current_boot_id: Option<&st
     }
 }
 
+/// Whether `load` is what an apply that failed or died after activating leaves
+/// in the running boot: it names no runtime, and it carries the rollback actions
+/// that can undo it. Without them nothing can, so such a marker stays deferred
+/// and keeps being reported.
+pub(crate) fn abandoned_apply(load: &PendingLoad, current_boot_id: Option<&str>) -> bool {
+    deferred_same_boot(load, current_boot_id)
+        && matches!(load, PendingLoad::Present(m) if m.is_os_marker()
+            && m.runtime_id.is_none()
+            && m.rollback.as_ref().is_some_and(|actions| !actions.is_empty()))
+}
+
 /// `boot_pass` for the merge path: a deferred marker is left alone.
 pub(crate) fn merge_boot_pass(
     load: PendingLoad,

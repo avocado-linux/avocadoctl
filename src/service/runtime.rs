@@ -144,6 +144,16 @@ fn with_policy_warning(mut result: ApplyResult, warning: Option<String>) -> Appl
     result
 }
 
+/// [`crate::commands::ext::settle_abandoned_apply`] as a request's answer.
+fn settle_abandoned(base_dir: &Path) -> Result<(), AvocadoError> {
+    let reason = match crate::commands::ext::settle_abandoned_apply(base_dir) {
+        Ok(false) => return Ok(()),
+        Ok(true) => crate::commands::ext::ABANDONED_APPLY_ROLLED_BACK.to_string(),
+        Err(e) => e.to_string(),
+    };
+    Err(AvocadoError::StagingFailed { reason })
+}
+
 /// What the daemon tells the caller once an OS apply is staged. The daemon
 /// never prompts, so the gate's decision follows the override, else the policy.
 fn reboot_message(policy: RebootPolicy, override_reboot: Option<bool>, applied: &str) -> String {
@@ -326,6 +336,7 @@ fn add_from_manifest_streaming_with(
     check_manifest_health(&manifest, &manifest_content)?;
 
     let lock = update::acquire_update_lock(base_path)?;
+    settle_abandoned(base_path)?;
     if refuse_other_pending_reboot(base_path, &manifest.id)? {
         return Ok(message_streaming(&pending_manifest_message(&manifest.id)));
     }
@@ -392,6 +403,7 @@ fn activate_runtime_streaming_with(
         return Ok(resume_trial_streaming(&matched.id, config, trial_host).map(no_reboot_stream));
     }
     let lock = update::acquire_update_lock(base_path)?;
+    settle_abandoned(base_path)?;
     // Before the active-runtime shortcut: naming the active runtime while
     // another waits on a reboot is refused like any other activation. The
     // pending runtime can also be the active one, when an add repaired the OS
@@ -525,6 +537,7 @@ fn add_from_manifest_with(
     check_manifest_health(&manifest, &manifest_content)?;
 
     let lock = update::acquire_update_lock(base_path)?;
+    settle_abandoned(base_path)?;
     if refuse_other_pending_reboot(base_path, &manifest.id)? {
         return Ok(vec![pending_manifest_message(&manifest.id)]);
     }
@@ -627,6 +640,7 @@ fn activate_runtime_with_hosts(
         return resumed_or_no_op();
     }
     let lock = update::acquire_update_lock(base_path)?;
+    settle_abandoned(base_path)?;
     // See the streaming path: the pending check precedes the active shortcut.
     let reapplies_pending = refuse_other_pending_reboot(base_path, &matched.id)?;
     if is_active && !reapplies_pending {
