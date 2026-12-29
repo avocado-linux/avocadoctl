@@ -1,7 +1,5 @@
 use thiserror::Error;
 
-/// Unified error type for all avocadoctl service operations.
-/// Maps 1:1 to Varlink error declarations.
 /// How a pending reboot names what it activates. An apply cut short after
 /// activating records no runtime.
 fn pending_target(runtime: &str) -> String {
@@ -12,6 +10,8 @@ fn pending_target(runtime: &str) -> String {
     }
 }
 
+/// Unified error type for all avocadoctl service operations.
+/// Maps 1:1 to Varlink error declarations.
 #[derive(Error, Debug)]
 pub enum AvocadoError {
     #[error("Failed to run command '{command}': {source}")]
