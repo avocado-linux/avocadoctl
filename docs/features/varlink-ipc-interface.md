@@ -90,12 +90,12 @@ type Runtime (
     pendingReboot: ?bool
 )
 
-method List() -> (runtimes: []Runtime)
-method AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string, reboot: ?bool) ->
-    (message: string, done: bool, runtime: ?Runtime, rebootRequired: ?bool)
+method List() -> (runtimes: []Runtime, rebootPending: ?bool)
+method AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string, reboot: ?bool,
+    promptFollows: ?bool) -> (message: string, done: bool, runtime: ?Runtime, rebootRequired: ?bool)
 method AddFromManifest(manifestPath: string) -> ()
 method Remove(id: string) -> ()
-method Activate(id: string, reboot: ?bool) ->
+method Activate(id: string, reboot: ?bool, promptFollows: ?bool) ->
     (message: string, done: bool, runtime: ?Runtime, rebootRequired: ?bool)
 method Inspect(id: string) -> (runtime: Runtime)
 
@@ -107,6 +107,10 @@ error UpdateFailed (reason: string)
 error RebootPending (runtime: string)
 error RuntimeRejected (runtime: string, reason: string)
 ```
+
+A `reboot` of `false`, and a reboot deferred by the `manual` setting, are remembered for the pending
+update until `reboot: true`. `promptFollows: true` marks a `false` sent only because the caller is
+about to ask the operator, which is not remembered.
 
 **org.avocado.Hitl** -- Hardware-in-the-loop testing:
 ```varlink

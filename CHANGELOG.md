@@ -77,15 +77,19 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   means no). The prompt appears under `auto` and under `manual`; `auto` reboots
   by itself only when there is no terminal. Without a terminal the setting
   decides and stdin is never read; the daemon never prompts. A declined reboot
-  (`--no-reboot`, or no at the prompt) is remembered for that update: applying
-  the same runtime again with no flag, as an agent does when the update is
-  offered again, does not reboot under `auto`. `--reboot` ends it, and a yes at
-  a later prompt reboots. The flags and the prompt reach the daemon through the new optional
+  (`--no-reboot`, no at the prompt, or a deferral by `manual`) is remembered for
+  that update: applying the same runtime again with no flag, as an agent does
+  when the update is offered again, does not reboot under `auto`, also while
+  the confext that says `manual` is unmerged. `--reboot` ends it, and a yes at
+  a later prompt reboots. A prompt that gets no answer, because the terminal is
+  gone or its input ended, records nothing. The flags and the prompt reach the daemon through the new optional
   `reboot` input of `AddFromUrl` and `Activate`: `--reboot` sends `true`,
-  `--no-reboot` sends `false`, and a command that will ask sends `false` and
-  then, on yes, runs `reboot` in the `avocadoctl` process itself, so that
-  process needs the privilege to reboot. An old daemon ignores the input and an
-  old client omits it. When the reply carries `rebootRequired`, which reflects
+  `--no-reboot` sends `false`, and a command that will ask sends `false` with
+  the new optional `promptFollows`. On no it applies the pending runtime again
+  with `false`. On yes it runs `reboot` in the `avocadoctl` process itself, so
+  that process needs the privilege to reboot, and a reboot that fails is an
+  error and a non-zero exit. An old daemon ignores the inputs and an old client
+  omits them. When the reply carries `rebootRequired`, which reflects
   what that call did, the command prints
   `OS update applied. A reboot is pending; reboot to activate the new OS.`,
   and with `--output json` the result gains `"rebootRequired": true` only when
@@ -109,8 +113,12 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   `RebootPending` as well. The check runs under the update lock. The runtime
   list marks the pending entry, and `avocadoctl status` prints the pending line
   even when no runtime is active. An update that was activated but never named
-  its runtime is shown as `Reboot pending: an OS update`, and refuses other
-  runtimes the same way. An extension merge (`avocadoctl refresh` or an add from
+  its runtime is shown as `Reboot pending: an OS update` once no apply is
+  running, and refuses other runtimes the same way. If that marker was written
+  by the running boot and carries rollback actions, the apply that wrote it
+  will never finish: the next extension merge, add or activation rolls it back
+  and reboots, and an add or activation is answered with an error that says so.
+  A rollback does not consult the `reboot` setting. An extension merge (`avocadoctl refresh` or an add from
   a manifest) before the reboot leaves a deferred update alone and logs one
   line, to the journal and the varlink stream, that names the update id and the
   boot that applied it. The pending-update marker gains an optional
@@ -118,7 +126,7 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
   boot pass skips an `activated` marker whose `applied_boot_id` is the running
   boot. A marker without the field is decided as before, and an older
   `avocadoctl` ignores the field. It also gains an optional `reboot_deferred`
-  for the declined reboot. A configuration file that holds only
+  for the remembered deferral. A configuration file that holds only
   `[avocado.update]` now loads, with every other setting at its default. This
   holds from this release: an older `avocadoctl` refuses a file that has no
   `[avocado.ext]` table and exits at startup, so a confext for an image whose
