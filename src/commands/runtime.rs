@@ -198,19 +198,23 @@ fn finish_os_apply(
     let base_path = Path::new(&base_dir);
     let flag = reboot_override(matches);
     // At the prompt the operator is asked again; the answer is what is kept.
-    let choice = if client_will_ask(flag, interactive) {
-        None
-    } else {
-        crate::os_update::remember_reboot_choice(base_path, flag)
+    let will_ask = client_will_ask(flag, interactive);
+    let request = crate::reboot::RebootRequest {
+        reboot: flag,
+        prompt_follows: will_ask,
     };
+    let decided = crate::service::runtime::gate_override(base_path, policy, request);
+    let choice = if will_ask { None } else { decided };
     let outcome = crate::reboot::finish_os_apply(
         policy,
         choice,
         interactive,
-        || {
-            let yes = ask_reboot_now();
-            crate::os_update::remember_reboot_choice(base_path, Some(yes));
-            yes
+        || match ask_reboot_now() {
+            Some(yes) => {
+                crate::os_update::remember_reboot_choice(base_path, Some(yes));
+                yes
+            }
+            None => false,
         },
         &crate::reboot::SystemReboot,
     );
@@ -222,12 +226,16 @@ fn finish_os_apply(
     }
 }
 
-fn ask_reboot_now() -> bool {
+/// The answer to `Reboot now?`, `None` when the terminal gave none.
+fn ask_reboot_now() -> Option<bool> {
     use std::io::Write;
     print!("Reboot now? [y/N] ");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
-    std::io::stdin().read_line(&mut line).is_ok() && crate::reboot::parse_answer(&line)
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(crate::reboot::parse_answer(&line)),
+    }
 }
 
 /// Whether the client will ask `Reboot now?` itself: no flag was given and both
@@ -253,6 +261,8 @@ pub(crate) enum FollowUp {
     Nothing,
     /// A reboot is pending and the operator did not ask for one now.
     Pending,
+    /// The operator answered no to the prompt.
+    Declined,
     /// The operator answered yes to the prompt.
     Reboot,
 }
@@ -262,41 +272,55 @@ pub(crate) enum FollowUp {
 pub(crate) fn reboot_follow_up(
     reboot_required: bool,
     asked: bool,
-    answer: impl FnOnce() -> bool,
+    answer: impl FnOnce() -> Option<bool>,
 ) -> FollowUp {
     if !reboot_required {
-        FollowUp::Nothing
-    } else if asked && answer() {
-        FollowUp::Reboot
-    } else {
-        FollowUp::Pending
+        return FollowUp::Nothing;
+    }
+    match asked.then(answer).flatten() {
+        Some(true) => FollowUp::Reboot,
+        Some(false) => FollowUp::Declined,
+        None => FollowUp::Pending,
     }
 }
 
 /// Report the end of a daemon-applied `runtime add --url` or `runtime activate`
 /// and, on a terminal with no flag, ask before rebooting.
 pub(crate) fn finish_client_apply(
-    config: &Config,
     output: &OutputManager,
     operation: &str,
     plain_success: &str,
     reboot_required: bool,
     asked: bool,
+    decline: impl FnOnce() -> Result<(), String>,
 ) {
     match reboot_follow_up(reboot_required, asked, ask_reboot_now) {
         FollowUp::Nothing => output.success(operation, plain_success),
-        FollowUp::Pending => output.success(
-            operation,
-            "OS update applied. A reboot is pending; reboot to activate the new OS.",
-        ),
-        FollowUp::Reboot => {
-            crate::reboot::finish_os_apply(
-                config.reboot_policy(),
-                Some(true),
-                false,
-                || false,
-                &crate::reboot::SystemReboot,
+        follow_up @ (FollowUp::Pending | FollowUp::Declined) => {
+            if follow_up == FollowUp::Declined {
+                if let Err(e) = decline() {
+                    output.error(
+                        operation,
+                        &format!("Could not record the declined reboot: {e}"),
+                    );
+                }
+            }
+            output.success(
+                operation,
+                "OS update applied. A reboot is pending; reboot to activate the new OS.",
             );
+        }
+        FollowUp::Reboot => {
+            if let Err(e) = crate::reboot::reboot_via(&crate::reboot::SystemReboot) {
+                output.error(
+                    operation,
+                    &format!(
+                        "OS update applied, but the reboot failed: {e}. \
+                         Reboot to activate the new OS."
+                    ),
+                );
+                std::process::exit(1);
+            }
             output.success(
                 operation,
                 "OS update applied. Rebooting to activate the new OS.",
@@ -1227,13 +1251,13 @@ mod tests {
             (true, false, true, FollowUp::Pending, false),
             (true, false, false, FollowUp::Pending, false),
             (true, true, true, FollowUp::Reboot, true),
-            (true, true, false, FollowUp::Pending, true),
+            (true, true, false, FollowUp::Declined, true),
         ];
         for (required, asked, answer, want, want_read) in cases {
             let read = Cell::new(false);
             let got = reboot_follow_up(required, asked, || {
                 read.set(true);
-                answer
+                Some(answer)
             });
             assert_eq!(
                 got, want,
@@ -1241,6 +1265,7 @@ mod tests {
             );
             assert_eq!(read.get(), want_read, "required={required} asked={asked}");
         }
+        assert_eq!(reboot_follow_up(true, true, || None), FollowUp::Pending);
     }
 
     #[test]

@@ -302,6 +302,67 @@ impl Device {
         self.base.parent().unwrap().join(name)
     }
 
+    /// Runs the client with a terminal on stdin and stdout, typing `input` at
+    /// the prompt. `reboot` on the client's PATH exits with `reboot_status`.
+    fn client_on_a_terminal(
+        &self,
+        args: &[&str],
+        input: &str,
+        reboot_status: u8,
+    ) -> (bool, String) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.path(&format!("client-bin-{reboot_status}"));
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            bin.join("reboot"),
+            format!("#!/bin/sh\nexit {reboot_status}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("reboot"), fs::Permissions::from_mode(0o755)).unwrap();
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: both out parameters are valid, the optional ones are null.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0, "openpty");
+        // SAFETY: openpty returned two descriptors this function now owns.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let mut master = fs::File::from(master);
+        let mut command = Command::new(binary());
+        command
+            .args(["--socket", &self.socket])
+            .args(args)
+            .env_remove("AVOCADO_TEST_MODE")
+            .env("AVOCADO_BASE_DIR", &self.base)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        master.write_all(input.as_bytes()).unwrap();
+        let mut child = command.spawn().expect("run client");
+        // The command holds the slave end; reading would not end while it does.
+        drop(command);
+        let mut output = Vec::new();
+        // Reading a terminal whose other end closed ends in an error.
+        let _ = master.read_to_end(&mut output);
+        let status = child.wait().unwrap();
+        (
+            status.success(),
+            String::from_utf8_lossy(&output).into_owned(),
+        )
+    }
+
     fn client(&self, args: &[&str]) -> Output {
         Command::new(binary())
             .args(["--socket", &self.socket])
@@ -549,4 +610,59 @@ fn an_apply_still_running_is_neither_reported_nor_rolled_back() {
     assert!(!status.contains("Reboot pending"), "{status}");
     assert!(!device.path("rolled-back").exists());
     assert_eq!(device.reboot_calls(), 0);
+}
+
+/// The answer is typed at the client's prompt; nothing may be remembered unless
+/// it is a "no".
+#[test]
+fn a_no_at_the_prompt_is_remembered() {
+    let device = Device::start("auto");
+
+    let (ok, out) =
+        device.client_on_a_terminal(&["runtime", "add", "--url", &device.url], "n\n", 0);
+
+    assert!(ok, "{out}");
+    assert!(out.contains("Reboot now?"), "{out}");
+    let stdout = device.add(&[]);
+    assert_eq!(device.reboot_calls(), 0, "{stdout}");
+}
+
+#[test]
+fn a_prompt_that_gets_no_answer_is_not_remembered() {
+    let device = Device::start("auto");
+
+    // End of input, as a terminal that goes away gives.
+    let (ok, out) =
+        device.client_on_a_terminal(&["runtime", "add", "--url", &device.url], "\x04", 0);
+
+    assert!(ok, "{out}");
+    let stdout = device.add(&[]);
+    assert_eq!(device.reboot_calls(), 1, "{stdout}");
+}
+
+#[test]
+fn a_yes_whose_reboot_fails_is_an_error_and_is_not_remembered_as_a_no() {
+    let device = Device::start("auto");
+
+    let (ok, out) =
+        device.client_on_a_terminal(&["runtime", "add", "--url", &device.url], "y\n", 1);
+
+    assert!(!ok, "{out}");
+    assert!(!out.contains("Rebooting to activate"), "{out}");
+    let stdout = device.add(&[]);
+    assert_eq!(device.reboot_calls(), 1, "{stdout}");
+}
+
+/// The confext that says `manual` can be unmerged when the pending runtime is
+/// activated again, which reads as `auto`.
+#[test]
+fn a_reboot_deferred_by_manual_stays_deferred_without_the_setting() {
+    let device = Device::start("manual");
+    device.add(&[]);
+    fs::remove_file(&device.config).unwrap();
+
+    let stdout = succeeded(&device.client(&["runtime", "activate", RUNTIME_ID]));
+
+    assert!(says_pending(&stdout), "{stdout}");
+    assert_eq!(device.reboot_calls(), 0, "{stdout}");
 }

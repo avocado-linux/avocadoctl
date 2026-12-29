@@ -444,6 +444,7 @@ fn override_reboot_input_is_additive_on_the_wire() {
         authToken: None,
         artifactsUrl: None,
         reboot: None,
+        promptFollows: None,
     })
     .unwrap();
     assert!(json.get("reboot").is_none(), "absent stays absent: {json}");

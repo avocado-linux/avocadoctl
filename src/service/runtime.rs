@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::config::RebootPolicy;
 use crate::gc;
 use crate::manifest::{RuntimeManifest, IMAGES_DIR_NAME};
-use crate::reboot::{self, RebootHost, SystemReboot};
+use crate::reboot::{self, RebootHost, RebootRequest, SystemReboot};
 use crate::runtime_trial::{self, RuntimeTrialHost, SystemHost, TrialRefresh};
 use crate::service::error::AvocadoError;
 use crate::service::types::{ApplyResult, RuntimeEntry, RuntimeExtensionInfo};
@@ -144,6 +144,32 @@ fn with_policy_warning(mut result: ApplyResult, warning: Option<String>) -> Appl
     result
 }
 
+/// The reboot value one request is decided by at the gate, recording in the
+/// pending update what must outlive the request: a declined reboot, and a
+/// deferral `manual` made, because the confext that says so can be unmerged when
+/// the pending runtime is applied again.
+pub(crate) fn gate_override(
+    base_dir: &Path,
+    policy: RebootPolicy,
+    request: RebootRequest,
+) -> Option<bool> {
+    let explicit = if request.prompt_follows {
+        None
+    } else {
+        request.reboot
+    };
+    let record = match (explicit, policy) {
+        (None, RebootPolicy::Manual) => Some(false),
+        _ => explicit,
+    };
+    let decided = crate::os_update::remember_reboot_choice(base_dir, record);
+    if request.prompt_follows {
+        Some(false)
+    } else {
+        decided
+    }
+}
+
 /// [`crate::commands::ext::settle_abandoned_apply`] as a request's answer.
 fn settle_abandoned(base_dir: &Path) -> Result<(), AvocadoError> {
     let reason = match crate::commands::ext::settle_abandoned_apply(base_dir) {
@@ -169,11 +195,11 @@ fn reboot_message(policy: RebootPolicy, override_reboot: Option<bool>, applied: 
 fn request_os_reboot(
     base_dir: &Path,
     policy: RebootPolicy,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     host: &impl RebootHost,
     applied: &str,
 ) -> ApplyResult {
-    let override_reboot = crate::os_update::remember_reboot_choice(base_dir, override_reboot);
+    let override_reboot = gate_override(base_dir, policy, request.into());
     reboot::finish_os_apply(policy, override_reboot, false, || false, host);
     ApplyResult {
         log: vec![reboot_message(policy, override_reboot, applied)],
@@ -187,7 +213,7 @@ fn apply_update_outcome(
     base_dir: &Path,
     outcome: UpdateOutcome,
     policy: RebootPolicy,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     host: &impl RebootHost,
     on_activated: impl FnOnce(Option<TrialRefresh>) -> Result<Vec<String>, AvocadoError>,
 ) -> Result<ApplyResult, AvocadoError> {
@@ -195,7 +221,7 @@ fn apply_update_outcome(
         UpdateOutcome::RebootRequired => Ok(request_os_reboot(
             base_dir,
             policy,
-            override_reboot,
+            request,
             host,
             "OS update applied.",
         )),
@@ -221,10 +247,10 @@ fn apply_update_outcome(
 fn reboot_streaming(
     base_dir: &Path,
     policy: RebootPolicy,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     applied: &str,
 ) -> StreamHandle {
-    let override_reboot = crate::os_update::remember_reboot_choice(base_dir, override_reboot);
+    let override_reboot = gate_override(base_dir, policy, request.into());
     let msg = reboot_message(policy, override_reboot, applied);
     let (tx, rx) = mpsc::sync_channel(4);
     let handle = thread::spawn(move || {
@@ -241,7 +267,7 @@ pub fn add_from_url_streaming(
     url: &str,
     auth_token: Option<&str>,
     artifacts_url: Option<&str>,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     config: &Config,
 ) -> Result<RebootStream, AvocadoError> {
     // Read the setting before anything is written; read again at the gate.
@@ -270,7 +296,7 @@ pub fn add_from_url_streaming(
         base_path,
         outcome,
         policy,
-        override_reboot,
+        request,
         |trial| {
             if config.auto_gc() {
                 let _ = garbage_collect(config);
@@ -285,14 +311,14 @@ fn stream_update_outcome(
     base_dir: &Path,
     outcome: UpdateOutcome,
     policy: RebootPolicy,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     on_activated: impl FnOnce(Option<TrialRefresh>) -> StreamHandle,
 ) -> RebootStream {
     match outcome {
         UpdateOutcome::RebootRequired => reboot_stream(reboot_streaming(
             base_dir,
             policy,
-            override_reboot,
+            request,
             "OS update applied.",
         )),
         // Nothing changed, so nothing to refresh. Refreshing here would tear down
@@ -374,12 +400,12 @@ fn add_from_manifest_streaming_with(
 /// Otherwise activates immediately and streams the refresh operation.
 pub fn activate_runtime_streaming(
     id_prefix: &str,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     config: &Config,
 ) -> Result<Option<RebootStream>, AvocadoError> {
     activate_runtime_streaming_with(
         id_prefix,
-        override_reboot,
+        request,
         config,
         &crate::runtime_trial::SystemHost,
     )
@@ -387,7 +413,7 @@ pub fn activate_runtime_streaming(
 
 fn activate_runtime_streaming_with(
     id_prefix: &str,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     config: &Config,
     trial_host: &(impl RuntimeTrialHost + Clone + Send + 'static),
 ) -> Result<Option<RebootStream>, AvocadoError> {
@@ -422,7 +448,7 @@ fn activate_runtime_streaming_with(
         return Ok(Some(reboot_stream(reboot_streaming(
             base_path,
             before.0,
-            override_reboot,
+            request,
             "OS update already applied.",
         ))));
     }
@@ -432,7 +458,7 @@ fn activate_runtime_streaming_with(
         return Ok(Some(reboot_stream(reboot_streaming(
             base_path,
             policy,
-            override_reboot,
+            request,
             "OS change required.",
         ))));
     }
@@ -465,7 +491,7 @@ pub fn add_from_url(
     url: &str,
     auth_token: Option<&str>,
     artifacts_url: Option<&str>,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     config: &Config,
 ) -> Result<ApplyResult, AvocadoError> {
     // Read the setting before anything is written; read again at the gate.
@@ -494,7 +520,7 @@ pub fn add_from_url(
         base_path,
         outcome,
         policy,
-        override_reboot,
+        request,
         &SystemReboot,
         |trial| {
             let result = refresh_activated(config, previous, trial, &SystemHost);
@@ -591,21 +617,21 @@ pub fn remove_runtime(id_prefix: &str, config: &Config) -> Result<(), AvocadoErr
 /// reboot gate what to do. Returns log messages and whether a reboot is needed.
 pub fn activate_runtime(
     id_prefix: &str,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     config: &Config,
 ) -> Result<ApplyResult, AvocadoError> {
-    activate_runtime_with_host(id_prefix, override_reboot, config, &SystemReboot)
+    activate_runtime_with_host(id_prefix, request, config, &SystemReboot)
 }
 
 fn activate_runtime_with_host(
     id_prefix: &str,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     config: &Config,
     host: &impl RebootHost,
 ) -> Result<ApplyResult, AvocadoError> {
     activate_runtime_with_hosts(
         id_prefix,
-        override_reboot,
+        request,
         config,
         host,
         &crate::runtime_trial::SystemHost,
@@ -614,7 +640,7 @@ fn activate_runtime_with_host(
 
 fn activate_runtime_with_hosts(
     id_prefix: &str,
-    override_reboot: Option<bool>,
+    request: impl Into<RebootRequest>,
     config: &Config,
     host: &impl RebootHost,
     trial_host: &impl RuntimeTrialHost,
@@ -659,7 +685,7 @@ fn activate_runtime_with_hosts(
             request_os_reboot(
                 base_path,
                 policy,
-                override_reboot,
+                request,
                 host,
                 "OS update already applied.",
             ),
@@ -670,13 +696,7 @@ fn activate_runtime_with_hosts(
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         let (policy, warning) = policy_for_gate(config, (policy, warning));
         return Ok(with_policy_warning(
-            request_os_reboot(
-                base_path,
-                policy,
-                override_reboot,
-                host,
-                "OS change required.",
-            ),
+            request_os_reboot(base_path, policy, request, host, "OS change required."),
             warning,
         ));
     }
@@ -1527,6 +1547,14 @@ mod pending_reboot_guard_tests {
         ));
     }
 
+    /// The marker as an apply under `manual` leaves it.
+    fn plant_marker_of_a_manual_apply(base: &Path, runtime_id: &str) {
+        let json = format!(
+            r#"{{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"activated","runtime_id":"{runtime_id}","reboot_deferred":true}}"#
+        );
+        std::fs::write(crate::os_update::pending_update_path_in(base), json).unwrap();
+    }
+
     fn staged_base(ids: &[&str]) -> (TempDir, Config) {
         let tmp = TempDir::new().unwrap();
         for id in ids {
@@ -1551,7 +1579,7 @@ mod pending_reboot_guard_tests {
     fn pending_runtime_activation_requires_reboot_and_writes_nothing() {
         let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
         let (tmp, config) = staged_base(&["rt-pending"]);
-        plant_activated_marker(tmp.path(), "rt-pending");
+        plant_marker_of_a_manual_apply(tmp.path(), "rt-pending");
         let marker = crate::os_update::pending_update_path_in(tmp.path());
         let before = std::fs::read(&marker).unwrap();
 
@@ -1565,7 +1593,7 @@ mod pending_reboot_guard_tests {
     fn pending_runtime_streaming_activation_requires_reboot_and_writes_nothing() {
         let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
         let (tmp, config) = staged_base(&["rt-pending"]);
-        plant_activated_marker(tmp.path(), "rt-pending");
+        plant_marker_of_a_manual_apply(tmp.path(), "rt-pending");
         let marker = crate::os_update::pending_update_path_in(tmp.path());
         let before = std::fs::read(&marker).unwrap();
 
@@ -2071,7 +2099,12 @@ mod effective_reboot_policy_tests {
             assert!(reported.contains(needle), "{needle} missing: {reported}");
         }
         assert!(reported.contains("reboot when ready"), "{reported}");
-        assert_eq!(std::fs::read(&marker).unwrap(), before);
+        // Only the deferral `manual` made is added to the marker.
+        let after = crate::os_update::read_pending_update_from(&marker).unwrap();
+        assert!(after.reboot_deferred);
+        assert_eq!(after.runtime_id.as_deref(), Some("rt-pending"));
+        assert_ne!(std::fs::read(&marker).unwrap(), before);
+        let before = std::fs::read(&marker).unwrap();
 
         let (rx, handle, reboot_required) = activate_runtime_streaming("rt-pending", None, &config)
             .unwrap()

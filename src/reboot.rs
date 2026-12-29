@@ -39,6 +39,25 @@ pub(crate) fn reboot_via(host: &impl RebootHost) -> Result<(), SystemdError> {
     Ok(())
 }
 
+/// The reboot input of one request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RebootRequest {
+    /// `true` reboots, `false` does not, absent follows the setting.
+    pub reboot: Option<bool>,
+    /// The caller asks the operator after the reply, so its `false` only holds
+    /// the reboot back and is not a refusal to remember.
+    pub prompt_follows: bool,
+}
+
+impl From<Option<bool>> for RebootRequest {
+    fn from(reboot: Option<bool>) -> Self {
+        Self {
+            reboot,
+            prompt_follows: false,
+        }
+    }
+}
+
 /// What `os apply` does once the new image is staged.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Decision {

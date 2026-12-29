@@ -448,7 +448,13 @@ fn main() {
                         let mut client = vl_rt::VarlinkClient::new(conn);
                         let (asked, sent) = client_reboot_choice(add_matches, &output);
                         match client
-                            .add_from_url(url.clone(), auth_token, None, sent)
+                            .add_from_url(
+                                url.clone(),
+                                auth_token,
+                                None,
+                                sent,
+                                asked.then_some(true),
+                            )
                             .more()
                         {
                             Ok(iter) => {
@@ -463,12 +469,12 @@ fn main() {
                                     }
                                 }
                                 runtime::finish_client_apply(
-                                    &config,
                                     &output,
                                     "Runtime Add",
                                     "Runtime added successfully",
                                     reboot_required,
                                     asked,
+                                    || varlink_client::decline_reboot(&socket_address, &output),
                                 );
                             }
                             Err(e) => varlink_client::exit_with_rpc_error(e, &output),
@@ -512,7 +518,7 @@ fn main() {
                         .clone();
                     let mut client = vl_rt::VarlinkClient::new(conn);
                     let (asked, sent) = client_reboot_choice(activate_matches, &output);
-                    match client.activate(id, sent).more() {
+                    match client.activate(id, sent, asked.then_some(true)).more() {
                         Ok(iter) => {
                             let mut reboot_required = false;
                             for reply in iter {
@@ -525,12 +531,12 @@ fn main() {
                                 }
                             }
                             runtime::finish_client_apply(
-                                &config,
                                 &output,
                                 "Runtime Activate",
                                 "Runtime activated successfully",
                                 reboot_required,
                                 asked,
+                                || varlink_client::decline_reboot(&socket_address, &output),
                             );
                         }
                         Err(e) => varlink_client::exit_with_rpc_error(e, &output),

@@ -429,6 +429,25 @@ pub fn print_runtimes(
     println!("Total: {} runtime(s)", runtimes.len());
 }
 
+/// Tell the daemon the operator answered no, by applying the pending runtime
+/// again with `reboot: false`, so that a later re-send does not reboot.
+pub fn decline_reboot(address: &str, output: &OutputManager) -> Result<(), String> {
+    let mut client = vl_rt::VarlinkClient::new(connect_or_exit(address, output));
+    let listed = client.list().call().map_err(|e| e.to_string())?;
+    let Some(pending) = listed
+        .runtimes
+        .into_iter()
+        .find(|r| r.pendingReboot == Some(true))
+    else {
+        return Err("no runtime is pending".to_string());
+    };
+    client
+        .activate(pending.id, Some(false), None)
+        .call()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// The `Reboot pending: ...` line for the runtime flagged `pendingReboot`, or
 /// `None` when no runtime is flagged.
 pub fn pending_reboot_line(runtimes: &[vl_rt::Runtime]) -> Option<String> {

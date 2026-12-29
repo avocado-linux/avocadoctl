@@ -332,14 +332,19 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
         r#authToken: Option<String>,
         r#artifactsUrl: Option<String>,
         r#reboot: Option<bool>,
+        r#promptFollows: Option<bool>,
     ) -> varlink::Result<()> {
+        let request = crate::reboot::RebootRequest {
+            reboot,
+            prompt_follows: promptFollows == Some(true),
+        };
         if call.wants_more() {
             let config = self.config.clone();
             match service::runtime::add_from_url_streaming(
                 &url,
                 authToken.as_deref(),
                 artifactsUrl.as_deref(),
-                reboot,
+                request,
                 &self.config,
             ) {
                 Ok((rx, handle, reboot_required)) => drain_stream(
@@ -365,7 +370,7 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                 &url,
                 authToken.as_deref(),
                 artifactsUrl.as_deref(),
-                reboot,
+                request,
                 &self.config,
             ) {
                 Ok(result) => {
@@ -426,10 +431,15 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
         call: &mut dyn vl_rt::Call_Activate,
         r#id: String,
         r#reboot: Option<bool>,
+        r#promptFollows: Option<bool>,
     ) -> varlink::Result<()> {
+        let request = crate::reboot::RebootRequest {
+            reboot,
+            prompt_follows: promptFollows == Some(true),
+        };
         if call.wants_more() {
             let config = self.config.clone();
-            match service::runtime::activate_runtime_streaming(&id, reboot, &self.config) {
+            match service::runtime::activate_runtime_streaming(&id, request, &self.config) {
                 Ok(Some((rx, handle, reboot_required))) => drain_stream(
                     call,
                     rx,
@@ -454,7 +464,7 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
                 Err(e) => map_rt_error!(call, e),
             }
         } else {
-            match service::runtime::activate_runtime(&id, reboot, &self.config) {
+            match service::runtime::activate_runtime(&id, request, &self.config) {
                 Ok(result) => {
                     let rt = load_active_runtime_varlink(&self.config);
                     call.reply(

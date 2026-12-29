@@ -35,7 +35,9 @@ method List() -> (runtimes: []Runtime,
 # Supports streaming: client may set more=true to receive per-message progress
 method AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string,
     # true reboots after the update, false never does, absent follows the reboot setting
-    reboot: ?bool) -> (message: string, done: bool, runtime: ?Runtime,
+    reboot: ?bool,
+    # true when the caller asks the operator after the reply: a false reboot is then not remembered
+    promptFollows: ?bool) -> (message: string, done: bool, runtime: ?Runtime,
     # true when the update needs a reboot to take effect, whichever the reboot setting is
     rebootRequired: ?bool)
 
@@ -50,7 +52,9 @@ method Remove(id: string) -> ()
 # Supports streaming: client may set more=true to receive per-message progress
 method Activate(id: string,
     # true reboots after the update, false never does, absent follows the reboot setting
-    reboot: ?bool) -> (message: string, done: bool, runtime: ?Runtime,
+    reboot: ?bool,
+    # true when the caller asks the operator after the reply: a false reboot is then not remembered
+    promptFollows: ?bool) -> (message: string, done: bool, runtime: ?Runtime,
     # true when the update needs a reboot to take effect, whichever the reboot setting is
     rebootRequired: ?bool)
 
