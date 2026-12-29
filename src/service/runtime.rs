@@ -392,11 +392,12 @@ fn activate_runtime_streaming_with(
         return Ok(resume_trial_streaming(&matched.id, config, trial_host).map(no_reboot_stream));
     }
     let lock = update::acquire_update_lock(base_path)?;
-    // Before the active-runtime shortcut: a pending runtime is never the active
-    // one, so naming the active one while a reboot waits is another runtime's
-    // activation and is refused like any other.
+    // Before the active-runtime shortcut: naming the active runtime while
+    // another waits on a reboot is refused like any other activation. The
+    // pending runtime can also be the active one, when an add repaired the OS
+    // under it, and then it goes to the reboot gate.
     let reapplies_pending = refuse_other_pending_reboot(base_path, &matched.id)?;
-    if is_active {
+    if is_active && !reapplies_pending {
         return Ok(None); // Already active, nothing to do
     }
     refuse_rejected_runtime(base_path, &matched.id)?;
@@ -628,7 +629,7 @@ fn activate_runtime_with_hosts(
     let lock = update::acquire_update_lock(base_path)?;
     // See the streaming path: the pending check precedes the active shortcut.
     let reapplies_pending = refuse_other_pending_reboot(base_path, &matched.id)?;
-    if is_active {
+    if is_active && !reapplies_pending {
         // Already active, nothing to do
         return Ok(no_op());
     }
@@ -1618,6 +1619,27 @@ mod pending_reboot_guard_tests {
             other => panic!("expected RebootPending, got {:?}", other.map(|_| ())),
         }
         assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+
+    /// The pending runtime is the active one when an add repaired the OS under
+    /// the runtime already in use.
+    #[test]
+    fn activating_a_pending_runtime_that_is_also_active_answers_with_the_reboot_gate() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = base_with_an_active_runtime();
+        plant_activated_marker(tmp.path(), "rt-active");
+
+        // No `true` case here: it would run a real `reboot`.
+        let result = activate_runtime("rt-active", Some(false), &config).unwrap();
+        assert!(result.reboot_required);
+
+        let (rx, handle, reboot_required) =
+            activate_runtime_streaming("rt-active", Some(false), &config)
+                .unwrap()
+                .expect("a pending runtime must yield a reboot message");
+        for _ in rx {}
+        handle.join().unwrap().unwrap();
+        assert!(reboot_required);
     }
 
     #[test]
