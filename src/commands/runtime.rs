@@ -171,18 +171,20 @@ fn decided_reboot_policy(
     config: &Config,
     output: &OutputManager,
     cmd: &str,
-) -> crate::config::RebootPolicy {
+) -> (crate::config::RebootPolicy, Option<String>) {
     let (policy, error) = config.decision_reboot_policy();
-    if let Some(e) = error {
-        output.error(cmd, &crate::service::runtime::unusable_reboot_message(&e));
+    let warning = error.map(|e| crate::service::runtime::unusable_reboot_message(&e));
+    if let Some(w) = &warning {
+        output.error(cmd, w);
     }
-    policy
+    (policy, warning)
 }
 
 /// Decide and perform the reboot after a successful OS apply.
 fn finish_os_apply(
     matches: &ArgMatches,
-    policy: crate::config::RebootPolicy,
+    config: &Config,
+    before: (crate::config::RebootPolicy, Option<String>),
     output: &OutputManager,
     cmd: &str,
 ) {
@@ -191,6 +193,7 @@ fn finish_os_apply(
         std::io::stdout().is_terminal(),
         output.is_json(),
     );
+    let (policy, _warning) = crate::service::runtime::policy_for_gate(config, before);
     let outcome = crate::reboot::finish_os_apply(
         policy,
         reboot_override(matches),
@@ -357,7 +360,7 @@ fn handle_add(matches: &ArgMatches, config: &Config, output: &OutputManager) {
             Ok(UpdateOutcome::RebootRequired) => {
                 println!();
                 output.step("Runtime Add", "OS update applied.");
-                finish_os_apply(matches, policy, output, "Runtime Add");
+                finish_os_apply(matches, config, policy, output, "Runtime Add");
             }
             // Nothing changed, so don't refresh extensions.
             Ok(UpdateOutcome::AlreadyCurrent) => {
@@ -510,7 +513,7 @@ fn handle_activate(matches: &ArgMatches, config: &Config, output: &OutputManager
                 "Runtime Activate",
                 "OS update already applied. A reboot is pending to activate this runtime.",
             );
-            finish_os_apply(matches, policy, output, "Runtime Activate");
+            finish_os_apply(matches, config, policy, output, "Runtime Activate");
             return;
         }
         Ok(false) => {}
@@ -581,7 +584,7 @@ fn handle_activate(matches: &ArgMatches, config: &Config, output: &OutputManager
             }
 
             output.step("Runtime Activate", "OS update applied.");
-            finish_os_apply(matches, policy, output, "Runtime Activate");
+            finish_os_apply(matches, config, policy, output, "Runtime Activate");
             return;
         }
     }

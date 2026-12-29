@@ -108,6 +108,25 @@ fn decided_policy(config: &Config) -> (RebootPolicy, Option<String>) {
     (policy, warning)
 }
 
+/// The setting for the reboot gate, read again once the apply is done. The
+/// download and the OS write can take long enough for the file to change, or
+/// for the first read to fall in a refresh that has its confext unmerged and
+/// see no file. `manual` from either read defers.
+pub(crate) fn policy_for_gate(
+    config: &Config,
+    before: (RebootPolicy, Option<String>),
+) -> (RebootPolicy, Option<String>) {
+    // An unusable value already decided `manual` and was reported.
+    if before.1.is_some() {
+        return before;
+    }
+    let (after, warning) = decided_policy(config);
+    match before.0 {
+        RebootPolicy::Manual => (RebootPolicy::Manual, warning),
+        RebootPolicy::Auto => (after, warning),
+    }
+}
+
 /// What an operator reads when the `reboot` setting could not be used. It names
 /// the key and both allowed values even for a parse error, whose own text does
 /// not. Shared with the CLI so both report the same words.
@@ -209,8 +228,8 @@ pub fn add_from_url_streaming(
     override_reboot: Option<bool>,
     config: &Config,
 ) -> Result<RebootStream, AvocadoError> {
-    // Read the setting as the file holds it now, before anything is written.
-    let (policy, _warning) = decided_policy(config);
+    // Read the setting before anything is written; read again at the gate.
+    let before = decided_policy(config);
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     // Capture the currently-active runtime BEFORE perform_update activates the new
@@ -230,6 +249,7 @@ pub fn add_from_url_streaming(
         eprintln!("✗ Update failed: {e}");
         e
     })?;
+    let (policy, _warning) = policy_for_gate(config, before);
     Ok(stream_update_outcome(
         outcome,
         policy,
@@ -374,17 +394,18 @@ fn activate_runtime_streaming_with(
     if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, matched)? {
         return Ok(resume_trial_streaming(&matched.id, config, trial_host).map(no_reboot_stream));
     }
-    // Read the setting as the file holds it now, before the OS is written.
-    let (policy, _warning) = decided_policy(config);
+    // Read the setting before the OS is written; read again at the gate.
+    let before = decided_policy(config);
     if reapplies_pending {
         return Ok(Some(reboot_stream(reboot_streaming(
-            policy,
+            before.0,
             override_reboot,
             "OS update already applied.",
         ))));
     }
 
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
+        let (policy, _warning) = policy_for_gate(config, before);
         return Ok(Some(reboot_stream(reboot_streaming(
             policy,
             override_reboot,
@@ -423,8 +444,8 @@ pub fn add_from_url(
     override_reboot: Option<bool>,
     config: &Config,
 ) -> Result<ApplyResult, AvocadoError> {
-    // Read the setting as the file holds it now, before anything is written.
-    let (policy, warning) = decided_policy(config);
+    // Read the setting before anything is written; read again at the gate.
+    let before = decided_policy(config);
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     // Capture the active runtime before activation so the refresh can diff old → new.
@@ -444,6 +465,7 @@ pub fn add_from_url(
         e
     })?;
 
+    let (policy, warning) = policy_for_gate(config, before);
     apply_update_outcome(outcome, policy, override_reboot, &SystemReboot, |trial| {
         let result = refresh_activated(config, previous, trial, &SystemHost);
         if config.auto_gc() {
@@ -597,7 +619,7 @@ fn activate_runtime_with_hosts(
         drop(lock);
         return resumed_or_no_op();
     }
-    // Read the setting as the file holds it now, before the OS is written.
+    // Read the setting before the OS is written; read again at the gate.
     let (policy, warning) = decided_policy(config);
     if reapplies_pending {
         return Ok(with_policy_warning(
@@ -607,6 +629,7 @@ fn activate_runtime_with_hosts(
     }
 
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
+        let (policy, warning) = policy_for_gate(config, (policy, warning));
         return Ok(with_policy_warning(
             request_os_reboot(policy, override_reboot, host, "OS change required."),
             warning,

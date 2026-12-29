@@ -205,6 +205,12 @@ fn config_text(policy: &str) -> String {
 
 impl Device {
     fn start(policy: &str) -> Self {
+        Self::start_with(policy, None)
+    }
+
+    /// `during_apply` is a `reboot` value the bundle's activate action writes
+    /// to the configuration file, i.e. while the OS apply is running.
+    fn start_with(policy: &str, during_apply: Option<&str>) -> Self {
         let dir = TempDir::new().unwrap();
         let base = dir.path().join("base");
         let config = dir.path().join("avocadoctl.conf");
@@ -217,7 +223,14 @@ impl Device {
         fs::create_dir_all(&other).unwrap();
         fs::write(other.join("manifest.json"), manifest_json(OTHER_ID, None)).unwrap();
 
-        let url = serve(repository(&signer, os_bundle("true")));
+        let activate = match during_apply {
+            Some(value) => format!(
+                "printf '[avocado.update]\\nreboot = \"{value}\"\\n' > '{}'",
+                config.display()
+            ),
+            None => "true".to_string(),
+        };
+        let url = serve(repository(&signer, os_bundle(&activate)));
 
         let socket_path = dir.path().join("avocadoctl.sock");
         let socket = format!("unix:{}", socket_path.display());
@@ -367,4 +380,23 @@ fn reboot_flag_reboots_an_os_update_under_manual() {
     device.add(&["--reboot"]);
 
     assert_eq!(device.reboot_calls(), 1);
+}
+
+#[test]
+fn manual_set_while_the_os_is_being_written_defers_the_reboot() {
+    let device = Device::start_with("auto", Some("manual"));
+
+    let stdout = device.add(&[]);
+
+    assert_eq!(device.reboot_calls(), 0, "{stdout}");
+    assert!(says_pending(&stdout), "{stdout}");
+}
+
+#[test]
+fn manual_read_before_the_apply_defers_even_if_the_file_then_says_auto() {
+    let device = Device::start_with("manual", Some("auto"));
+
+    let stdout = device.add(&[]);
+
+    assert_eq!(device.reboot_calls(), 0, "{stdout}");
 }
