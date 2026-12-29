@@ -100,6 +100,8 @@ pub(crate) trait BootHost {
 
 const IDENTITY_MISMATCH: &str = "booted OS does not match the pending update";
 const INTERRUPTED: &str = "update interrupted before it was activated";
+/// An abandoned apply got further: it did activate its slot.
+const ABANDONED: &str = "update activated its slot but did not complete";
 /// Note on a commit made because the marker could not be moved into the trial.
 const TRIAL_UNAVAILABLE: &str = "trial unavailable";
 
@@ -290,6 +292,19 @@ pub(crate) fn abandoned_apply(load: &PendingLoad, current_boot_id: Option<&str>)
             .is_some_and(|actions| !actions.is_empty())
 }
 
+/// Why an abandoned apply is still waiting to be rolled back, when its rollback
+/// failed: the boot loader may select a slot nothing has checked.
+pub(crate) fn failed_abandoned_rollback(base_dir: &Path) -> Option<String> {
+    let path = crate::os_update::pending_update_path_in(base_dir);
+    let PendingLoad::Present(m) = crate::os_update::load_pending_update_from(&path) else {
+        return None;
+    };
+    (m.phase == Phase::Rejected && m.is_os_marker() && m.runtime_id.is_none())
+        .then_some(m.reject_reason)
+        .flatten()
+        .filter(|r| r.starts_with(ABANDONED_ROLLBACK_FAILED))
+}
+
 /// Undo an abandoned apply. The device still runs the previous slot, so nothing
 /// reboots and the caller goes on. A rollback that fails leaves the selected
 /// slot unknown: the marker is kept as rejected, so the next boot rolls back
@@ -300,12 +315,12 @@ pub(crate) fn roll_back_abandoned(
     host: &impl BootHost,
 ) -> Result<(), String> {
     let (outcome, reason, failed) = match host.rollback(marker) {
-        Ok(_) => (Outcome::RolledBack, INTERRUPTED.to_string(), None),
+        Ok(_) => (Outcome::RolledBack, ABANDONED.to_string(), None),
         Err(e) => {
             let failed = format!("{ABANDONED_ROLLBACK_FAILED}: {e}");
             (
                 Outcome::RollbackFailed,
-                rollback_failed_reason(INTERRUPTED, &e),
+                rollback_failed_reason(ABANDONED, &e),
                 Some(failed),
             )
         }
@@ -395,6 +410,7 @@ pub(crate) fn boot_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outcome::UpdateKind;
 
     fn marker(phase: &str, health: bool) -> PendingUpdate {
         let health_json = if health {
@@ -413,6 +429,51 @@ mod tests {
 
     fn commit(note: Option<&'static str>) -> BootAction {
         BootAction::CommitAndClear { note }
+    }
+
+    /// Everything that keeps a good pending update from being rolled back.
+    #[test]
+    fn only_an_unfinished_apply_of_the_running_boot_counts_as_abandoned() {
+        const FAILED: &str = "rolling back an unfinished update failed: exit 1";
+        let abandoned = |edit: &dyn Fn(&mut PendingUpdate), current: Option<&str>| {
+            let mut m: PendingUpdate = serde_json::from_str(
+                r#"{"os_build_id":"b","verify":null,"previous_slot":"a","phase":"activated",
+                    "rollback":[{"type":"command","command":["true"]}],
+                    "applied_boot_id":"boot-1"}"#,
+            )
+            .unwrap();
+            edit(&mut m);
+            abandoned_apply(&PendingLoad::Present(m), current)
+        };
+        let now = Some("boot-1");
+
+        assert!(abandoned(&|_| {}, now));
+        assert!(abandoned(
+            &|m| {
+                m.phase = Phase::Rejected;
+                m.reject_reason = Some(FAILED.to_string());
+            },
+            now
+        ));
+
+        assert!(!abandoned(&|_| {}, Some("boot-2")), "another boot");
+        assert!(!abandoned(&|_| {}, None), "no boot id to compare");
+        assert!(!abandoned(&|m| m.applied_boot_id = None, now));
+        assert!(!abandoned(&|m| m.applied_boot_id = None, None));
+        assert!(!abandoned(&|m| m.rollback = None, now), "nothing to run");
+        assert!(!abandoned(&|m| m.rollback = Some(Vec::new()), now));
+        assert!(!abandoned(&|m| m.runtime_id = Some("rt".into()), now));
+        assert!(!abandoned(&|m| m.kind = UpdateKind::Runtime, now));
+        assert!(!abandoned(&|m| m.phase = Phase::Writing, now));
+        assert!(!abandoned(&|m| m.phase = Phase::Trial, now));
+        assert!(!abandoned(&|m| m.phase = Phase::Rejected, now), "no reason");
+        assert!(!abandoned(
+            &|m| {
+                m.phase = Phase::Rejected;
+                m.reject_reason = Some("stream digest mismatch".to_string());
+            },
+            now
+        ));
     }
 
     #[test]

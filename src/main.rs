@@ -436,6 +436,7 @@ fn main() {
                     match client.list().call() {
                         Ok(reply) => varlink_client::print_runtimes(
                             &reply.runtimes,
+                            reply.rebootPending == Some(true),
                             std::path::Path::new(&config.get_avocado_base_dir()),
                             &output,
                         ),
@@ -707,7 +708,14 @@ fn main() {
             // Show active runtime OS release info
             if let Ok(reply) = rt_client.list().call() {
                 let pending = reply.rebootPending == Some(true);
-                for line in varlink_client::runtime_status_lines(&reply.runtimes, pending) {
+                let failed = boot_verify::failed_abandoned_rollback(std::path::Path::new(
+                    &config.get_avocado_base_dir(),
+                ));
+                for line in varlink_client::runtime_status_lines(
+                    &reply.runtimes,
+                    pending,
+                    failed.as_deref(),
+                ) {
                     println!("{line}");
                 }
             }

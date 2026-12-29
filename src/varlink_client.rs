@@ -399,22 +399,38 @@ fn runtime_rows(runtimes: &[vl_rt::Runtime], rejected: &[String]) -> Vec<String>
 
 pub fn print_runtimes(
     runtimes: &[vl_rt::Runtime],
+    reboot_pending: bool,
     base_dir: &std::path::Path,
     output: &OutputManager,
 ) {
+    // A pending update no entry is flagged for, and a rollback that failed,
+    // belong to no runtime.
+    let unnamed = reboot_pending && pending_reboot_line(runtimes).is_none();
+    let failed = crate::boot_verify::failed_abandoned_rollback(base_dir);
+    let mut notes = Vec::new();
+    if unnamed {
+        notes.push(UNNAMED_PENDING_LINE.to_string());
+    }
+    notes.extend(failed.as_deref().map(rollback_failed_line));
+
     if output.is_json() {
-        match serde_json::to_string(runtimes) {
+        match runtime_list_json(runtimes, unnamed, failed.as_deref()) {
             Ok(json) => println!("{json}"),
             Err(e) => {
                 output.error("Output", &format!("JSON serialization failed: {e}"));
                 std::process::exit(1);
             }
         }
+        // An empty list has no entry to carry them.
+        if runtimes.is_empty() {
+            notes.iter().for_each(|note| eprintln!("{note}"));
+        }
         return;
     }
 
     if runtimes.is_empty() {
         println!("No runtimes found.");
+        notes.iter().for_each(|note| println!("{note}"));
         return;
     }
 
@@ -427,6 +443,38 @@ pub fn print_runtimes(
 
     println!();
     println!("Total: {} runtime(s)", runtimes.len());
+    notes.iter().for_each(|note| println!("{note}"));
+}
+
+const UNNAMED_PENDING_LINE: &str = "Reboot pending: an OS update";
+
+fn rollback_failed_line(reason: &str) -> String {
+    format!(
+        "Warning: {reason}. The boot loader may select a slot nothing has checked; \
+         reboot to run the rollback again."
+    )
+}
+
+/// The `runtime list` array. What belongs to no runtime is added to every entry,
+/// so the output stays an array.
+fn runtime_list_json(
+    runtimes: &[vl_rt::Runtime],
+    unnamed_pending: bool,
+    rollback_failed: Option<&str>,
+) -> serde_json::Result<String> {
+    if !unnamed_pending && rollback_failed.is_none() {
+        return serde_json::to_string(runtimes);
+    }
+    let mut entries = serde_json::to_value(runtimes)?;
+    for entry in entries.as_array_mut().into_iter().flatten() {
+        if unnamed_pending {
+            entry["rebootPending"] = true.into();
+        }
+        if let Some(reason) = rollback_failed {
+            entry["rollbackFailed"] = reason.into();
+        }
+    }
+    serde_json::to_string(&entries)
 }
 
 const DECLINE_ATTEMPTS: u32 = 10;
@@ -476,7 +524,11 @@ pub fn pending_reboot_line(runtimes: &[vl_rt::Runtime]) -> Option<String> {
 /// The lines `status` prints for the runtimes: the active runtime with its
 /// build ids, and the pending line. `reboot_pending` covers a pending update
 /// that names no runtime, so no entry is flagged.
-pub fn runtime_status_lines(runtimes: &[vl_rt::Runtime], reboot_pending: bool) -> Vec<String> {
+pub fn runtime_status_lines(
+    runtimes: &[vl_rt::Runtime],
+    reboot_pending: bool,
+    rollback_failed: Option<&str>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let active = runtimes.iter().find(|r| r.active);
     if let Some(active) = active {
@@ -488,8 +540,9 @@ pub fn runtime_status_lines(runtimes: &[vl_rt::Runtime], reboot_pending: bool) -
     }
     lines.extend(
         pending_reboot_line(runtimes)
-            .or_else(|| reboot_pending.then(|| "Reboot pending: an OS update".to_string())),
+            .or_else(|| reboot_pending.then(|| UNNAMED_PENDING_LINE.to_string())),
     );
+    lines.extend(rollback_failed.map(rollback_failed_line));
     if let Some(active) = active {
         if let Some(ref id) = active.osBuildId {
             lines.push(format!("Rootfs Build ID:    {id}"));
@@ -764,7 +817,7 @@ mod guard_status_tests {
 
     #[test]
     fn guard_status_prints_the_pending_line_with_no_active_runtime() {
-        let lines = runtime_status_lines(&[rt("bbbbbbbb2222", false, true)], false);
+        let lines = runtime_status_lines(&[rt("bbbbbbbb2222", false, true)], false, None);
         assert_eq!(lines, vec!["Reboot pending: avocado 2.0.0 (bbbbbbbb)"]);
     }
 
@@ -776,6 +829,7 @@ mod guard_status_tests {
                 rt("bbbbbbbb2222", false, true),
             ],
             false,
+            None,
         );
         assert_eq!(
             lines,
@@ -789,7 +843,7 @@ mod guard_status_tests {
 
     #[test]
     fn guard_status_prints_nothing_without_active_or_pending() {
-        assert!(runtime_status_lines(&[rt("aaaaaaaa1111", false, false)], false).is_empty());
+        assert!(runtime_status_lines(&[rt("aaaaaaaa1111", false, false)], false, None).is_empty());
     }
 }
 

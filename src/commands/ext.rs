@@ -588,15 +588,24 @@ fn merge_boot_pass_at(
 ) -> Result<crate::boot_verify::BootPass, SystemdError> {
     let marker_path = crate::os_update::pending_update_path_in(base_path);
     let mut load = crate::os_update::load_pending_update_from(&marker_path);
-    // Only a marker that looks abandoned needs the update lock: taking it proves
-    // no apply is running, and the reload sees what the last one left.
+    // Only a marker that looks abandoned or half written needs the update lock:
+    // taking it proves no apply is running, and the reload sees what the last
+    // one left.
     let mut _lock = None;
     let mut apply_running = false;
-    if !lock_held && crate::boot_verify::abandoned_apply(&load, current_boot_id) {
+    let writing = matches!(&load, crate::os_update::PendingLoad::Present(p)
+        if p.is_os_marker() && p.phase == crate::os_update::Phase::Writing);
+    if !lock_held && (writing || crate::boot_verify::abandoned_apply(&load, current_boot_id)) {
         match crate::update::acquire_update_lock(base_path) {
             Ok(lock) => {
                 _lock = Some(lock);
                 load = crate::os_update::load_pending_update_from(&marker_path);
+            }
+            // A lock that cannot even be opened must not keep an interrupted
+            // write undecided for good.
+            Err(crate::update::UpdateError::UpdateInProgress) if writing => {
+                output.log_info("An OS update is being written; the merge leaves it alone");
+                return Ok(crate::boot_verify::BootPass::Executed { moved: false });
             }
             Err(_) => apply_running = true,
         }
@@ -616,7 +625,7 @@ fn merge_boot_pass_at(
                 });
             }
             if let Err(e) = crate::boot_verify::roll_back_abandoned(m, base_path, host) {
-                output.error("OS Update", &e);
+                output.log_error(&format!("OS Update: {e}"));
             }
             return Ok(crate::boot_verify::BootPass::Executed { moved: false });
         }
@@ -5902,6 +5911,78 @@ OTHER_KEY=value
             "{pass:?}"
         );
         assert_eq!(*host.calls.borrow(), ["rollback", "record", "clear_marker"]);
+    }
+
+    /// The apply that holds the lock names its runtime and ends between the
+    /// pass's first read and its own lock.
+    #[test]
+    fn a_merge_reads_the_marker_again_once_it_holds_the_update_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = crate::os_update::pending_update_path_in(dir.path());
+        let mut marker = activated_marker_applied_in("boot-1");
+        marker.runtime_id = None;
+        crate::os_update::write_pending_update_at(&marker, &path).unwrap();
+        let lock = crate::update::acquire_update_lock(dir.path()).unwrap();
+        let written = path.clone();
+        let apply = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            crate::os_update::write_pending_update_at(
+                &activated_marker_applied_in("boot-1"),
+                &written,
+            )
+            .unwrap();
+            drop(lock);
+        });
+        let host = RecordingBootHost::default();
+        let output = OutputManager::new(false, false);
+
+        let pass =
+            merge_boot_pass_at(dir.path(), Some("boot-1"), false, &host, &output, false).unwrap();
+        apply.join().unwrap();
+
+        assert!(
+            matches!(pass, crate::boot_verify::BootPass::Deferred { .. }),
+            "{pass:?}"
+        );
+        assert!(host.calls.borrow().is_empty(), "{:?}", host.calls.borrow());
+    }
+
+    fn writing_marker(dir: &Path) -> PathBuf {
+        let path = crate::os_update::pending_update_path_in(dir);
+        let mut marker = activated_marker_applied_in("boot-1");
+        marker.phase = crate::os_update::Phase::Writing;
+        marker.runtime_id = None;
+        marker.applied_boot_id = None;
+        crate::os_update::write_pending_update_at(&marker, &path).unwrap();
+        path
+    }
+
+    /// The apply that is still writing owns its marker.
+    #[test]
+    fn a_merge_leaves_the_marker_of_a_running_write_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = writing_marker(dir.path());
+        let before = fs::read(&path).unwrap();
+        let _lock = crate::update::acquire_update_lock(dir.path()).unwrap();
+        let host = RecordingBootHost::default();
+        let output = OutputManager::new(false, false);
+
+        merge_boot_pass_at(dir.path(), Some("boot-1"), false, &host, &output, false).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(host.calls.borrow().is_empty(), "{:?}", host.calls.borrow());
+    }
+
+    #[test]
+    fn a_merge_with_no_apply_running_records_a_writing_marker_as_interrupted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        writing_marker(dir.path());
+        let host = RecordingBootHost::default();
+        let output = OutputManager::new(false, false);
+
+        merge_boot_pass_at(dir.path(), Some("boot-1"), false, &host, &output, false).unwrap();
+
+        assert_eq!(*host.calls.borrow(), ["record", "clear_marker"]);
     }
 
     #[test]
