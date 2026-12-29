@@ -636,6 +636,7 @@ mod tests {
                 enabled: true,
             }],
             os_bundle: None,
+            health: None,
         }
     }
 
@@ -931,6 +932,7 @@ mod tests {
                 enabled: true,
             }],
             os_bundle: None,
+            health: None,
         }
     }
 

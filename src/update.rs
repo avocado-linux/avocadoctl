@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -43,22 +44,47 @@ pub enum UpdateError {
 
     #[error("Another update is already in progress")]
     UpdateInProgress,
+
+    /// An earlier OS update is applied and waits on a reboot; carries the
+    /// runtime it will activate, when the marker names one.
+    #[error("A reboot is pending to activate {}; reboot before applying another update", .0.as_deref().unwrap_or("an earlier update"))]
+    RebootPending(Option<String>),
+
+    /// The runtime is in the rejected store: an earlier update of it failed its
+    /// health trial or an operator rejected it.
+    #[error("{}", crate::rejected::refusal(.runtime, .reason))]
+    RuntimeRejected { runtime: String, reason: String },
+}
+
+/// An OS-update failure as an `UpdateError`: a pending reboot keeps its typed
+/// variant so callers can tell it from a staging failure, everything else
+/// becomes text under `context`.
+fn os_update_failure(context: &str, e: crate::os_update::OsUpdateError) -> UpdateError {
+    match e {
+        crate::os_update::OsUpdateError::RebootPending { runtime_id } => {
+            UpdateError::RebootPending(runtime_id)
+        }
+        other => UpdateError::StagingFailed(format!("{context}: {other}")),
+    }
 }
 
 /// What a `perform_update` call actually did.
 ///
-/// Callers must treat these differently: only `Activated` warrants an extension
-/// refresh. Returning a bare bool made `AlreadyCurrent` indistinguishable from
-/// `Activated`, so a wholly redundant update still refreshed extensions — which
-/// tears down and re-merges every sysext/confext, including the one the calling
-/// agent is running from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Callers must treat these differently: only `Activated` and
+/// `ActivatedOnTrial` warrant an extension refresh. Returning a bare bool made
+/// `AlreadyCurrent` indistinguishable from `Activated`, so a wholly redundant
+/// update still refreshed extensions — which tears down and re-merges every
+/// sysext/confext, including the one the calling agent is running from.
+#[derive(Debug, PartialEq, Eq)]
 pub enum UpdateOutcome {
     /// An OS bundle was applied. Reboot to activate it; the runtime is staged
     /// and will be promoted after the OS build id is verified on next boot.
     RebootRequired,
     /// A new runtime was staged and activated. Refresh extensions.
     Activated,
+    /// Like `Activated`, for a runtime now in its health trial. Refresh
+    /// extensions, then finish the carried refresh, which starts the gate.
+    ActivatedOnTrial(crate::runtime_trial::TrialRefresh),
     /// The requested runtime is already active and intact. Nothing changed, so
     /// callers must not refresh.
     AlreadyCurrent,
@@ -157,6 +183,8 @@ pub fn perform_update(
     // cannot unlink the inode we hold.
     let _lock = acquire_update_lock(base_dir)?;
 
+    crate::commands::ext::settle_abandoned_apply(base_dir).map_err(UpdateError::StagingFailed)?;
+
     let (outcome, accepted) = run_update(
         url,
         base_dir,
@@ -166,6 +194,7 @@ pub fn perform_update(
         verbose,
         spot_check_bytes,
         policy,
+        &crate::runtime_trial::SystemHost,
     )?;
 
     // Record only after the whole update succeeded, and still under the lock so
@@ -224,6 +253,7 @@ fn run_update(
     verbose: bool,
     spot_check_bytes: u64,
     policy: &UpdatePolicy,
+    host: &impl crate::runtime_trial::RuntimeTrialHost,
 ) -> Result<(UpdateOutcome, crate::trusted_versions::TrustedVersions), UpdateError> {
     // 1. Load the local trust anchor
     let root_path = base_dir.join("metadata").join("root.json");
@@ -513,6 +543,86 @@ fn run_update(
         }
     }
 
+    // A runtime in the rejected store is refused as soon as its manifest is
+    // known: before the OS-bundle decision, any image fetch or any marker
+    // write. Only the staging directory made for the manifest is removed. A
+    // damaged store loads as empty, so it never blocks an update. The active
+    // runtime is not refused: re-sending it is the already-current no-op.
+    if let Ok(content) = fs::read_to_string(staging_dir.join("manifest.json")) {
+        if let Ok(manifest) = serde_json::from_str::<RuntimeManifest>(&content) {
+            let active_id = RuntimeManifest::load_active(base_dir).map(|active| active.id);
+            if let Some(entry) =
+                crate::rejected::refusing_entry(base_dir, &manifest.id, active_id.as_deref())
+            {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(UpdateError::RuntimeRejected {
+                    runtime: manifest.id,
+                    reason: entry.reason,
+                });
+            }
+        }
+    }
+
+    // A reboot is already pending for an applied OS update. Re-applying that
+    // runtime is a no-op the caller answers with a reboot; any other runtime
+    // is refused whether or not it needs a new OS, since activating it now
+    // would be overwritten by the pending runtime's promotion on next boot.
+    // Runs after the signed metadata chain and before the OS-bundle decision
+    // or any image fetch, and writes nothing (the marker stays as it is).
+    // Only an `activated` marker counts: `pending_reboot_runtime` is `None` for
+    // every other phase, which keeps their existing refusals.
+    if let Ok(content) = fs::read_to_string(staging_dir.join("manifest.json")) {
+        if let Ok(manifest) = serde_json::from_str::<RuntimeManifest>(&content) {
+            if let Some(pending) = crate::os_update::pending_reboot(base_dir) {
+                if pending.as_ref() == Some(&manifest.id) {
+                    println!(
+                        "  Runtime {} is already applied and waiting on a reboot, nothing to do.",
+                        short_runtime_id(&manifest.id)
+                    );
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return Ok((UpdateOutcome::RebootRequired, accepted));
+                }
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(UpdateError::RebootPending(pending));
+            }
+        }
+    }
+    // While a runtime is in its health trial, re-applying that runtime is a
+    // no-op answered as such, unless the activation was cut short before its
+    // gate started, and every other runtime (needing an OS change or
+    // not) is refused. Same position and guarantees as the pending-reboot check
+    // above: after the metadata chain, before any image fetch, nothing written.
+    if let Ok(content) = fs::read_to_string(staging_dir.join("manifest.json")) {
+        if let Ok(manifest) = serde_json::from_str::<RuntimeManifest>(&content) {
+            if let Some(message) = crate::runtime_trial::refusal(base_dir) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                let trial_runtime = match crate::os_update::load_pending_update_from(
+                    &crate::os_update::pending_update_path_in(base_dir),
+                ) {
+                    crate::os_update::PendingLoad::Present(m) => m.runtime_id,
+                    _ => None,
+                };
+                if trial_runtime.as_deref() == Some(manifest.id.as_str()) {
+                    if let Some(refresh) =
+                        crate::runtime_trial::resume(base_dir, &manifest.id, host)
+                    {
+                        println!(
+                            "  Runtime {} is in its health trial, but its extension refresh did not finish; refreshing again.",
+                            short_runtime_id(&manifest.id)
+                        );
+                        return Ok((UpdateOutcome::ActivatedOnTrial(refresh), accepted));
+                    }
+                    println!(
+                        "  Runtime {} is in its health trial, nothing to do.",
+                        short_runtime_id(&manifest.id)
+                    );
+                    return Ok((UpdateOutcome::AlreadyCurrent, accepted));
+                }
+                return Err(UpdateError::StagingFailed(message));
+            }
+        }
+    }
+
     // Check if OS bundle download can be skipped by comparing os_build_id.
     // When streaming mode is enabled, the OS bundle is never downloaded to staging —
     // it will be streamed directly to partitions after runtime activation.
@@ -671,10 +781,12 @@ fn run_update(
 
     // An OS update during the health trial is refused here, before anything is
     // installed or a runtime directory is staged, not first inside the OS
-    // apply: by then the failure cleanup below would already be in play.
-    if !os_requirement_satisfied(&new_manifest, base_dir) {
+    // apply: by then the failure cleanup below would already be in play. A
+    // runtime declaring health needs the marker an OS trial holds, so it waits
+    // for the OS trial too; one without health proceeds.
+    if !os_requirement_satisfied(&new_manifest, base_dir) || new_manifest.health.is_some() {
         crate::os_update::ensure_no_pending_update(base_dir)
-            .map_err(|e| UpdateError::StagingFailed(format!("OS update failed: {e}")))?;
+            .map_err(|e| os_update_failure("OS update failed", e))?;
     }
 
     staging::install_images_from_staging(
@@ -693,6 +805,9 @@ fn run_update(
     new_manifest
         .preflight(base_dir)
         .map_err(UpdateError::StagingFailed)?;
+    new_manifest
+        .check_health(&manifest_content)
+        .map_err(UpdateError::StagingFailed)?;
 
     // A runtime directory that was already on disk may be the one a rollback
     // returns to; the failure cleanup below only removes what this apply made.
@@ -710,6 +825,7 @@ fn run_update(
     // so we don't leave untrusted/broken runtimes on disk.
     let result = finish_update(
         &new_manifest,
+        deployment_id(&targets.signed),
         base_dir,
         url,
         auth_token,
@@ -719,6 +835,7 @@ fn run_update(
         verbose,
         os_bundle_skipped,
         &policy.apply_options(),
+        host,
     );
 
     if result.is_err() && !runtime_preexisted {
@@ -858,12 +975,44 @@ pub(crate) fn acquire_update_lock(base_dir: &Path) -> Result<File, UpdateError> 
         .map_err(|e| UpdateError::StagingFailed(format!("Failed to create base dir: {e}")))?;
     let lock = File::create(base_dir.join(".update.lock"))
         .map_err(|e| UpdateError::StagingFailed(format!("Failed to open update lock: {e}")))?;
-    match lock.try_lock() {
+    match try_lock_for_this_build(&lock) {
         Ok(()) => Ok(lock),
         Err(std::fs::TryLockError::WouldBlock) => Err(UpdateError::UpdateInProgress),
         Err(std::fs::TryLockError::Error(e)) => Err(UpdateError::StagingFailed(format!(
             "Failed to lock update lock: {e}"
         ))),
+    }
+}
+
+/// Whether an apply holds the update lock right now. A shared probe, so that two
+/// callers asking at once do not see each other.
+pub(crate) fn update_in_progress(base_dir: &Path) -> bool {
+    File::open(base_dir.join(".update.lock"))
+        .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+#[cfg(not(test))]
+fn try_lock_for_this_build(lock: &File) -> Result<(), std::fs::TryLockError> {
+    lock.try_lock()
+}
+
+// devtool-debt: unit tests retry a held lock for up to 250 ms. A process
+// forked by a concurrently running test keeps the lock's open file alive until
+// it execs, so a lock dropped a moment ago can still read as held and fail a
+// test that did nothing wrong. Ceiling: a lock that really is held for longer
+// than the grace is refused as in a release build. Upgrade trigger: the tests
+// that spawn commands stop sharing a process with the lock tests, or the lock
+// moves to one that forked children do not inherit.
+#[cfg(test)]
+fn try_lock_for_this_build(lock: &File) -> Result<(), std::fs::TryLockError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match lock.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => return other,
+        }
     }
 }
 
@@ -913,11 +1062,24 @@ fn os_requirement_satisfied(manifest: &RuntimeManifest, base_dir: &Path) -> bool
     crate::os_update::os_bundle_satisfied(os_bundle, base_dir)
 }
 
+/// The deployment the server signed into the top-level targets.json, reported
+/// back with the outcome. Read from there and not from the entry of
+/// `manifest.json`, which a delegated role may have signed. It decides nothing
+/// on the device, so a missing or unusable value is ignored.
+fn deployment_id(targets: &tough::schema::Targets) -> Option<&str> {
+    targets
+        ._extra
+        .get("_deployment_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
 /// Complete the update after the runtime has been staged.
 /// Separated so the caller can clean up the runtime directory on failure.
 #[allow(clippy::too_many_arguments)]
 fn finish_update(
     new_manifest: &RuntimeManifest,
+    deployment_id: Option<&str>,
     base_dir: &Path,
     url: &str,
     auth_token: Option<&str>,
@@ -927,6 +1089,7 @@ fn finish_update(
     verbose: bool,
     _os_bundle_skipped: bool,
     apply_options: &crate::os_update::ApplyOptions,
+    host: &impl crate::runtime_trial::RuntimeTrialHost,
 ) -> Result<UpdateOutcome, UpdateError> {
     let mut reboot_required = false;
 
@@ -970,7 +1133,7 @@ fn finish_update(
                 expected,
                 apply_options,
             )
-            .map_err(|e| UpdateError::StagingFailed(format!("Streaming OS update failed: {e}")))?;
+            .map_err(|e| os_update_failure("Streaming OS update failed", e))?;
             if applied {
                 reboot_required = true;
             }
@@ -986,7 +1149,7 @@ fn finish_update(
                 Some(os_bundle),
                 apply_options,
             )
-            .map_err(|e| UpdateError::StagingFailed(format!("OS update failed: {e}")))?;
+            .map_err(|e| os_update_failure("OS update failed", e))?;
             if applied {
                 reboot_required = true;
             }
@@ -995,9 +1158,10 @@ fn finish_update(
         if reboot_required {
             // Write runtime_id into the pending-update marker so the next boot
             // can promote this runtime to active after verifying the OS.
-            crate::os_update::set_pending_runtime_id(&new_manifest.id, base_dir).map_err(|e| {
-                UpdateError::StagingFailed(format!("Failed to set pending runtime: {e}"))
-            })?;
+            crate::os_update::set_pending_runtime_id(&new_manifest.id, deployment_id, base_dir)
+                .map_err(|e| {
+                    UpdateError::StagingFailed(format!("Failed to set pending runtime: {e}"))
+                })?;
         }
     }
 
@@ -1012,9 +1176,30 @@ fn finish_update(
 
         Ok(UpdateOutcome::RebootRequired)
     } else {
-        // No OS update — activate the runtime immediately
-        staging::activate_runtime(&new_manifest.id, base_dir)
-            .map_err(|e| UpdateError::StagingFailed(e.to_string()))?;
+        // No OS update — activate the runtime immediately. A runtime that
+        // declares health is activated under a trial: the marker goes down
+        // before the active runtime switches, and the caller starts the gate
+        // once it has refreshed the extensions.
+        let previous_runtime_id = RuntimeManifest::load_active(base_dir)
+            .map(|active| active.id)
+            .filter(|id| *id != new_manifest.id);
+        let began = crate::runtime_trial::begin(
+            base_dir,
+            new_manifest,
+            previous_runtime_id.as_deref(),
+            deployment_id,
+            host,
+        );
+        if let Err(e) = staging::activate_runtime(&new_manifest.id, base_dir) {
+            if matches!(began, crate::runtime_trial::Begin::Started(_)) {
+                // The marker would name a trial no gate is ever started for.
+                let _ = crate::os_update::clear_pending_update_at(
+                    &crate::os_update::pending_update_path_in(base_dir),
+                );
+            }
+            return Err(UpdateError::StagingFailed(e.to_string()));
+        }
+        let trial = began.activated(base_dir);
 
         let short_id = &new_manifest.id[..8.min(new_manifest.id.len())];
         println!(
@@ -1022,7 +1207,10 @@ fn finish_update(
             new_manifest.runtime.name, new_manifest.runtime.version,
         );
 
-        Ok(UpdateOutcome::Activated)
+        Ok(match trial {
+            Some(refresh) => UpdateOutcome::ActivatedOnTrial(refresh),
+            None => UpdateOutcome::Activated,
+        })
     }
 }
 
@@ -1852,6 +2040,19 @@ fn agent() -> &'static ureq::Agent {
 /// rebuild. A missing or broken system store costs nothing: the bundled roots
 /// are always there, and ureq skips certificates it cannot parse.
 fn build_agent<C: AsRef<[u8]>>(system: &[C]) -> ureq::Agent {
+    build_agent_with_stall(system, STALL_LIMIT)
+}
+
+/// How long a fetch may go without progress before it is abandoned. A partial
+/// image download stays on disk and resumes, so giving up costs little.
+const STALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// The body limit for the OS bundle streamed to partitions. It leaves no
+/// partial file, so giving up downloads the whole bundle again. A sender backs
+/// off between retransmits, so a short outage can look like a much longer gap.
+const STREAM_STALL_LIMIT: Duration = Duration::from_secs(300);
+
+fn build_agent_with_stall<C: AsRef<[u8]>>(system: &[C], stall: Duration) -> ureq::Agent {
     // rustls on aws-lc-rs, named here rather than left to ureq, which would
     // otherwise pick ring: aws-lc-rs's default key exchange offers the hybrid
     // post-quantum group X25519MLKEM768 first and falls back to X25519 for
@@ -1867,6 +2068,15 @@ fn build_agent<C: AsRef<[u8]>>(system: &[C]) -> ureq::Agent {
         // never expires pooled connections (algesten/ureq#1172), so a socket
         // idle for hours behind a NAT would be reused and hang.
         .max_idle_connections(0)
+        // ureq has no timeouts by default, so a dead link hangs the update and
+        // holds its lock. The body limit restarts on every read, so it bounds a
+        // stall and not the size of a download. The wait for the reply is bounded
+        // through send_request: ureq 3.2 would also apply recv_response to the
+        // whole body, which caps a large download on a slow link.
+        .timeout_resolve(Some(stall))
+        .timeout_connect(Some(stall))
+        .timeout_send_request(Some(stall))
+        .timeout_recv_body(Some(stall))
         .build()
         .new_agent()
 }
@@ -1955,7 +2165,20 @@ fn fetch_url_if_present(
 
 /// Fetch a URL and return the response body for streaming.
 fn fetch_url_response(url: &str, auth_token: Option<&str>) -> Result<ureq::Body, UpdateError> {
-    let req = agent().get(url);
+    open_stream(agent(), url, auth_token, STREAM_STALL_LIMIT)
+}
+
+fn open_stream(
+    agent: &ureq::Agent,
+    url: &str,
+    auth_token: Option<&str>,
+    stall: Duration,
+) -> Result<ureq::Body, UpdateError> {
+    let req = agent
+        .get(url)
+        .config()
+        .timeout_recv_body(Some(stall))
+        .build();
     let response = match auth_token {
         Some(token) => req.header("Authorization", format!("Bearer {token}")),
         None => req,
@@ -1999,10 +2222,23 @@ fn hex_encode(bytes: &[u8]) -> String {
         })
 }
 
+/// First eight characters of a runtime id, cut on a character boundary so a
+/// hand-edited marker with a multibyte id cannot panic the slice.
+fn short_runtime_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::manifest::{ManifestExtension, RuntimeInfo};
+
+    #[test]
+    fn short_runtime_id_does_not_panic_on_a_multibyte_id() {
+        assert_eq!(short_runtime_id("ééééééééé"), "éééééééé");
+        assert_eq!(short_runtime_id("abc"), "abc");
+        assert_eq!(short_runtime_id("0123456789"), "01234567");
+    }
 
     fn already_current_manifest(id: &str) -> RuntimeManifest {
         RuntimeManifest {
@@ -2023,6 +2259,7 @@ mod tests {
                 enabled: true,
             }],
             os_bundle: None,
+            health: None,
         }
     }
 
@@ -2367,6 +2604,92 @@ mod tests {
         url
     }
 
+    /// Sends the response head, then `chunks` pieces of one byte each `gap`
+    /// apart, then holds the socket open without sending the rest.
+    fn serve_slow_body(length: usize, chunks: usize, gap: Duration) -> String {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/t.raw", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+            sock.write_all(head.as_bytes()).unwrap();
+            for _ in 0..chunks {
+                std::thread::sleep(gap);
+                let _ = sock.write_all(b"x");
+            }
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        url
+    }
+
+    /// Reads a whole body with a one second stall limit.
+    fn read_with_one_second_stall_limit(url: &str) -> Result<String, ureq::Error> {
+        let no_roots: &[rustls::pki_types::CertificateDer<'static>] = &[];
+        build_agent_with_stall(no_roots, Duration::from_secs(1))
+            .get(url)
+            .call()?
+            .into_body()
+            .read_to_string()
+    }
+
+    #[test]
+    fn a_download_that_stops_sending_is_abandoned() {
+        let url = serve_slow_body(10, 2, Duration::from_millis(100));
+        let started = std::time::Instant::now();
+
+        let result = read_with_one_second_stall_limit(&url);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_server_that_never_answers_is_abandoned() {
+        use std::net::TcpListener;
+        // Listening but never accepting: the connection opens, no reply comes.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/t.raw", listener.local_addr().unwrap());
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(read_with_one_second_stall_limit(&url).is_err()));
+
+        let failed = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("still waiting for the reply after 5 s");
+
+        assert!(failed);
+    }
+
+    #[test]
+    fn a_slow_download_that_keeps_sending_outlives_the_stall_limit() {
+        // Six bytes 400 ms apart: 2.4 s in all, no gap near the 1 s limit.
+        let url = serve_slow_body(6, 6, Duration::from_millis(400));
+
+        assert_eq!(read_with_one_second_stall_limit(&url).unwrap(), "xxxxxx");
+    }
+
+    #[test]
+    fn a_streamed_download_outlives_the_stall_limit_of_a_resumable_one() {
+        let url = serve_slow_body(2, 2, Duration::from_millis(1500));
+        let no_roots: &[rustls::pki_types::CertificateDer<'static>] = &[];
+        let agent = build_agent_with_stall(no_roots, Duration::from_secs(1));
+
+        let mut body = String::new();
+        open_stream(&agent, &url, None, Duration::from_secs(5))
+            .unwrap()
+            .as_reader()
+            .read_to_string(&mut body)
+            .unwrap();
+
+        assert_eq!(body, "xx");
+    }
+
     fn fetch_tls(
         system: &[rustls::pki_types::CertificateDer<'static>],
     ) -> Result<String, ureq::Error> {
@@ -2466,6 +2789,22 @@ mod tests {
             }
         });
         (url, seen)
+    }
+
+    /// A lock dropped a moment ago can still read as held while a process
+    /// forked by another test shares the open file, so the test build waits
+    /// briefly for it instead of failing a test that did nothing wrong.
+    #[test]
+    fn a_lock_released_while_a_caller_waits_is_taken_in_a_test_build() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let held = acquire_update_lock(tmp.path()).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+
+        assert!(acquire_update_lock(tmp.path()).is_ok());
+        releaser.join().unwrap();
     }
 
     /// The guard must live for the whole pass, not just `acquire_update_lock`.
@@ -2959,6 +3298,10 @@ mod tests {
         /// An OS bundle the manifest asks for: (image id, sha256 the manifest
         /// records, signed targets entry as (sha256, length) when there is one).
         os_bundle: Option<RepoOsBundle>,
+        /// The health section the manifest declares.
+        health: Option<serde_json::Value>,
+        /// The `_deployment_id` field of targets.json, when it has one.
+        deployment_id: Option<serde_json::Value>,
     }
 
     struct RepoOsBundle {
@@ -2979,7 +3322,21 @@ mod tests {
                 delegation_expires: None,
                 overrides: std::collections::HashMap::new(),
                 os_bundle: None,
+                health: None,
+                deployment_id: None,
             }
+        }
+
+        /// Sign `id` into targets.json as the deployment id.
+        fn with_deployment_id(mut self, id: impl Into<serde_json::Value>) -> Self {
+            self.deployment_id = Some(id.into());
+            self
+        }
+
+        /// Make the manifest declare a health section.
+        fn with_health(mut self) -> Self {
+            self.health = Some(serde_json::json!({ "units": ["app.service"] }));
+            self
         }
 
         /// Make the manifest ask for an OS bundle this host is not running.
@@ -3061,6 +3418,9 @@ mod tests {
                 "runtime": { "name": "harness", "version": "1.0.0" },
                 "extensions": []
             });
+            if let Some(health) = &self.health {
+                manifest["health"] = health.clone();
+            }
             if let Some(bundle) = &self.os_bundle {
                 manifest["os_bundle"] = serde_json::json!({
                     "image_id": bundle.image_id,
@@ -3097,8 +3457,13 @@ mod tests {
                 envelope["signed"]["expires"] = expires.as_str().into();
                 delegation = sign_json(&envelope["signed"], &ckp).0;
             }
+            let mut targets: serde_json::Value =
+                serde_json::from_str(&make_targets_with_delegation(uuid, &ckp, &kp)).unwrap();
+            if let Some(id) = &self.deployment_id {
+                targets["signed"]["_deployment_id"] = id.clone();
+            }
             let targets = resign_role(
-                &make_targets_with_delegation(uuid, &ckp, &kp),
+                &serde_json::to_string(&targets).unwrap(),
                 self.targets.0,
                 &self.targets.1,
             );
@@ -4003,6 +4368,174 @@ mod tests {
             "{result:?}"
         );
         assert!(bundle_was_requested(&paths), "not fetched: {paths:?}");
+    }
+
+    const PENDING_UPDATE_ID: &str = "11111111-2222-4333-8444-555555555555";
+
+    /// A base dir whose marker holds `runtime_id` in `phase`, with the bundle
+    /// the harness manifest names already in images/.
+    fn pending_base(body: &[u8], phase: &str, runtime_id: &str) -> tempfile::TempDir {
+        let tmp = harness_base();
+        fs::create_dir_all(tmp.path().join(IMAGES_DIR_NAME)).unwrap();
+        fs::write(
+            tmp.path()
+                .join(IMAGES_DIR_NAME)
+                .join(format!("{STREAM_IMAGE_ID}.raw")),
+            body,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("pending-update.json"),
+            format!(
+                r#"{{"os_build_id":"running","verify":null,"rollback":null,"previous_slot":"a","phase":"{phase}","runtime_id":"{runtime_id}","update_id":"{PENDING_UPDATE_ID}"}}"#
+            ),
+        )
+        .unwrap();
+        tmp
+    }
+
+    fn os_bundle_repo(body: &[u8]) -> TestRepo {
+        let sha = sha256_hex(body);
+        TestRepo::new().with_os_bundle(STREAM_IMAGE_ID, &sha, Some((&sha, body.len() as u64)))
+    }
+
+    fn update_over(
+        repo: &TestRepo,
+        base: &Path,
+        stream: bool,
+    ) -> (Result<UpdateOutcome, UpdateError>, Vec<String>) {
+        let (url, seen) = serve_repo(repo.files());
+        let result = perform_update(
+            &url,
+            base,
+            None,
+            None,
+            stream,
+            false,
+            0,
+            &UpdatePolicy::default(),
+        );
+        let paths = seen.lock().unwrap().clone();
+        (result, paths)
+    }
+
+    #[test]
+    fn pending_reapply_of_the_pending_runtime_is_a_no_op_that_fetches_no_os_bundle() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = pending_base(body, "activated", repo.runtime_id());
+        let marker = tmp.path().join("pending-update.json");
+        let before = fs::read(&marker).unwrap();
+
+        let (result, paths) = update_over(&repo, tmp.path(), true);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::RebootRequired);
+        let after = fs::read(&marker).unwrap();
+        assert_eq!(after, before, "marker rewritten");
+        let marker_json: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(marker_json["update_id"], PENDING_UPDATE_ID);
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+        assert!(!tmp.path().join("runtimes").join(repo.runtime_id()).exists());
+    }
+
+    #[test]
+    fn pending_reapply_still_verifies_the_metadata_chain_first() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = pending_base(body, "activated", repo.runtime_id());
+        let (_, paths) = update_over(&repo, tmp.path(), true);
+
+        assert!(
+            paths.iter().any(|p| p == "/metadata/timestamp.json")
+                && paths.iter().any(|p| p == "/metadata/targets.json"),
+            "metadata not fetched: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn pending_marker_in_phase_writing_does_not_short_circuit_the_same_runtime() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = pending_base(body, "writing", repo.runtime_id());
+
+        let (result, paths) = update_over(&repo, tmp.path(), true);
+
+        // The apply goes on to fetch the bundle (the harness serves none).
+        assert!(
+            matches!(result, Err(UpdateError::FetchFailed(..))),
+            "{result:?}"
+        );
+        assert!(bundle_was_requested(&paths), "not fetched: {paths:?}");
+    }
+
+    #[test]
+    fn pending_another_runtime_needing_an_os_change_is_refused_before_any_fetch() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = pending_base(body, "activated", "another-runtime");
+        let marker = tmp.path().join("pending-update.json");
+        let before = fs::read(&marker).unwrap();
+
+        let (result, paths) = update_over(&repo, tmp.path(), true);
+
+        match result {
+            Err(UpdateError::RebootPending(Some(id))) => assert_eq!(id, "another-runtime"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+        assert_eq!(fs::read(&marker).unwrap(), before, "marker rewritten");
+    }
+
+    #[test]
+    fn pending_another_runtime_with_a_matching_os_is_refused_too() {
+        // No os_bundle in the manifest: the OS requirement is satisfied, so
+        // without the pending check this would activate on the spot.
+        let repo = TestRepo::new();
+        let tmp = pending_base(b"unused", "activated", "another-runtime");
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        match result {
+            Err(UpdateError::RebootPending(Some(id))) => assert_eq!(id, "another-runtime"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+        assert!(
+            RuntimeManifest::load_active(tmp.path()).is_none(),
+            "runtime activated while a reboot is pending"
+        );
+    }
+
+    #[test]
+    fn pending_marker_with_no_runtime_id_refuses_an_extension_only_update() {
+        let repo = TestRepo::new();
+        let tmp = pending_base(b"unused", "activated", "unused");
+        fs::write(
+            tmp.path().join("pending-update.json"),
+            r#"{"os_build_id":"running","verify":null,"rollback":null,"previous_slot":"a","phase":"activated"}"#,
+        )
+        .unwrap();
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert!(
+            matches!(result, Err(UpdateError::RebootPending(None))),
+            "{result:?}"
+        );
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn pending_check_does_not_apply_to_a_marker_in_the_health_trial() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = pending_base(body, "trial", "another-runtime");
+
+        let (result, _) = update_over(&repo, tmp.path(), true);
+
+        assert!(
+            staging_failure(result).contains("health trial"),
+            "trial refusal replaced"
+        );
     }
 
     /// A base dir whose marker is in the health trial, with the bundle the
@@ -5916,5 +6449,602 @@ mod tests {
         );
         // Classical X25519 stays available for servers without ML-KEM.
         assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
+    }
+
+    // ---- Rejected runtimes ----
+
+    fn reject(base: &Path, runtime_id: &str, reason: &str) {
+        crate::rejected::add(
+            base,
+            crate::rejected::RejectedEntry::new(runtime_id, reason, None),
+        )
+        .unwrap();
+    }
+
+    fn assert_nothing_written_for_rejected(base: &Path, runtime_id: &str) {
+        assert!(!base.join(".update-staging").exists(), "staging dir left");
+        assert!(!base.join("runtimes").join(runtime_id).exists());
+        assert!(!base.join("pending-update.json").exists(), "marker written");
+    }
+
+    #[test]
+    fn rejected_add_refuses_a_rejected_runtime_with_the_typed_error_and_no_download() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = harness_base();
+        reject(tmp.path(), repo.runtime_id(), "camera check failed");
+
+        let (result, paths) = update_over(&repo, tmp.path(), false);
+
+        match result {
+            Err(UpdateError::RuntimeRejected { runtime, reason }) => {
+                assert_eq!(runtime, repo.runtime_id());
+                assert_eq!(reason, "camera check failed");
+            }
+            other => panic!("expected RuntimeRejected, got {other:?}"),
+        }
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+        assert_nothing_written_for_rejected(tmp.path(), repo.runtime_id());
+    }
+
+    #[test]
+    fn rejected_add_refuses_in_streamed_mode_before_the_bundle_is_fetched() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = harness_base();
+        reject(tmp.path(), repo.runtime_id(), "rolled back");
+
+        let (result, paths) = update_over(&repo, tmp.path(), true);
+
+        assert!(
+            matches!(result, Err(UpdateError::RuntimeRejected { .. })),
+            "{result:?}"
+        );
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+        assert_nothing_written_for_rejected(tmp.path(), repo.runtime_id());
+    }
+
+    #[test]
+    fn rejected_add_an_unrejected_runtime_proceeds_when_another_is_rejected() {
+        let repo = TestRepo::new();
+        let tmp = harness_base();
+        reject(tmp.path(), "some-other-runtime", "rolled back");
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+        assert!(tmp.path().join("runtimes").join(repo.runtime_id()).is_dir());
+    }
+
+    #[test]
+    fn rejected_add_resend_of_the_rejected_active_runtime_is_a_no_op() {
+        let repo = TestRepo::new();
+        let tmp = harness_base();
+        let (first, _) = update_over(&repo, tmp.path(), false);
+        assert_eq!(first.unwrap(), UpdateOutcome::Activated);
+        reject(tmp.path(), repo.runtime_id(), "health check failed");
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::AlreadyCurrent);
+    }
+
+    #[test]
+    fn rejected_add_a_rejected_runtime_is_refused_while_another_is_active() {
+        let repo = TestRepo::new();
+        let tmp = harness_base();
+        let active = already_current_manifest("9215192f-0000-0000-0000-000000000000");
+        make_active(tmp.path(), &active, true);
+        reject(tmp.path(), repo.runtime_id(), "health check failed");
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert!(
+            matches!(result, Err(UpdateError::RuntimeRejected { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn rejected_add_a_damaged_store_does_not_refuse_the_update() {
+        let repo = TestRepo::new();
+        let tmp = harness_base();
+        fs::write(crate::rejected::rejected_path(tmp.path()), "{not json").unwrap();
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+    }
+
+    #[test]
+    fn rejected_add_the_error_names_the_runtime_and_the_reason() {
+        let err = UpdateError::RuntimeRejected {
+            runtime: "2f0f6a1e-6e2a".to_string(),
+            reason: "camera check failed".to_string(),
+        };
+
+        let text = err.to_string();
+
+        assert!(text.contains("2f0f6a1e-6e2a"), "{text}");
+        assert!(text.contains("camera check failed"), "{text}");
+        assert!(text.contains("unreject"), "{text}");
+    }
+
+    // ---- Runtime health trial on add ----
+
+    use crate::runtime_trial::RuntimeTrialHost;
+
+    /// A gate host that records what it saw when asked to start the gate:
+    /// whether the marker was on disk and which runtime was active.
+    struct TrialHost {
+        base: std::path::PathBuf,
+        gate: crate::boot_verify::GateState,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl TrialHost {
+        fn new(base: &Path) -> Self {
+            Self {
+                base: base.to_path_buf(),
+                gate: crate::boot_verify::GateState::Enabled,
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn snapshot(&self, what: &str) {
+            let marker = self.base.join("pending-update.json").exists();
+            let active = RuntimeManifest::load_active(&self.base).map(|m| m.id);
+            self.calls
+                .borrow_mut()
+                .push(format!("{what} marker={marker} active={active:?}"));
+        }
+    }
+
+    impl RuntimeTrialHost for TrialHost {
+        fn gate_state(&self) -> crate::boot_verify::GateState {
+            self.snapshot("gate_state");
+            self.gate
+        }
+
+        fn gate_running(&self) -> bool {
+            false
+        }
+
+        fn start_gate_unit(&self) -> Result<(), String> {
+            self.snapshot("start");
+            Ok(())
+        }
+    }
+
+    fn add_with_host(
+        repo: &TestRepo,
+        base: &Path,
+        host: &TrialHost,
+    ) -> (Result<UpdateOutcome, UpdateError>, Vec<String>) {
+        let (url, seen) = serve_repo(repo.files());
+        let result = run_update(
+            &url,
+            base,
+            None,
+            None,
+            false,
+            false,
+            0,
+            &UpdatePolicy::default(),
+            host,
+        )
+        .map(|(outcome, _)| outcome);
+        let paths = seen.lock().unwrap().clone();
+        (result, paths)
+    }
+
+    fn read_marker(base: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(base.join("pending-update.json")).unwrap()).unwrap()
+    }
+
+    /// A base dir whose marker is `kind` in `phase` for `runtime_id`.
+    fn marker_base(kind: &str, phase: &str, runtime_id: &str) -> tempfile::TempDir {
+        let tmp = harness_base();
+        fs::write(
+            tmp.path().join("pending-update.json"),
+            format!(
+                r#"{{"os_build_id":"running","verify":null,"rollback":null,"previous_slot":"a","phase":"{phase}","runtime_id":"{runtime_id}","kind":"{kind}","update_id":"{PENDING_UPDATE_ID}"}}"#
+            ),
+        )
+        .unwrap();
+        tmp
+    }
+
+    #[test]
+    fn runtime_trial_add_with_health_marks_and_activates_and_leaves_the_gate_to_the_refresh() {
+        let repo = TestRepo::new().with_health();
+        let tmp = harness_base();
+        let old = "0ld-runtime";
+        make_active(tmp.path(), &already_current_manifest(old), false);
+        let host = TrialHost::new(tmp.path());
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        let UpdateOutcome::ActivatedOnTrial(refresh) = result.unwrap() else {
+            panic!("the activation did not report its trial");
+        };
+        let new = repo.runtime_id();
+        let probe = format!("gate_state marker=false active=Some({old:?})");
+        assert_eq!(*host.calls.borrow(), vec![probe.clone()]);
+        refresh.finish(tmp.path(), Ok(()), &host);
+        assert_eq!(
+            *host.calls.borrow(),
+            vec![probe, format!("start marker=true active=Some({new:?})")]
+        );
+        let marker = read_marker(tmp.path());
+        assert_eq!(marker["kind"], "runtime");
+        assert_eq!(marker["phase"], "trial");
+        assert_eq!(marker["runtime_id"], new);
+        assert_eq!(marker["previous_runtime_id"], old);
+    }
+
+    #[test]
+    fn deployment_id_of_the_signed_targets_is_kept_in_the_trial_marker() {
+        let repo = TestRepo::new().with_health().with_deployment_id("dep-1");
+        let tmp = harness_base();
+        let host = TrialHost::new(tmp.path());
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        result.unwrap();
+        assert_eq!(read_marker(tmp.path())["deployment_id"], "dep-1");
+    }
+
+    /// A bundle that applies on any host: it has no artifacts to write and no
+    /// slot to activate.
+    fn os_bundle_without_artifacts() -> Vec<u8> {
+        let bundle = serde_json::json!({
+            "format_version": 1, "platform": "test", "architecture": "x86_64",
+            "os_build_id": "not-the-running-os",
+            "update": {
+                "strategy": "uboot-ab",
+                "slot_detection": { "type": "command", "command": ["echo", "a"] },
+                "artifacts": [], "activate": [],
+            },
+        });
+        let json = serde_json::to_vec(&bundle).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(json.len() as u64);
+        header.set_mode(0o644);
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_data(&mut header, "bundle.json", json.as_slice())
+            .unwrap();
+        zstd::encode_all(tar.into_inner().unwrap().as_slice(), 3).unwrap()
+    }
+
+    #[test]
+    fn deployment_id_of_an_os_update_is_kept_in_the_pending_marker() {
+        let body = os_bundle_without_artifacts();
+        let repo = os_bundle_repo(&body).with_deployment_id("dep-1");
+        let tmp = harness_base();
+        let images = tmp.path().join(IMAGES_DIR_NAME);
+        fs::create_dir_all(&images).unwrap();
+        fs::write(images.join(format!("{STREAM_IMAGE_ID}.raw")), &body).unwrap();
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::RebootRequired);
+        let marker = read_marker(tmp.path());
+        assert_eq!(marker["runtime_id"], repo.runtime_id());
+        assert_eq!(marker["deployment_id"], "dep-1");
+    }
+
+    #[test]
+    fn deployment_id_absent_or_not_a_usable_string_does_not_stop_the_update() {
+        for id in [
+            None,
+            Some(serde_json::json!("")),
+            Some(serde_json::json!(7)),
+            Some(serde_json::Value::Null),
+        ] {
+            let mut repo = TestRepo::new().with_health();
+            repo.deployment_id = id.clone();
+            let tmp = harness_base();
+            let host = TrialHost::new(tmp.path());
+
+            let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+            result.unwrap();
+            let marker = read_marker(tmp.path());
+            assert_eq!(marker["phase"], "trial", "{id:?}");
+            assert!(marker.get("deployment_id").is_none(), "{id:?}: {marker}");
+        }
+    }
+
+    #[test]
+    fn deployment_id_changed_after_signing_refuses_the_update() {
+        let mut repo = TestRepo::new().with_deployment_id("dep-1");
+        repo.tamper("metadata/targets.json", |bytes| {
+            String::from_utf8(bytes)
+                .unwrap()
+                .replace("dep-1", "dep-2")
+                .into_bytes()
+        });
+        let tmp = harness_base();
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(!tmp.path().join("active").exists());
+    }
+
+    /// A second deployment of the runtime already in its trial changes nothing:
+    /// the trial still answers for the deployment that started it.
+    #[test]
+    fn deployment_id_of_an_open_trial_is_kept_when_another_deployment_sends_its_runtime() {
+        let tmp = harness_base();
+        let host = TrialHost::new(tmp.path());
+        let first = TestRepo::new().with_health().with_deployment_id("dep-1");
+        let (result, _) = add_with_host(&first, tmp.path(), &host);
+        result.unwrap();
+        let second = TestRepo::new().with_health().with_deployment_id("dep-2");
+
+        let (result, _) = add_with_host(&second, tmp.path(), &host);
+
+        result.unwrap();
+        assert_eq!(read_marker(tmp.path())["deployment_id"], "dep-1");
+    }
+
+    #[test]
+    fn deployment_id_is_in_the_record_of_an_activation_without_a_gate() {
+        let repo = TestRepo::new().with_health().with_deployment_id("dep-1");
+        let tmp = harness_base();
+        let mut host = TrialHost::new(tmp.path());
+        host.gate = crate::boot_verify::GateState::Unavailable;
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        result.unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(crate::outcome::outcome_path(tmp.path())).unwrap())
+                .unwrap();
+        assert_eq!(record["deployment_id"], "dep-1");
+    }
+
+    #[test]
+    fn runtime_trial_add_marker_is_on_disk_before_the_active_runtime_switches() {
+        let repo = TestRepo::new().with_health();
+        let tmp = harness_base();
+        let host = TrialHost::new(tmp.path());
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        result.unwrap();
+        let marker_at = fs::metadata(tmp.path().join("pending-update.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let switched_at = fs::symlink_metadata(tmp.path().join("active"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(marker_at <= switched_at, "marker written after the switch");
+    }
+
+    #[test]
+    fn runtime_trial_add_without_health_leaves_no_marker_and_starts_no_gate() {
+        let repo = TestRepo::new();
+        let tmp = harness_base();
+        let host = TrialHost::new(tmp.path());
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+        assert!(host.calls.borrow().is_empty(), "{:?}", host.calls);
+        assert!(!tmp.path().join("pending-update.json").exists());
+    }
+
+    #[test]
+    fn runtime_trial_add_with_an_unavailable_gate_activates_without_a_marker() {
+        let repo = TestRepo::new().with_health();
+        let tmp = harness_base();
+        let mut host = TrialHost::new(tmp.path());
+        host.gate = crate::boot_verify::GateState::Unavailable;
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+        assert!(!tmp.path().join("pending-update.json").exists());
+        assert_eq!(host.calls.borrow().len(), 1, "{:?}", host.calls);
+    }
+
+    #[test]
+    fn runtime_trial_add_with_an_unavailable_gate_records_verified_after_the_activation() {
+        let repo = TestRepo::new().with_health();
+        let tmp = harness_base();
+        let mut host = TrialHost::new(tmp.path());
+        host.gate = crate::boot_verify::GateState::Unavailable;
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::Activated);
+        match crate::outcome::load(&crate::outcome::outcome_path(tmp.path())) {
+            crate::outcome::Loaded::Present(rec) => {
+                assert_eq!(rec.outcome, crate::outcome::Outcome::Verified);
+                assert_eq!(rec.runtime_id.as_deref(), Some(repo.runtime_id()));
+                assert_eq!(rec.note.as_deref(), Some("gate unavailable"));
+            }
+            _ => panic!("no outcome recorded"),
+        }
+    }
+
+    #[test]
+    fn runtime_trial_add_failed_activation_with_an_unavailable_gate_records_nothing() {
+        let repo = TestRepo::new().with_health();
+        let tmp = harness_base();
+        fs::create_dir_all(tmp.path().join("active").join("in-the-way")).unwrap();
+        let mut host = TrialHost::new(tmp.path());
+        host.gate = crate::boot_verify::GateState::Unavailable;
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        assert!(
+            matches!(result, Err(UpdateError::StagingFailed(_))),
+            "{result:?}"
+        );
+        assert!(matches!(
+            crate::outcome::load(&crate::outcome::outcome_path(tmp.path())),
+            crate::outcome::Loaded::Missing
+        ));
+    }
+
+    #[test]
+    fn runtime_trial_add_resend_of_an_inactive_trial_runtime_starts_the_gate_and_fetches_nothing() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body).with_health();
+        let tmp = marker_base("runtime", "trial", repo.runtime_id());
+        let before = fs::read(tmp.path().join("pending-update.json")).unwrap();
+        let host = TrialHost::new(tmp.path());
+
+        let (result, paths) = add_with_host(&repo, tmp.path(), &host);
+
+        assert_eq!(result.unwrap(), UpdateOutcome::AlreadyCurrent);
+        assert_eq!(
+            fs::read(tmp.path().join("pending-update.json")).unwrap(),
+            before,
+            "marker rewritten"
+        );
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+        assert!(!tmp.path().join("runtimes").join(repo.runtime_id()).exists());
+        // The switch never happened, so the gate closes the trial as interrupted.
+        assert_eq!(*host.calls.borrow(), vec!["start marker=true active=None"]);
+    }
+
+    #[test]
+    fn runtime_trial_add_resend_redoes_only_a_refresh_that_was_cut_short() {
+        let repo = TestRepo::new().with_health();
+        let tmp = harness_base();
+        let host = TrialHost::new(tmp.path());
+        let (first, _) = add_with_host(&repo, tmp.path(), &host);
+        let first = first.unwrap();
+        let before = fs::read(tmp.path().join("pending-update.json")).unwrap();
+
+        let (during, _) = add_with_host(&repo, tmp.path(), &host);
+        assert_eq!(during.unwrap(), UpdateOutcome::AlreadyCurrent);
+
+        drop(first);
+        let (after, _) = add_with_host(&repo, tmp.path(), &host);
+        let after = after.unwrap();
+        assert!(
+            matches!(after, UpdateOutcome::ActivatedOnTrial(_)),
+            "{after:?}"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("pending-update.json")).unwrap(),
+            before
+        );
+        assert!(host.calls.borrow().iter().all(|c| !c.starts_with("start")));
+    }
+
+    #[test]
+    fn runtime_trial_add_with_an_unknown_health_key_is_refused_before_activation() {
+        let mut repo = TestRepo::new().with_health();
+        repo.health = Some(serde_json::json!({
+            "units": ["app.service"], "future_condition": true
+        }));
+        let tmp = harness_base();
+        let host = TrialHost::new(tmp.path());
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        let message = staging_failure(result);
+        assert!(message.contains("future_condition"), "{message}");
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+        assert!(!tmp.path().join("pending-update.json").exists());
+        assert!(!tmp.path().join("runtimes").join(repo.runtime_id()).exists());
+    }
+
+    #[test]
+    fn runtime_trial_add_another_runtime_is_refused_naming_the_trial_runtime() {
+        for repo in [TestRepo::new(), TestRepo::new().with_health()] {
+            let tmp = marker_base("runtime", "trial", "trial-runtime");
+            let before = fs::read(tmp.path().join("pending-update.json")).unwrap();
+            let host = TrialHost::new(tmp.path());
+
+            let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+            assert_eq!(
+                staging_failure(result),
+                crate::runtime_trial::refusal(tmp.path()).unwrap()
+            );
+            assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+            assert_eq!(
+                fs::read(tmp.path().join("pending-update.json")).unwrap(),
+                before
+            );
+            assert!(!tmp.path().join(".update-staging").exists(), "staging left");
+        }
+    }
+
+    #[test]
+    fn runtime_trial_add_another_runtime_needing_an_os_change_is_refused_before_any_fetch() {
+        let body = b"not a real bundle";
+        let repo = os_bundle_repo(body);
+        let tmp = marker_base("runtime", "trial", "trial-runtime");
+        let host = TrialHost::new(tmp.path());
+
+        let (result, paths) = add_with_host(&repo, tmp.path(), &host);
+
+        assert!(staging_failure(result).contains("trial-runtime"));
+        assert!(!bundle_was_requested(&paths), "fetched: {paths:?}");
+    }
+
+    #[test]
+    fn runtime_trial_add_with_health_is_refused_during_an_os_trial_in_each_phase() {
+        for (phase, expected) in [("trial", "health trial"), ("rejected", "was rejected")] {
+            let repo = TestRepo::new().with_health();
+            let tmp = marker_base("os", phase, "os-pending-runtime");
+            let before = fs::read(tmp.path().join("pending-update.json")).unwrap();
+            let host = TrialHost::new(tmp.path());
+
+            let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+            let msg = staging_failure(result);
+            assert!(msg.contains(expected), "{phase}: {msg}");
+            assert!(RuntimeManifest::load_active(tmp.path()).is_none());
+            assert_eq!(
+                fs::read(tmp.path().join("pending-update.json")).unwrap(),
+                before
+            );
+            assert!(host.calls.borrow().iter().all(|c| !c.starts_with("start")));
+        }
+    }
+
+    #[test]
+    fn runtime_trial_add_without_health_proceeds_during_an_os_trial() {
+        for phase in ["trial", "rejected"] {
+            let repo = TestRepo::new();
+            let tmp = marker_base("os", phase, "os-pending-runtime");
+            let host = TrialHost::new(tmp.path());
+
+            let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+            assert_eq!(result.unwrap(), UpdateOutcome::Activated, "{phase}");
+            let active = RuntimeManifest::load_active(tmp.path()).unwrap();
+            assert_eq!(active.id, repo.runtime_id());
+        }
+    }
+
+    #[test]
+    fn runtime_trial_add_a_failed_activation_removes_the_marker_it_wrote() {
+        let repo = TestRepo::new().with_health();
+        let tmp = harness_base();
+        // A non-empty directory where the active link goes makes the switch fail.
+        fs::create_dir_all(tmp.path().join("active").join("in-the-way")).unwrap();
+        let host = TrialHost::new(tmp.path());
+
+        let (result, _) = add_with_host(&repo, tmp.path(), &host);
+
+        assert!(
+            matches!(result, Err(UpdateError::StagingFailed(_))),
+            "{result:?}"
+        );
+        assert!(!tmp.path().join("pending-update.json").exists());
+        assert!(host.calls.borrow().iter().all(|c| !c.starts_with("start")));
     }
 }

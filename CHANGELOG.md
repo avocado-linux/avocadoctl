@@ -10,8 +10,151 @@ Started at 0.12.0. For 0.11.1 and earlier, see the annotated tags and `git log`.
 
 ## [Unreleased]
 
+### Added
+
+- **Runtime health trial, rejected runtimes and runtime outcomes.** A runtime
+  manifest may carry `health`, with the same conditions as an OS bundle. An
+  extension-only update (or `runtime activate`) that declares it no longer ends
+  at the symlink flip: the pending-update marker is written first with
+  `kind` runtime and phase `trial`, the active runtime is switched, and
+  `avocado-update-health.service` judges the new runtime with no reboot. A pass
+  records `verified`; a failure re-activates the previous runtime and refreshes
+  the extensions, and records `rolled_back` with the failing condition. An
+  extension refresh that fails after the switch fails the trial the same way,
+  with the reason `extension refresh failed: <error>`. A
+  previous runtime that is gone records `failed_no_rollback` and keeps the
+  trial runtime, and a failed re-activation records `rollback_failed`. A
+  runtime without `health` activates as before, and so does one activated when
+  the gate unit is not enabled (the outcome notes the gate was unavailable).
+  While a runtime trial is open, another runtime and any OS update are
+  refused, a runtime that declares `health` is refused during an OS trial, and
+  garbage collection keeps the trial and previous runtimes. A runtime the
+  device rolled back, or whose rollback failed, is recorded in
+  `rejected-runtimes.json` under `runtimes_dir` (newest 32 kept; an unreadable
+  file counts as empty and never blocks an update). An update, `runtime
+  activate` or `runtime add --manifest` for a rejected runtime is refused with
+  the new `RuntimeRejected` varlink error on the `Runtimes` interface, which
+  names the runtime and the reason; activating the already-active runtime stays
+  a no-op. `avocadoctl runtime reject <id> [--reason]` records a rejection by
+  hand, for a fault found after the gate passed, and warns when the runtime is
+  active without switching it; `avocadoctl runtime unreject <id>` clears one,
+  even after the runtime was garbage collected. `avocadoctl runtime list`
+  marks rejected runtimes with `rejected`. The outcome record gains optional
+  `kind` (`os` or `runtime`), `runtime_id` and `previous_runtime_id`, and the
+  new `rejected` outcome; a record that carries them has `format_version` 2,
+  and an OS record is written as before. `avocadoctl update status` shows a
+  trial in progress and the rejected runtimes beside the last outcome.
+  A `_deployment_id` string in the signed top-level `targets.json` is kept with
+  the update and returned as `deployment_id` in both the trial and the outcome.
+- **Update downloads give up on a stalled link.** A name lookup, connect, request
+  or download that makes no progress for 60 s now fails instead of hanging and
+  holding the update lock. It limits the gap between reads, not the total time,
+  and a partial image download resumes on the next attempt. An OS bundle
+  streamed to partitions cannot resume, so its download may stall for 5 minutes
+  before it fails.
+- **Reboot policy for OS updates.** The new `reboot` setting under
+  `[avocado.update]` takes `auto` or `manual` and defaults to `auto`, which
+  keeps today's behavior (`reboot = "auto"`). With `reboot = "manual"`,
+  `avocadoctl` applies the OS update and leaves the reboot to the operator: the
+  device keeps running, and `avocadoctl status` prints
+  `Reboot pending: <name> <version> (<short id>)`. The setting is read from the
+  configuration file when an OS update or an activation runs, not when the
+  daemon starts, so a confext that adds the file, changes the value or removes
+  the key takes effect with no daemon restart; a missing file or key means
+  `auto`. It is read before the download and again right before the reboot
+  decision, and `manual` in either read defers. A value other than `auto` or
+  `manual` does not stop the configuration from loading: the update proceeds and
+  is decided as `manual`, with an error that names `reboot` and the allowed
+  values in the daemon journal, while the health check, the daemon and the boot
+  pass still run. A file that cannot be read or parsed stops a command or the
+  daemon at startup; one that breaks while the daemon runs is decided as
+  `manual`.
+  `avocadoctl runtime add --url` and `avocadoctl runtime activate` take
+  `--reboot` and `--no-reboot` (mutually exclusive) to override the setting for
+  one command; `runtime add --manifest` rejects both flags as a usage error.
+  With neither flag, when stdin and stdout are both terminals and the output is
+  not `--output json`, the command asks `Reboot now? [y/N]` (an empty answer
+  means no). The prompt appears under `auto` and under `manual`; `auto` reboots
+  by itself only when there is no terminal. Without a terminal the setting
+  decides and stdin is never read; the daemon never prompts. A declined reboot
+  (`--no-reboot`, no at the prompt, or a deferral by `manual`) is remembered for
+  that update: applying the same runtime again with no flag, as an agent does
+  when the update is offered again, does not reboot under `auto`, also while
+  the confext that says `manual` is unmerged. `--reboot` ends it, and a yes at
+  a later prompt reboots. A prompt that gets no answer, because the terminal is
+  gone or its input ended, records nothing. An unusable `reboot` value is not
+  remembered. Nothing is held back while a prompt is open: the same update
+  offered again in that time follows the setting and can reboot the device. A
+  no that cannot be recorded, because another request holds the update lock for
+  several seconds or the pending-update marker cannot be written, is an error
+  and a non-zero exit. The flags and the prompt reach the daemon through the new optional
+  `reboot` input of `AddFromUrl` and `Activate`: `--reboot` sends `true`,
+  `--no-reboot` sends `false`, and a command that will ask sends `false` with
+  the new optional `promptFollows`. On no it applies the pending runtime again
+  with `false`. On yes it runs `reboot` in the `avocadoctl` process itself, so
+  that process needs the privilege to reboot, and a reboot that fails is an
+  error and a non-zero exit. An old daemon ignores the inputs and an old client
+  omits them. When the reply carries `rebootRequired`, which reflects
+  what that call did, the command prints
+  `OS update applied. A reboot is pending; reboot to activate the new OS.`,
+  and with `--output json` the result gains `"rebootRequired": true` only when
+  it is true. With `--output json`, stdout holds exactly one JSON document, for
+  example `{"status":"ok","rebootRequired":true}`; unprefixed streamed messages
+  go to stderr. The line is printed whenever the reply carries `rebootRequired`
+  and the command did not ask, so with `--reboot`, or under `auto`, it appears
+  although the daemon has already requested the reboot. While a reboot is
+  pending, adding a runtime from a TUF URL or a manifest or activating any
+  other runtime is refused with `RebootPending`, the active runtime included;
+  with nothing pending, activating the active runtime is still a no-op.
+  Re-applying the pending runtime, from a URL or with `activate`, writes no OS
+  image and then follows the reboot setting and any earlier declined reboot:
+  when those defer, or with `--no-reboot`, it reports that a reboot is
+  required; otherwise, or with `--reboot`, it reboots now. That holds when the
+  pending runtime is also the active one. Adding the pending runtime again from
+  a manifest only reports in text that a reboot is required, never reboots, and
+  prints `{"status":"ok"}` with `--output json`, because the `AddFromManifest`
+  reply has no `rebootRequired`. `runtime remove` of the pending runtime or of
+  the one it replaces, which a rollback restores, is refused with
+  `RebootPending` as well. The check runs under the update lock. The runtime
+  list marks the pending entry, and `avocadoctl status` prints the pending line
+  even when no runtime is active. An update that was activated but never named
+  its runtime is shown as `Reboot pending: an OS update` once no apply is
+  running, and refuses other runtimes the same way. If that marker was written
+  by the running boot and carries rollback actions, the apply that wrote it
+  will never finish: the next extension merge, add or activation rolls it back
+  and goes on. Nothing reboots, since the device still runs the previous slot.
+  A rollback that fails keeps the marker as `rejected`, which the next boot
+  rolls back; until then a merge, add or activation tries again, an add or
+  activation is answered with the error, `avocadoctl refresh` prints it, and
+  `status` and `runtime list` show it (`rollbackFailed` on each entry of the
+  JSON list). `runtime list` also shows a pending update that names no runtime
+  (`rebootPending` on each entry of the JSON list). An extension merge (`avocadoctl refresh` or an add from
+  a manifest) before the reboot leaves a deferred update alone and logs one
+  line, to the journal and the varlink stream, that names the update id and the
+  boot that applied it. The pending-update marker gains an optional
+  `applied_boot_id`, written when it becomes `activated`, and the merge-time
+  boot pass skips an `activated` marker whose `applied_boot_id` is the running
+  boot. A marker without the field is decided as before, and an older
+  `avocadoctl` ignores the field. It also gains an optional `reboot_deferred`
+  for the remembered deferral. A configuration file that holds only
+  `[avocado.update]` now loads, with every other setting at its default. This
+  holds from this release: an older `avocadoctl` refuses a file that has no
+  `[avocado.ext]` table and exits at startup, so a confext for an image whose
+  OS carries an older `avocadoctl` must also carry `[avocado.ext]`. In the
+  varlink Runtimes interface, `AddFromUrl` and `Activate` replies gain
+  `rebootRequired`, `List` gains `rebootPending`, `Runtime` gains
+  `pendingReboot`, and the new typed error `RebootPending (runtime: string)`
+  carries the pending runtime, empty when the update never named one. Every new
+  field is optional, so older clients keep working. A client that waits for the
+  device to reboot after an update must read `rebootRequired`, because under
+  `reboot = "manual"` the device stays up.
+
 ### Fixed
 
+- **A refresh during a running apply no longer deletes its marker.** An
+  extension merge took the `writing` marker of an apply that was still running
+  for an interrupted one and removed it, which failed the apply. The merge now
+  leaves the marker alone while the apply holds the update lock.
 - **OS updates with `stream_os_to_partition` no longer fail.** The bundle is not
   downloaded in this mode, but the update still required it in `images/` and
   failed with `1 image(s) missing after staging` before it wrote a partition.

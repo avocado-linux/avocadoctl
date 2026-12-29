@@ -36,6 +36,15 @@ pub struct SetEnabledResult {
     pub missing: usize,
 }
 
+/// Result of adding or activating a runtime. `reboot_required` is true when
+/// an OS apply is staged and a reboot is needed to boot it, whether or not the
+/// daemon requested that reboot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyResult {
+    pub log: Vec<String>,
+    pub reboot_required: bool,
+}
+
 /// Runtime summary for status display
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSummary {

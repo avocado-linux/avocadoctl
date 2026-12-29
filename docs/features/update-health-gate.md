@@ -136,7 +136,61 @@ reported as a warning and is not treated as a trial.
 
 `avocadoctl` garbage collection keeps the runtime named by a pending marker and
 the runtime recorded as `previous_runtime_id`, which a rollback returns to,
-whatever the retention setting says.
+whatever the retention setting says. `runtime remove` refuses both runtimes
+while a trial is open.
+
+## Runtime trials
+
+A runtime manifest can carry the same `health` section. When such a runtime
+needs no OS change, it is put on trial without a reboot:
+
+1. The marker is written with `kind` `runtime` and phase `trial`, and the active
+   runtime is switched.
+2. The extensions are refreshed, which stops, restarts and starts the services
+   that differ between the two runtimes.
+3. When the refresh returns, whether it succeeded or failed,
+   `avocado-update-health.service` is started. It is not started earlier,
+   because until then the services of the replaced runtime are still running and
+   the gate would judge those. A refresh that failed can leave them running
+   too, so its error is first stored in the marker (`reject_reason`) and the
+   gate fails the trial on it without checking any condition. The recorded
+   `reason` is `extension refresh failed: <error>`. If the error cannot be
+   stored, the gate is not started and the trial stays open.
+4. On a pass the gate records `verified`. On a failure it makes the previous
+   runtime active again, refreshes the extensions and their services the same
+   way, and records `rolled_back`. No slot action runs and nothing reboots.
+
+If `avocadoctl` stops between the switch and the gate start, the trial stays
+open. The gate decides it after the next boot. Adding or activating the same
+runtime again before that refreshes the extensions and then starts the gate.
+If the active runtime was never switched, the retry only starts the gate, which
+records `interrupted`; add or activate the runtime again after that.
+The same request while the refresh or the gate is still running changes
+nothing.
+
+While a runtime trial is open, another runtime and any OS update are refused. A
+runtime that declares `health` is also refused during an OS trial. An OS update
+that waits on its reboot refuses other runtimes, but applying its own runtime
+again is allowed, `health` or not. When the gate
+unit is not enabled, the runtime is activated without a trial and `verified` is
+recorded with the note `gate unavailable`.
+
+### Rejected runtimes
+
+A runtime whose update ended in `rolled_back`, `rollback_failed` or
+`failed_no_rollback` is stored in `rejected-runtimes.json` under the base
+directory, except when only a commit action failed. Adding or activating it
+again is refused with the `RuntimeRejected` varlink error, unless it is the
+active runtime.
+
+```bash
+avocadoctl runtime reject <id> --reason "camera check failed"
+avocadoctl runtime unreject <id>
+```
+
+`runtime reject` stores a runtime by hand and records the outcome `rejected`. It
+does not switch the active runtime. `runtime unreject` removes the entry. Both
+edit files under the base directory and work without the daemon.
 
 ## Marker phases
 
@@ -144,10 +198,20 @@ The pending-update marker carries a `phase` field.
 
 | Phase | Set when | Meaning at the next boot |
 |-------|----------|--------------------------|
-| `writing` | Before any artifact is written | The write was interrupted, whatever the booted OS: nothing was activated, so a build ID that matches the update does not make it a commit. The pass records `interrupted` and clears the marker without a rollback. |
-| `activated` | Just before the first write that activates the boot slot (and the phase of any marker that predates phases). While a marker is `activated` the next OS update is refused until the reboot. | The slot may be live. A mismatch rolls back. A match commits, or enters the trial when the marker carries `health` and the gate unit is enabled. |
-| `trial` | By the boot pass, when the new OS matches and the gate applies | `update health-check` decides. The boot pass leaves a `trial` marker alone. |
-| `rejected` | A streamed bundle was refused after an activating write and the rollback could not be completed, or the marker could not be removed, in the same process | The next boot rolls back whatever the identity check says, and records the marker's `reject_reason`. |
+| `writing` | Before any artifact is written | The write was interrupted, whatever the booted OS: nothing was activated, so a build ID that matches the update does not make it a commit. The pass records `interrupted` and clears the marker without a rollback. While the apply that wrote it still runs, an extension merge leaves it alone. |
+| `activated` | Just before the first write that activates the boot slot (and the phase of any marker that predates phases). While a marker is `activated` any other add or activate, and the removal of the pending runtime or of the one it replaces, is refused with `RebootPending` until the reboot; re-applying the pending runtime writes nothing. The marker also records `applied_boot_id`, the boot that wrote it, so an extension merge in that same boot leaves the update alone. The exception is an abandoned apply (below), which is rolled back in that boot. | The slot may be live. A mismatch rolls back. A match commits, or enters the trial when the marker carries `health` and the gate unit is enabled. |
+| `trial` | By the boot pass, when the new OS matches and the gate applies, or by the activation of a runtime that declares `health` (`kind` is then `runtime`) | `update health-check` decides. The boot pass leaves a `trial` marker alone. |
+| `rejected` | A streamed bundle was refused after an activating write and the rollback could not be completed, or the marker could not be removed, in the same process; or the rollback of an abandoned apply failed | The next boot rolls back whatever the identity check says, and records the marker's `reject_reason`. |
+
+An apply that fails or dies after activating its slot, before it names its
+runtime, is abandoned. In the boot that wrote its marker, and when the marker has
+rollback actions, the next extension merge, add or activation runs them once no
+apply holds the update lock. Nothing reboots, since the device still runs the
+previous slot, and the outcome is `rolled_back` with the reason `update activated
+its slot but did not complete`. When the rollback fails the marker becomes
+`rejected` and the outcome `rollback_failed`. The next merge, add or activation
+tries again, and the next boot rolls back. Until then `status` and `runtime list`
+show the failure.
 
 A phase written by a newer `avocadoctl` that this build does not know is acted
 on as `activated`, the behavior every marker had before phases existed.
@@ -187,10 +251,10 @@ record that the slot was refused, so removing it while the rejected slot runs
 and the rollback had failed or had no actions leaves the device booting that
 slot with nothing to roll it back. Restore write access to the base directory
 (`/var/lib/avocado` by default) first, then reboot: the boot pass can then run
-the rollback actions and remove the marker itself. `update status` does not
-read the marker, so while a rejected slot runs it can still show the outcome of
-an earlier update; check for `pending-update.json` under the base directory
-instead.
+the rollback actions and remove the marker itself. `update status` reads the
+marker only to show an open trial, so while a rejected slot runs it can still
+show the outcome of an earlier update; check for `pending-update.json` under
+the base directory instead.
 
 ## Outcome record and `update status`
 
@@ -205,7 +269,7 @@ avocadoctl update status           # text
 avocadoctl --output json update status    # one JSON object
 ```
 
-Text output lists `Outcome`, then `Reason`, `Note`, `Build ID`,
+Text output lists `Outcome`, then `Reason`, `Note`, `Build ID`, `Runtime ID`,
 `Previous slot` and `New slot` when present, then `Recorded at (unix)`. With no
 record the command prints `no update outcome recorded` (JSON: `{"outcome":
 null}`); an unreadable file is an error that names the file.
@@ -214,14 +278,32 @@ null}`); an unreadable file is an error that names the file.
 |---------|---------|
 | `verified` | The update committed. `note` is `gate unavailable`, `trial unavailable` or `no conditions` when no health trial ran. |
 | `commit_failed` | Written by earlier releases when a commit action failed after the conditions held. A failed commit now rolls back and records `rolled_back` with the note `commit failed`. |
-| `rolled_back` | The update was undone and the boot target moved; the device rebooted (a streamed refusal rolls back in the running OS and does not reboot). `reason` is the failing condition, `commit failed: <error>` (with the note `commit failed`), `booted OS does not match the pending update`, `stream digest mismatch`, or `stream refused after an activating write: <error>`. |
-| `rollback_failed` | The rollback actions failed. `reason` is `<why the rollback started>; rollback failed: <error>`. |
-| `interrupted` | The update was interrupted while writing, before the slot was activated. |
-| `failed_no_rollback` | The update failed but the marker had no rollback actions, so the boot target did not move. |
+| `rolled_back` | The update was undone and the boot target moved; the device rebooted (a streamed refusal rolls back in the running OS and does not reboot). `reason` is the failing condition, `commit failed: <error>` (with the note `commit failed`), `booted OS does not match the pending update`, `stream digest mismatch`, `stream refused after an activating write: <error>`, or `update activated its slot but did not complete` (an abandoned apply, which does not reboot). For a runtime trial, the previous runtime is active again and nothing rebooted; `reason` is the failing condition or `extension refresh failed: <error>`. |
+| `rollback_failed` | The rollback actions failed, or for a runtime trial the previous runtime could not be activated or its extensions could not be refreshed. `reason` is `<why the rollback started>; rollback failed: <error>`. |
+| `interrupted` | The update was interrupted while writing, before the slot was activated. For a runtime trial, the trial runtime was not the active one when the gate ran, so its health was not judged. |
+| `failed_no_rollback` | The update failed but the marker had no rollback actions, so the boot target did not move. For a runtime trial, the previous runtime is not on disk or there was none, so the trial runtime stays active. |
+| `rejected` | An operator ran `runtime reject`. `reason` is the `--reason` text, or `rejected by operator`. |
 
 The JSON object also carries `format_version`, `recorded_at_unix`, the
 `boot_id` of the boot that recorded it, and the `update_id` of the marker it
-was recorded for.
+was recorded for. A `gate unavailable` record of a runtime and a `rejected`
+record have no marker, so each gets a new `update_id` of its own. A record that
+names a runtime also carries `kind` (`os` or `runtime`), `runtime_id` and
+`previous_runtime_id`.
+
+When the signed `targets.json` of the update has a top-level `_deployment_id`
+string, the marker keeps it and the record carries it as `deployment_id`, so the
+server can match the outcome with the deployment that caused it. The key is
+absent for an update whose metadata has no such field and for an activation or
+rejection made on the device. A second deployment of a runtime that is already
+in its trial, or waiting on a reboot, does not replace it.
+
+While a trial is open, the text output adds `Trial: runtime <id> (update <id>,
+<kind>)` and the JSON object adds `trial` with `runtime_id`, `update_id`,
+`kind` and, when the marker has one, `deployment_id`, beside the outcome of the
+update before it. For an OS trial
+`runtime_id` is the runtime the boot pass promoted. Rejected runtimes are
+listed as `Rejected: <id> - <reason>` lines, or under `rejected` in the JSON.
 
 ## `verify_written`
 

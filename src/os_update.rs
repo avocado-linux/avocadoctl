@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::manifest::DEFAULT_AVOCADO_DIR;
+use crate::outcome::UpdateKind;
 
 const PENDING_UPDATE_FILENAME: &str = "pending-update.json";
 const OS_UPDATE_STAGING_DIR: &str = ".os-update-staging";
@@ -21,6 +22,12 @@ const OS_UPDATE_STAGING_DIR: &str = ".os-update-staging";
 pub enum OsUpdateError {
     #[error("OS update failed: {0}")]
     UpdateFailed(String),
+
+    #[error(
+        "OS update failed: an earlier OS update is activated and a reboot is pending; reboot \
+         before applying another OS update"
+    )]
+    RebootPending { runtime_id: Option<String> },
 
     #[error("Bundle extraction failed: {0}")]
     ExtractionFailed(String),
@@ -436,14 +443,56 @@ pub struct PendingUpdate {
     /// update of the same build and slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_id: Option<String>,
+    /// The deployment whose signed metadata started this update, copied into
+    /// every outcome recorded for it. Absent when the metadata named none, or
+    /// the update was started on the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
     /// Why the marker was moved to `Rejected`, recorded by the next boot's
-    /// rollback in place of the generic stream-digest reason.
+    /// rollback in place of the generic stream-digest reason. On a runtime
+    /// trial, why its extension refresh failed: the gate fails the trial on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_reason: Option<String>,
     /// The runtime the boot pass promoted when it entered the trial. A
     /// rollback restores the previous runtime only while this one is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoted_runtime_id: Option<String>,
+    /// The kernel boot ID of the boot that moved the marker to `Activated`. A
+    /// merge in that same boot leaves the marker alone: the reboot that
+    /// decides it has not happened yet. Absent on markers older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_boot_id: Option<String>,
+    /// The operator declined the reboot (`--no-reboot`, or no at the prompt).
+    /// A re-send of this update carries no reboot value, and this keeps it from
+    /// rebooting under `auto`; only an explicit `reboot: true` ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reboot_deferred: bool,
+    /// What the marker guards. A marker without the key is an OS marker, which
+    /// is every marker written before runtime trials existed; the key is
+    /// written only for a runtime one.
+    #[serde(default = "default_update_kind", skip_serializing_if = "kind_is_os")]
+    pub kind: UpdateKind,
+}
+
+fn default_update_kind() -> UpdateKind {
+    UpdateKind::Os
+}
+
+fn kind_is_os(kind: &UpdateKind) -> bool {
+    *kind == UpdateKind::Os
+}
+
+impl PendingUpdate {
+    /// A runtime trial: a runtime was promoted and awaits its verdict. Its
+    /// `runtime_id` is the trial runtime, `previous_runtime_id` the one to
+    /// restore, `os_build_id` the running OS build, `previous_slot` empty.
+    pub fn is_runtime_trial(&self) -> bool {
+        self.kind == UpdateKind::Runtime && self.phase.effective() == Phase::Trial
+    }
+
+    pub fn is_os_marker(&self) -> bool {
+        self.kind == UpdateKind::Os
+    }
 }
 
 // --- Public API ---
@@ -614,8 +663,12 @@ fn apply_os_update_in(
         health: update.health.clone(),
         previous_runtime_id: None,
         update_id: Some(uuid::Uuid::new_v4().to_string()),
+        deployment_id: None,
         reject_reason: None,
         promoted_runtime_id: None,
+        applied_boot_id: None,
+        reboot_deferred: false,
+        kind: UpdateKind::Os,
     };
     write_pending_update(&pending, base_dir)?;
 
@@ -784,9 +837,14 @@ pub fn clear_pending_update() -> Result<(), OsUpdateError> {
     clear_pending_update_at(&pending_update_path())
 }
 
-/// Set the runtime_id on an existing pending-update marker.
+/// Set the runtime_id on an existing pending-update marker, and the deployment
+/// that asked for it, if any.
 /// Called after apply_os_update writes the marker, to associate the pending runtime.
-pub fn set_pending_runtime_id(runtime_id: &str, base_dir: &Path) -> Result<(), OsUpdateError> {
+pub fn set_pending_runtime_id(
+    runtime_id: &str,
+    deployment_id: Option<&str>,
+    base_dir: &Path,
+) -> Result<(), OsUpdateError> {
     let path = base_dir.join(PENDING_UPDATE_FILENAME);
     let content = fs::read_to_string(&path).map_err(|e| {
         OsUpdateError::UpdateFailed(format!("Failed to read pending-update marker: {e}"))
@@ -801,6 +859,7 @@ pub fn set_pending_runtime_id(runtime_id: &str, base_dir: &Path) -> Result<(), O
         .and_then(|target| target.file_name().map(|n| n.to_string_lossy().into_owned()))
         .filter(|id| id != runtime_id);
     pending.runtime_id = Some(runtime_id.to_string());
+    pending.deployment_id = deployment_id.map(str::to_string);
     // Through the same atomic writer as everything else: this runs AFTER the
     // boot slot has been flipped, so an in-place truncating write that fails
     // half way would destroy the only marker the next boot can roll back from.
@@ -843,7 +902,7 @@ fn promote_marker_phase(base_dir: &Path, phase: Phase) -> Result<(), OsUpdateErr
 
 /// Move the marker to `phase`; a `reject_reason` given here is kept in the
 /// marker for the boot that rolls a rejected update back.
-fn rewrite_marker_phase(
+pub(crate) fn rewrite_marker_phase(
     base_dir: &Path,
     phase: Phase,
     reject_reason: Option<&str>,
@@ -866,6 +925,9 @@ fn rewrite_marker_phase(
         PendingLoad::Unreadable(reason) => return Err(OsUpdateError::UpdateFailed(reason)),
     };
     pending.phase = phase;
+    if phase == Phase::Activated {
+        pending.applied_boot_id = crate::outcome::current_boot_id();
+    }
     if let Some(reason) = reject_reason {
         pending.reject_reason = Some(reason.to_string());
     }
@@ -921,6 +983,48 @@ fn promote_before_boot_write(
     Ok(())
 }
 
+/// The pending reboot, when the marker's effective phase is `Activated` (a
+/// marker with no phase counts as such). `None` for any other phase and for a
+/// missing or unreadable marker. The inner value is the runtime the marker
+/// waits to promote: an apply cut short after activating records none, and the
+/// reboot is pending all the same.
+pub(crate) fn pending_reboot(base_dir: &Path) -> Option<Option<String>> {
+    match load_pending_update_from(&pending_update_path_in(base_dir)) {
+        PendingLoad::Present(p) if p.phase.effective() == Phase::Activated => Some(p.runtime_id),
+        _ => None,
+    }
+}
+
+/// The runtime named by [`pending_reboot`], when it names one.
+pub(crate) fn pending_reboot_runtime(base_dir: &Path) -> Option<String> {
+    pending_reboot(base_dir).flatten()
+}
+
+/// Record an explicit reboot choice in a pending update and answer the choice
+/// this call is decided by: the explicit one, else `Some(false)` when an
+/// earlier call declined the reboot. An error means the choice was not written;
+/// it still holds for this call.
+pub(crate) fn remember_reboot_choice(
+    base_dir: &Path,
+    choice: Option<bool>,
+) -> Result<Option<bool>, OsUpdateError> {
+    let path = pending_update_path_in(base_dir);
+    let PendingLoad::Present(mut pending) = load_pending_update_from(&path) else {
+        return Ok(choice);
+    };
+    if pending.phase.effective() != Phase::Activated {
+        return Ok(choice);
+    }
+    let Some(reboot) = choice else {
+        return Ok(pending.reboot_deferred.then_some(false));
+    };
+    if pending.reboot_deferred == reboot {
+        pending.reboot_deferred = !reboot;
+        write_pending_update_at(&pending, &path)?;
+    }
+    Ok(choice)
+}
+
 /// Refuse an OS update while an earlier one is still waiting on a boot: in the
 /// health trial the running OS has not yet earned its commit, and a second
 /// update would overwrite the slot a rollback needs. Over an `activated` marker
@@ -928,6 +1032,11 @@ fn promote_before_boot_write(
 /// apply would call inactive can be the running one, and a raw-offset target
 /// never passes the running-root refusal that saves the GPT boards.
 pub(crate) fn ensure_no_pending_update(base_dir: &Path) -> Result<(), OsUpdateError> {
+    // A runtime-kind trial marker is also in phase `trial`; name the runtime
+    // rather than claim the running OS is in its trial.
+    if let Some(reason) = crate::runtime_trial::refusal(base_dir) {
+        return Err(OsUpdateError::UpdateFailed(reason));
+    }
     match load_pending_update_from(&pending_update_path_in(base_dir)) {
         PendingLoad::Present(p) if p.phase == Phase::Trial => Err(OsUpdateError::UpdateFailed(
             "the running OS is in its health trial; wait for it to commit or roll back \
@@ -943,11 +1052,9 @@ pub(crate) fn ensure_no_pending_update(base_dir: &Path) -> Result<(), OsUpdateEr
         )),
         // A legacy marker with no phase reads as activated too.
         PendingLoad::Present(p) if p.phase.effective() == Phase::Activated => {
-            Err(OsUpdateError::UpdateFailed(
-                "an earlier OS update is activated and a reboot is pending; reboot before \
-                 applying another OS update"
-                    .to_string(),
-            ))
+            Err(OsUpdateError::RebootPending {
+                runtime_id: p.runtime_id,
+            })
         }
         PendingLoad::Unreadable(reason) => {
             eprintln!("    Warning: {reason}; not treating it as a pending update");
@@ -1290,7 +1397,10 @@ fn write_pending_update(pending: &PendingUpdate, base_dir: &Path) -> Result<(), 
 /// longer parses - the next boot would find nothing to verify against and
 /// nothing to roll back to. Write a sibling temp file, then rename it over the
 /// old one, which is atomic within the directory.
-fn write_pending_update_at(pending: &PendingUpdate, path: &Path) -> Result<(), OsUpdateError> {
+pub(crate) fn write_pending_update_at(
+    pending: &PendingUpdate,
+    path: &Path,
+) -> Result<(), OsUpdateError> {
     let json = serde_json::to_string_pretty(pending).map_err(|e| {
         OsUpdateError::UpdateFailed(format!("Failed to serialize pending update: {e}"))
     })?;
@@ -4196,8 +4306,12 @@ fn apply_os_update_streaming_in<R: Read>(
         health: update.health.clone(),
         previous_runtime_id: None,
         update_id: Some(uuid::Uuid::new_v4().to_string()),
+        deployment_id: None,
         reject_reason: None,
         promoted_runtime_id: None,
+        applied_boot_id: None,
+        reboot_deferred: false,
+        kind: UpdateKind::Os,
     };
     write_pending_update(&pending, base_dir)?;
 
@@ -4738,7 +4852,7 @@ mod tests {
         )
         .unwrap();
         write_pending_update(&pending, tmp.path()).unwrap();
-        set_pending_runtime_id("runtime-7", tmp.path()).unwrap();
+        set_pending_runtime_id("runtime-7", None, tmp.path()).unwrap();
 
         let marker = tmp.path().join(PENDING_UPDATE_FILENAME);
         let back = read_pending_update_from(&marker).expect("marker still parses");
@@ -4765,7 +4879,7 @@ mod tests {
         std::os::unix::fs::symlink("runtimes/rt-1", tmp.path().join("active")).unwrap();
         marker_without_runtime(tmp.path());
 
-        set_pending_runtime_id("rt-2", tmp.path()).unwrap();
+        set_pending_runtime_id("rt-2", None, tmp.path()).unwrap();
 
         let back = read_pending_update_from(&tmp.path().join(PENDING_UPDATE_FILENAME)).unwrap();
         assert_eq!(back.runtime_id.as_deref(), Some("rt-2"));
@@ -4773,11 +4887,25 @@ mod tests {
     }
 
     #[test]
+    fn deployment_id_of_an_os_update_reaches_the_outcome_after_the_trial_starts() {
+        let tmp = TempDir::new().unwrap();
+        marker_without_runtime(tmp.path());
+        set_pending_runtime_id("rt-2", Some("dep-1"), tmp.path()).unwrap();
+        enter_trial(tmp.path()).unwrap();
+
+        let marker = read_pending_update_from(&tmp.path().join(PENDING_UPDATE_FILENAME)).unwrap();
+        let record = crate::health_gate::gate_record(&marker, crate::outcome::Outcome::RolledBack);
+
+        assert_eq!(record.deployment_id.as_deref(), Some("dep-1"));
+        assert_eq!(record.runtime_id.as_deref(), Some("rt-2"));
+    }
+
+    #[test]
     fn previous_runtime_id_stays_unset_without_an_active_runtime() {
         let tmp = TempDir::new().unwrap();
         marker_without_runtime(tmp.path());
 
-        set_pending_runtime_id("rt-2", tmp.path()).unwrap();
+        set_pending_runtime_id("rt-2", None, tmp.path()).unwrap();
 
         let back = read_pending_update_from(&tmp.path().join(PENDING_UPDATE_FILENAME)).unwrap();
         assert_eq!(back.runtime_id.as_deref(), Some("rt-2"));
@@ -5314,8 +5442,12 @@ PRETTY_NAME="Avocado Linux 2024.1"
             health: None,
             previous_runtime_id: None,
             update_id: None,
+            deployment_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
+            applied_boot_id: None,
+            reboot_deferred: false,
+            kind: UpdateKind::Os,
         };
         assert!(commit_os_update(&pending, false).is_ok());
 
@@ -5352,8 +5484,12 @@ PRETTY_NAME="Avocado Linux 2024.1"
             health: None,
             previous_runtime_id: None,
             update_id: None,
+            deployment_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
+            applied_boot_id: None,
+            reboot_deferred: false,
+            kind: UpdateKind::Os,
         };
         let path = tmp.path().join("pending.json");
         write_pending_update_at(&pending, &path).unwrap();
@@ -5399,8 +5535,12 @@ PRETTY_NAME="Avocado Linux 2024.1"
             health: None,
             previous_runtime_id: None,
             update_id: None,
+            deployment_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
+            applied_boot_id: None,
+            reboot_deferred: false,
+            kind: UpdateKind::Os,
         };
 
         write_pending_update(&pending, tmp.path()).unwrap();
@@ -5442,8 +5582,12 @@ PRETTY_NAME="Avocado Linux 2024.1"
             health: None,
             previous_runtime_id: None,
             update_id: None,
+            deployment_id: None,
             reject_reason: None,
             promoted_runtime_id: None,
+            applied_boot_id: None,
+            reboot_deferred: false,
+            kind: UpdateKind::Os,
         }
     }
 
@@ -9933,6 +10077,30 @@ PRETTY_NAME="Avocado Linux 2024.1"
         assert_eq!(marker_phase(&marker), Phase::Writing);
     }
 
+    #[test]
+    fn deferred_apply_records_the_running_boot_in_the_activated_marker() {
+        let base = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let sys = booted_slot_a();
+        let aos_path = base.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+        let work = TempDir::new().unwrap();
+        apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            work.path(),
+            false,
+            None,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        let marker = read_pending_update_from(&work.path().join(PENDING_UPDATE_FILENAME)).unwrap();
+        assert_eq!(marker.phase, Phase::Activated);
+        let boot = crate::outcome::current_boot_id();
+        assert!(boot.is_some(), "no readable boot id on this machine");
+        assert_eq!(marker.applied_boot_id, boot);
+    }
+
     fn write_pending_update_phase(base: &Path, phase: Phase) {
         let path = base.join(PENDING_UPDATE_FILENAME);
         let mut pending = read_pending_update_from(&path).unwrap();
@@ -10162,6 +10330,10 @@ PRETTY_NAME="Avocado Linux 2024.1"
             ));
             assert!(staged.contains("reboot is pending"), "{staged}");
             assert!(!base.join(OS_UPDATE_STAGING_DIR).exists());
+            assert!(matches!(
+                ensure_no_pending_update(&base),
+                Err(OsUpdateError::RebootPending { .. })
+            ));
 
             let streamed = guard_err(apply_os_update_streaming_in(
                 &sys.host(),
@@ -10226,6 +10398,221 @@ PRETTY_NAME="Avocado Linux 2024.1"
         let base = TempDir::new().unwrap();
         fs::write(base.path().join(PENDING_UPDATE_FILENAME), b"{ not json").unwrap();
         assert!(ensure_no_pending_update(base.path()).is_ok());
+    }
+
+    fn plant_runtime_trial_marker(base: &Path, runtime_id: &str) {
+        plant_marker_json(
+            base,
+            &pending_marker(
+                r#","phase":"trial","kind":"runtime""#,
+                &format!(r#","runtime_id":"{runtime_id}""#),
+            ),
+        );
+    }
+
+    #[test]
+    fn runtime_trial_os_both_apply_paths_are_refused_and_name_the_trial_runtime() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+
+        let base = tmp.path().join("base");
+        plant_runtime_trial_marker(&base, "rt-trial");
+        let marker = base.join(PENDING_UPDATE_FILENAME);
+        let before = fs::read(&marker).unwrap();
+        let want = "runtime rt-trial is in its health trial";
+
+        let staged = guard_err(apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            &base,
+            false,
+            None,
+            &ApplyOptions::default(),
+        ));
+        assert!(staged.contains(want), "{staged}");
+        assert!(!staged.contains("running OS"), "{staged}");
+        assert!(!base.join(OS_UPDATE_STAGING_DIR).exists());
+
+        let streamed = guard_err(apply_os_update_streaming_in(
+            &sys.host(),
+            PanicReader,
+            &base,
+            false,
+            None,
+            &expectation_of(&aos),
+            &ApplyOptions::default(),
+        ));
+        assert!(streamed.contains(want), "{streamed}");
+        assert!(!streamed.contains("running OS"), "{streamed}");
+
+        assert_eq!(fs::read(&marker).unwrap(), before);
+    }
+
+    #[test]
+    fn runtime_trial_os_an_os_apply_proceeds_once_the_marker_is_removed() {
+        let sys = booted_slot_a();
+        let tmp = TempDir::new().unwrap();
+        let aos = guard_bundle(serde_json::json!([]), None);
+        let aos_path = tmp.path().join("update.aos");
+        fs::write(&aos_path, &aos).unwrap();
+
+        let base = tmp.path().join("base");
+        plant_runtime_trial_marker(&base, "rt-trial");
+        assert!(ensure_no_pending_update(&base).is_err());
+        clear_pending_update_at(&base.join(PENDING_UPDATE_FILENAME)).unwrap();
+
+        assert!(apply_os_update_in(
+            &sys.host(),
+            &aos_path,
+            &base,
+            false,
+            None,
+            &ApplyOptions::default()
+        )
+        .unwrap());
+    }
+
+    fn plant_marker_json(base: &Path, json: &str) {
+        fs::create_dir_all(base).unwrap();
+        fs::write(base.join(PENDING_UPDATE_FILENAME), json).unwrap();
+    }
+
+    fn pending_marker(phase_field: &str, runtime_field: &str) -> String {
+        format!(
+            r#"{{"os_build_id":"earlier","verify":null,"rollback":null,"previous_slot":"a"{phase_field}{runtime_field}}}"#
+        )
+    }
+
+    #[test]
+    fn marker_kind_a_file_without_kind_reads_os() {
+        let m: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        assert_eq!(m.kind, UpdateKind::Os);
+        assert!(m.is_os_marker());
+        assert!(!m.is_runtime_trial());
+    }
+
+    #[test]
+    fn marker_kind_os_marker_writes_no_kind_key() {
+        let m: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(!json.contains("\"kind\""), "{json}");
+    }
+
+    #[test]
+    fn marker_kind_runtime_marker_round_trips_with_its_previous_runtime_id() {
+        let mut m: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        m.kind = UpdateKind::Runtime;
+        m.phase = Phase::Trial;
+        m.runtime_id = Some("rt-new".to_string());
+        m.previous_runtime_id = Some("rt-old".to_string());
+        m.previous_slot = String::new();
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("\"kind\":\"runtime\""), "{json}");
+        let back: PendingUpdate = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.kind, UpdateKind::Runtime);
+        assert_eq!(back.previous_runtime_id.as_deref(), Some("rt-old"));
+        assert_eq!(back.runtime_id.as_deref(), Some("rt-new"));
+        assert!(back.is_runtime_trial());
+        assert!(!back.is_os_marker());
+    }
+
+    #[test]
+    fn marker_kind_runtime_marker_outside_trial_is_not_a_runtime_trial() {
+        let mut m: PendingUpdate = serde_json::from_str(MARKER_BASE).unwrap();
+        m.kind = UpdateKind::Runtime;
+        m.phase = Phase::Rejected;
+        assert!(!m.is_runtime_trial());
+        m.phase = Phase::Unknown;
+        assert!(!m.is_runtime_trial());
+    }
+
+    #[test]
+    fn pending_activated_marker_with_a_runtime_gives_that_id_and_the_typed_error() {
+        let base = TempDir::new().unwrap();
+        plant_marker_json(
+            base.path(),
+            &pending_marker(r#","phase":"activated""#, r#","runtime_id":"rt-9""#),
+        );
+        assert_eq!(
+            pending_reboot_runtime(base.path()),
+            Some("rt-9".to_string())
+        );
+        match ensure_no_pending_update(base.path()) {
+            Err(OsUpdateError::RebootPending { runtime_id }) => {
+                assert_eq!(runtime_id.as_deref(), Some("rt-9"))
+            }
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_phaseless_marker_is_treated_as_activated() {
+        let base = TempDir::new().unwrap();
+        plant_marker_json(base.path(), &pending_marker("", r#","runtime_id":"rt-1""#));
+        assert_eq!(
+            pending_reboot_runtime(base.path()),
+            Some("rt-1".to_string())
+        );
+        assert!(matches!(
+            ensure_no_pending_update(base.path()),
+            Err(OsUpdateError::RebootPending { runtime_id: Some(id) }) if id == "rt-1"
+        ));
+    }
+
+    #[test]
+    fn pending_activated_marker_without_a_runtime_is_refused_with_none() {
+        let base = TempDir::new().unwrap();
+        plant_marker_json(base.path(), &pending_marker(r#","phase":"activated""#, ""));
+        assert_eq!(pending_reboot_runtime(base.path()), None);
+        assert!(matches!(
+            ensure_no_pending_update(base.path()),
+            Err(OsUpdateError::RebootPending { runtime_id: None })
+        ));
+    }
+
+    #[test]
+    fn pending_trial_and_rejected_give_none_and_keep_their_messages() {
+        for (phase, text) in [
+            (
+                "trial",
+                "OS update failed: the running OS is in its health trial; wait for it to commit or roll back before applying another OS update",
+            ),
+            (
+                "rejected",
+                "OS update failed: the previous update was rejected and must be rolled back by a reboot before applying another OS update",
+            ),
+        ] {
+            let base = TempDir::new().unwrap();
+            plant_marker_json(
+                base.path(),
+                &pending_marker(
+                    &format!(r#","phase":"{phase}""#),
+                    r#","runtime_id":"rt-3""#,
+                ),
+            );
+            assert_eq!(pending_reboot_runtime(base.path()), None, "{phase}");
+            match ensure_no_pending_update(base.path()) {
+                Err(e @ OsUpdateError::UpdateFailed(_)) => assert_eq!(e.to_string(), text),
+                other => panic!("expected UpdateFailed for {phase}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pending_absent_marker_gives_none() {
+        let base = TempDir::new().unwrap();
+        assert_eq!(pending_reboot_runtime(base.path()), None);
+        assert!(ensure_no_pending_update(base.path()).is_ok());
+    }
+
+    #[test]
+    fn pending_unreadable_marker_gives_none() {
+        let base = TempDir::new().unwrap();
+        plant_marker_json(base.path(), "{ not json");
+        assert_eq!(pending_reboot_runtime(base.path()), None);
     }
 
     // --- Read-back of every written slot ---

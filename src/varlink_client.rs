@@ -195,15 +195,37 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
 /// Print a single log message from a streaming varlink reply.
 /// Re-colorizes `[INFO]` and `[SUCCESS]` prefixes for the caller's terminal.
 pub fn print_single_log(message: &str, output: &OutputManager) {
-    if message.is_empty() {
-        return;
+    match route_log(message, output.is_json()) {
+        LogRoute::Drop => {}
+        LogRoute::Info(rest) => output.log_info(rest),
+        LogRoute::Success(rest) => output.log_success(rest),
+        LogRoute::Stdout(text) => println!("{text}"),
+        LogRoute::Stderr(text) => eprintln!("{text}"),
     }
-    if let Some(rest) = message.strip_prefix("[INFO] ") {
-        output.log_info(rest);
+}
+
+#[derive(Debug, PartialEq)]
+enum LogRoute<'a> {
+    Drop,
+    Info(&'a str),
+    Success(&'a str),
+    Stdout(&'a str),
+    Stderr(&'a str),
+}
+
+/// Stdout carries exactly one JSON document in JSON mode, so an unprefixed
+/// streamed message (the daemon's reboot notice) goes to stderr there.
+fn route_log(message: &str, json: bool) -> LogRoute<'_> {
+    if message.is_empty() {
+        LogRoute::Drop
+    } else if let Some(rest) = message.strip_prefix("[INFO] ") {
+        LogRoute::Info(rest)
     } else if let Some(rest) = message.strip_prefix("[SUCCESS] ") {
-        output.log_success(rest);
+        LogRoute::Success(rest)
+    } else if json {
+        LogRoute::Stderr(message)
     } else {
-        println!("{message}");
+        LogRoute::Stdout(message)
     }
 }
 
@@ -342,36 +364,195 @@ pub fn print_extension_status(extensions: &[vl_ext::ExtensionStatus], output: &O
 
 // ── Runtime output helpers ────────────────────────────────────────────────────
 
-pub fn print_runtimes(runtimes: &[vl_rt::Runtime], output: &OutputManager) {
+/// The ids in the rejected-runtime store under `base_dir`. A missing or
+/// unreadable store is empty, so the listing never fails on it.
+pub fn rejected_runtime_ids(base_dir: &std::path::Path) -> Vec<String> {
+    crate::rejected::load(base_dir)
+        .into_iter()
+        .map(|e| e.runtime_id)
+        .collect()
+}
+
+/// The `runtime list` rows; a runtime whose id is in `rejected` carries a
+/// `rejected` marker in the status column.
+fn runtime_rows(runtimes: &[vl_rt::Runtime], rejected: &[String]) -> Vec<String> {
+    runtimes
+        .iter()
+        .map(|rt| {
+            let short_id = &rt.id[..rt.id.len().min(8)];
+            let runtime_label = format!("{} {} ({short_id})", rt.runtime.name, rt.runtime.version);
+            let active_str = match (rt.active, rt.pendingReboot == Some(true)) {
+                (true, true) => "* active, reboot pending",
+                (true, false) => "* active",
+                (false, true) => "reboot pending",
+                (false, false) => "",
+            };
+            let status = match (active_str.is_empty(), rejected.contains(&rt.id)) {
+                (_, false) => active_str.to_string(),
+                (true, true) => "rejected".to_string(),
+                (false, true) => format!("{active_str}, rejected"),
+            };
+            format!("{:<32} {:<12} {}", runtime_label, status, rt.builtAt)
+        })
+        .collect()
+}
+
+pub fn print_runtimes(
+    runtimes: &[vl_rt::Runtime],
+    reboot_pending: bool,
+    base_dir: &std::path::Path,
+    output: &OutputManager,
+) {
+    // A pending update no entry is flagged for, and a rollback that failed,
+    // belong to no runtime.
+    let unnamed = reboot_pending && pending_reboot_line(runtimes).is_none();
+    let failed = crate::boot_verify::failed_abandoned_rollback(base_dir);
+    let mut notes = Vec::new();
+    if unnamed {
+        notes.push(UNNAMED_PENDING_LINE.to_string());
+    }
+    notes.extend(failed.as_deref().map(rollback_failed_line));
+
     if output.is_json() {
-        match serde_json::to_string(runtimes) {
+        match runtime_list_json(runtimes, unnamed, failed.as_deref()) {
             Ok(json) => println!("{json}"),
             Err(e) => {
                 output.error("Output", &format!("JSON serialization failed: {e}"));
                 std::process::exit(1);
             }
         }
+        // An empty list has no entry to carry them.
+        if runtimes.is_empty() {
+            notes.iter().for_each(|note| eprintln!("{note}"));
+        }
         return;
     }
 
     if runtimes.is_empty() {
         println!("No runtimes found.");
+        notes.iter().for_each(|note| println!("{note}"));
         return;
     }
 
     println!("{:<32} {:<12} Built At", "Runtime", "Active",);
     println!("{}", "=".repeat(32 + 1 + 12 + 1 + 20));
 
-    for rt in runtimes {
-        let short_id = &rt.id[..rt.id.len().min(8)];
-        let runtime_label = format!("{} {} ({short_id})", rt.runtime.name, rt.runtime.version);
-        let active_str = if rt.active { "* active" } else { "" };
-
-        println!("{:<32} {:<12} {}", runtime_label, active_str, rt.builtAt,);
+    for row in runtime_rows(runtimes, &rejected_runtime_ids(base_dir)) {
+        println!("{row}");
     }
 
     println!();
     println!("Total: {} runtime(s)", runtimes.len());
+    notes.iter().for_each(|note| println!("{note}"));
+}
+
+const UNNAMED_PENDING_LINE: &str = "Reboot pending: an OS update";
+
+fn rollback_failed_line(reason: &str) -> String {
+    format!(
+        "Warning: {reason}. The boot loader may select a slot nothing has checked; \
+         reboot to run the rollback again."
+    )
+}
+
+/// The `runtime list` array. What belongs to no runtime is added to every entry,
+/// so the output stays an array.
+fn runtime_list_json(
+    runtimes: &[vl_rt::Runtime],
+    unnamed_pending: bool,
+    rollback_failed: Option<&str>,
+) -> serde_json::Result<String> {
+    if !unnamed_pending && rollback_failed.is_none() {
+        return serde_json::to_string(runtimes);
+    }
+    let mut entries = serde_json::to_value(runtimes)?;
+    for entry in entries.as_array_mut().into_iter().flatten() {
+        if unnamed_pending {
+            entry["rebootPending"] = true.into();
+        }
+        if let Some(reason) = rollback_failed {
+            entry["rollbackFailed"] = reason.into();
+        }
+    }
+    serde_json::to_string(&entries)
+}
+
+const DECLINE_ATTEMPTS: u32 = 10;
+const DECLINE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Tell the daemon the operator answered no, by applying the pending runtime
+/// again with `reboot: false`, so that a later re-send does not reboot.
+pub fn decline_reboot(address: &str, output: &OutputManager) -> Result<(), String> {
+    let mut client = vl_rt::VarlinkClient::new(connect_or_exit(address, output));
+    let listed = client.list().call().map_err(|e| e.to_string())?;
+    let Some(pending) = listed
+        .runtimes
+        .into_iter()
+        .find(|r| r.pendingReboot == Some(true))
+    else {
+        return Err("no runtime is pending".to_string());
+    };
+    // The daemon refuses while another request holds the update lock, so give
+    // one that is only passing through time to let go.
+    let mut attempt = 1;
+    loop {
+        match client
+            .activate(pending.id.clone(), Some(false), None)
+            .call()
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if attempt == DECLINE_ATTEMPTS => {
+                return Err(humanize_rpc_error(&e.to_string()))
+            }
+            Err(_) => std::thread::sleep(DECLINE_RETRY_DELAY),
+        }
+        attempt += 1;
+    }
+}
+
+/// The `Reboot pending: ...` line for the runtime flagged `pendingReboot`, or
+/// `None` when no runtime is flagged.
+pub fn pending_reboot_line(runtimes: &[vl_rt::Runtime]) -> Option<String> {
+    let rt = runtimes.iter().find(|r| r.pendingReboot == Some(true))?;
+    let short_id = &rt.id[..rt.id.len().min(8)];
+    Some(format!(
+        "Reboot pending: {} {} ({short_id})",
+        rt.runtime.name, rt.runtime.version
+    ))
+}
+
+/// The lines `status` prints for the runtimes: the active runtime with its
+/// build ids, and the pending line. `reboot_pending` covers a pending update
+/// that names no runtime, so no entry is flagged.
+pub fn runtime_status_lines(
+    runtimes: &[vl_rt::Runtime],
+    reboot_pending: bool,
+    rollback_failed: Option<&str>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let active = runtimes.iter().find(|r| r.active);
+    if let Some(active) = active {
+        let short_id = &active.id[..active.id.len().min(8)];
+        lines.push(format!(
+            "Runtime: {} {} ({short_id})",
+            active.runtime.name, active.runtime.version
+        ));
+    }
+    lines.extend(
+        pending_reboot_line(runtimes)
+            .or_else(|| reboot_pending.then(|| UNNAMED_PENDING_LINE.to_string())),
+    );
+    lines.extend(rollback_failed.map(rollback_failed_line));
+    if let Some(active) = active {
+        if let Some(ref id) = active.osBuildId {
+            lines.push(format!("Rootfs Build ID:    {id}"));
+        }
+        if let Some(ref id) = active.initramfsBuildId {
+            lines.push(format!("Initramfs Build ID: {id}"));
+        }
+        lines.push(String::new());
+    }
+    lines
 }
 
 pub fn print_runtime_detail(rt: &vl_rt::Runtime, output: &OutputManager) {
@@ -572,5 +753,207 @@ mod rpc_error_tests {
             humanize_rpc_error("Failed to fetch http://x/y: timeout"),
             "Failed to fetch http://x/y: timeout"
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_reboot_line_tests {
+    use super::*;
+
+    fn rt(id: &str, pending: Option<bool>) -> vl_rt::Runtime {
+        vl_rt::Runtime {
+            id: id.to_string(),
+            manifestVersion: 1,
+            builtAt: "2026-01-01T00:00:00Z".to_string(),
+            runtime: vl_rt::RuntimeInfo {
+                name: "avocado".to_string(),
+                version: "2.0.0".to_string(),
+            },
+            extensions: vec![],
+            active: false,
+            osBuildId: None,
+            initramfsBuildId: None,
+            pendingReboot: pending,
+        }
+    }
+
+    #[test]
+    fn pending_reboot_line_names_the_flagged_runtime() {
+        let list = vec![rt("aaaaaaaa1111", None), rt("bbbbbbbb2222", Some(true))];
+        assert_eq!(
+            pending_reboot_line(&list).as_deref(),
+            Some("Reboot pending: avocado 2.0.0 (bbbbbbbb)")
+        );
+    }
+
+    #[test]
+    fn pending_reboot_line_is_absent_when_no_runtime_is_flagged() {
+        let list = vec![rt("aaaaaaaa1111", None), rt("bbbbbbbb2222", None)];
+        assert_eq!(pending_reboot_line(&list), None);
+        assert_eq!(pending_reboot_line(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod guard_status_tests {
+    use super::*;
+
+    fn rt(id: &str, active: bool, pending: bool) -> vl_rt::Runtime {
+        vl_rt::Runtime {
+            id: id.to_string(),
+            manifestVersion: 1,
+            builtAt: "2026-01-01T00:00:00Z".to_string(),
+            runtime: vl_rt::RuntimeInfo {
+                name: "avocado".to_string(),
+                version: "2.0.0".to_string(),
+            },
+            extensions: vec![],
+            active,
+            osBuildId: None,
+            initramfsBuildId: None,
+            pendingReboot: pending.then_some(true),
+        }
+    }
+
+    #[test]
+    fn guard_status_prints_the_pending_line_with_no_active_runtime() {
+        let lines = runtime_status_lines(&[rt("bbbbbbbb2222", false, true)], false, None);
+        assert_eq!(lines, vec!["Reboot pending: avocado 2.0.0 (bbbbbbbb)"]);
+    }
+
+    #[test]
+    fn guard_status_keeps_the_active_runtime_lines_and_pending_line() {
+        let lines = runtime_status_lines(
+            &[
+                rt("aaaaaaaa1111", true, false),
+                rt("bbbbbbbb2222", false, true),
+            ],
+            false,
+            None,
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "Runtime: avocado 2.0.0 (aaaaaaaa)",
+                "Reboot pending: avocado 2.0.0 (bbbbbbbb)",
+                "",
+            ]
+        );
+    }
+
+    #[test]
+    fn guard_status_prints_nothing_without_active_or_pending() {
+        assert!(runtime_status_lines(&[rt("aaaaaaaa1111", false, false)], false, None).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod log_route_tests {
+    use super::*;
+
+    #[test]
+    fn unprefixed_message_goes_to_stderr_in_json_mode() {
+        assert_eq!(
+            route_log("A reboot is pending", true),
+            LogRoute::Stderr("A reboot is pending")
+        );
+    }
+
+    #[test]
+    fn unprefixed_message_goes_to_stdout_in_text_mode() {
+        assert_eq!(
+            route_log("A reboot is pending", false),
+            LogRoute::Stdout("A reboot is pending")
+        );
+    }
+
+    #[test]
+    fn prefixed_messages_keep_their_level_in_both_modes() {
+        for json in [true, false] {
+            assert_eq!(route_log("[INFO] a", json), LogRoute::Info("a"));
+            assert_eq!(route_log("[SUCCESS] b", json), LogRoute::Success("b"));
+        }
+    }
+
+    #[test]
+    fn empty_message_is_dropped() {
+        assert_eq!(route_log("", true), LogRoute::Drop);
+        assert_eq!(route_log("", false), LogRoute::Drop);
+    }
+}
+
+#[cfg(test)]
+mod list_rejected_tests {
+    use super::*;
+
+    fn rt(id: &str, active: bool, pending: bool) -> vl_rt::Runtime {
+        vl_rt::Runtime {
+            id: id.to_string(),
+            manifestVersion: 1,
+            builtAt: "2026-01-01T00:00:00Z".to_string(),
+            runtime: vl_rt::RuntimeInfo {
+                name: "avocado".to_string(),
+                version: "2.0.0".to_string(),
+            },
+            extensions: vec![],
+            active,
+            osBuildId: None,
+            initramfsBuildId: None,
+            pendingReboot: Some(pending),
+        }
+    }
+
+    fn rejected(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn list_rejected_marks_only_the_rejected_runtime() {
+        let list = vec![
+            rt("r1r1r1r1r1", false, false),
+            rt("r2r2r2r2r2", false, false),
+            rt("r3r3r3r3r3", false, false),
+        ];
+        let rows = runtime_rows(&list, &rejected(&["r2r2r2r2r2"]));
+        assert!(!rows[0].contains("rejected"), "{}", rows[0]);
+        assert!(rows[1].contains("rejected"), "{}", rows[1]);
+        assert!(!rows[2].contains("rejected"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn list_rejected_empty_store_marks_nothing() {
+        let list = vec![
+            rt("r1r1r1r1r1", true, false),
+            rt("r2r2r2r2r2", false, false),
+        ];
+        let rows = runtime_rows(&list, &[]);
+        assert!(rows.iter().all(|r| !r.contains("rejected")), "{rows:?}");
+    }
+
+    #[test]
+    fn list_rejected_keeps_the_active_marker_on_a_rejected_active_runtime() {
+        let list = vec![rt("r1r1r1r1r1", true, false)];
+        let rows = runtime_rows(&list, &rejected(&["r1r1r1r1r1"]));
+        assert!(rows[0].contains("* active"), "{}", rows[0]);
+        assert!(rows[0].contains("rejected"), "{}", rows[0]);
+    }
+
+    #[test]
+    fn list_rejected_unreadable_store_marks_nothing_and_does_not_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rejected-runtimes.json"), b"{not json").unwrap();
+        let ids = rejected_runtime_ids(dir.path());
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn list_rejected_ids_come_from_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::rejected::add(
+            dir.path(),
+            crate::rejected::RejectedEntry::new("r2r2r2r2r2", "failed", None),
+        )
+        .unwrap();
+        assert_eq!(rejected_runtime_ids(dir.path()), rejected(&["r2r2r2r2r2"]));
     }
 }

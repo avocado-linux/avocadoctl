@@ -86,14 +86,17 @@ type RuntimeInfo (name: string, version: string)
 type ManifestExtension (name: string, version: string, imageId: ?string)
 type Runtime (
     id: string, manifestVersion: int, builtAt: string,
-    runtime: RuntimeInfo, extensions: []ManifestExtension, active: bool
+    runtime: RuntimeInfo, extensions: []ManifestExtension, active: bool,
+    pendingReboot: ?bool
 )
 
-method List() -> (runtimes: []Runtime)
-method AddFromUrl(url: string) -> ()
+method List() -> (runtimes: []Runtime, rebootPending: ?bool)
+method AddFromUrl(url: string, authToken: ?string, artifactsUrl: ?string, reboot: ?bool,
+    promptFollows: ?bool) -> (message: string, done: bool, runtime: ?Runtime, rebootRequired: ?bool)
 method AddFromManifest(manifestPath: string) -> ()
 method Remove(id: string) -> ()
-method Activate(id: string) -> ()
+method Activate(id: string, reboot: ?bool, promptFollows: ?bool) ->
+    (message: string, done: bool, runtime: ?Runtime, rebootRequired: ?bool)
 method Inspect(id: string) -> (runtime: Runtime)
 
 error RuntimeNotFound (id: string)
@@ -101,7 +104,14 @@ error AmbiguousRuntimeId (id: string, candidates: []string)
 error RemoveActiveRuntime ()
 error StagingFailed (reason: string)
 error UpdateFailed (reason: string)
+error RebootPending (runtime: string)
+error RuntimeRejected (runtime: string, reason: string)
 ```
+
+A `reboot` of `false`, and a reboot deferred by the `manual` setting, are remembered for the pending
+update until `reboot: true`. `promptFollows: true` marks a `false` sent only because the caller is
+about to ask the operator, which is not remembered; the same update offered again before the answer
+follows the `reboot` setting.
 
 **org.avocado.Hitl** -- Hardware-in-the-loop testing:
 ```varlink

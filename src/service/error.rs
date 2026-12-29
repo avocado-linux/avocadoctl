@@ -1,5 +1,15 @@
 use thiserror::Error;
 
+/// How a pending reboot names what it activates. An apply cut short after
+/// activating records no runtime.
+fn pending_target(runtime: &str) -> String {
+    if runtime.is_empty() {
+        "an earlier OS update".to_string()
+    } else {
+        format!("runtime '{runtime}'")
+    }
+}
+
 /// Unified error type for all avocadoctl service operations.
 /// Maps 1:1 to Varlink error declarations.
 #[derive(Error, Debug)]
@@ -37,6 +47,12 @@ pub enum AvocadoError {
 
     #[error("Update error: {reason}")]
     UpdateFailed { reason: String },
+
+    #[error("A reboot is pending to activate {}; reboot before applying another update", pending_target(.runtime))]
+    RebootPending { runtime: String },
+
+    #[error("{}", crate::rejected::refusal(.runtime, .reason))]
+    RuntimeRejected { runtime: String, reason: String },
 
     #[error("Merge failed: {reason}")]
     MergeFailed { reason: String },
@@ -131,6 +147,12 @@ impl From<crate::update::UpdateError> for AvocadoError {
     fn from(e: crate::update::UpdateError) -> Self {
         match e {
             crate::update::UpdateError::NoTrustAnchor => AvocadoError::NoRootAuthority,
+            crate::update::UpdateError::RebootPending(runtime) => AvocadoError::RebootPending {
+                runtime: runtime.unwrap_or_default(),
+            },
+            crate::update::UpdateError::RuntimeRejected { runtime, reason } => {
+                AvocadoError::RuntimeRejected { runtime, reason }
+            }
             other => AvocadoError::UpdateFailed {
                 reason: other.to_string(),
             },
@@ -209,5 +231,73 @@ mod tests {
             avocado_err.to_string(),
             "2 of 3 unmount operations failed: a: busy; b: busy"
         );
+    }
+
+    #[test]
+    fn a_pending_reboot_update_error_converts_to_the_typed_variant() {
+        let err = AvocadoError::from(crate::update::UpdateError::RebootPending(Some(
+            "rt-9".to_string(),
+        )));
+        match &err {
+            AvocadoError::RebootPending { runtime } => assert_eq!(runtime, "rt-9"),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+        assert!(err.to_string().contains("rt-9"));
+    }
+
+    #[test]
+    fn a_pending_reboot_with_no_runtime_id_converts_with_an_empty_runtime() {
+        match AvocadoError::from(crate::update::UpdateError::RebootPending(None)) {
+            AvocadoError::RebootPending { runtime } => assert_eq!(runtime, ""),
+            other => panic!("expected RebootPending, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejected_service_runtime_rejected_update_error_converts_to_the_typed_variant() {
+        let err = AvocadoError::from(crate::update::UpdateError::RuntimeRejected {
+            runtime: "rt-3".to_string(),
+            reason: "health trial failed".to_string(),
+        });
+        match &err {
+            AvocadoError::RuntimeRejected { runtime, reason } => {
+                assert_eq!(runtime, "rt-3");
+                assert_eq!(reason, "health trial failed");
+            }
+            other => panic!("expected RuntimeRejected, got {other:?}"),
+        }
+        assert!(err.to_string().contains("avocadoctl runtime unreject rt-3"));
+    }
+
+    #[test]
+    fn rejected_service_no_other_update_error_converts_to_runtime_rejected() {
+        let others = [
+            crate::update::UpdateError::StagingFailed("boom".to_string()),
+            crate::update::UpdateError::NoTrustAnchor,
+            crate::update::UpdateError::RebootPending(None),
+        ];
+        for e in others {
+            let shown = format!("{e:?}");
+            assert!(
+                !matches!(AvocadoError::from(e), AvocadoError::RuntimeRejected { .. }),
+                "{shown} must not become RuntimeRejected"
+            );
+        }
+    }
+
+    #[test]
+    fn every_other_update_error_stays_a_generic_update_failure() {
+        let others = [
+            crate::update::UpdateError::StagingFailed("boom".to_string()),
+            crate::update::UpdateError::MetadataError("bad".to_string()),
+            crate::update::UpdateError::UpdateInProgress,
+        ];
+        for e in others {
+            let shown = e.to_string();
+            match AvocadoError::from(e) {
+                AvocadoError::UpdateFailed { reason } => assert_eq!(reason, shown),
+                other => panic!("expected UpdateFailed for '{shown}', got {other:?}"),
+            }
+        }
     }
 }

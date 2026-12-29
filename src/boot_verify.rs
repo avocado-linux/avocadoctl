@@ -4,7 +4,7 @@
 //! gathered, so the whole decision table is testable without a device.
 
 use crate::commands::image_adaptor::SystemdError;
-use crate::health_gate::recorded_decision;
+use crate::health_gate::{gate_record, recorded_decision};
 use crate::os_update::{PendingLoad, PendingUpdate, Phase};
 use crate::outcome::{
     rollback_failed_reason, Outcome, OutcomeRecord, COMMIT_FAILED_NOTE, NO_CONDITIONS,
@@ -100,6 +100,8 @@ pub(crate) trait BootHost {
 
 const IDENTITY_MISMATCH: &str = "booted OS does not match the pending update";
 const INTERRUPTED: &str = "update interrupted before it was activated";
+/// An abandoned apply got further: it did activate its slot.
+const ABANDONED: &str = "update activated its slot but did not complete";
 /// Note on a commit made because the marker could not be moved into the trial.
 const TRIAL_UNAVAILABLE: &str = "trial unavailable";
 
@@ -138,7 +140,7 @@ pub(crate) fn execute(
             commit_and_clear(marker, base_dir, host, note, true)
         }
         BootAction::Interrupted => {
-            let mut record = OutcomeRecord::for_marker(marker, Outcome::Interrupted);
+            let mut record = gate_record(marker, Outcome::Interrupted);
             record.reason = Some(INTERRUPTED.to_string());
             host.record(base_dir, record);
             let _ = host.clear_marker(base_dir);
@@ -185,7 +187,7 @@ fn commit_and_clear(
     if promote {
         host.promote_runtime(marker);
     }
-    let mut record = OutcomeRecord::for_marker(marker, Outcome::Verified);
+    let mut record = gate_record(marker, Outcome::Verified);
     record.note = note.map(str::to_string);
     host.record(base_dir, record);
     let _ = host.clear_marker(base_dir);
@@ -204,13 +206,10 @@ fn roll_back(
     note: Option<&str>,
 ) -> Result<bool, SystemdError> {
     let (mut record, moved) = match host.rollback(marker) {
-        Ok(true) => (OutcomeRecord::for_marker(marker, Outcome::RolledBack), true),
-        Ok(false) => (
-            OutcomeRecord::for_marker(marker, Outcome::FailedNoRollback),
-            false,
-        ),
+        Ok(true) => (gate_record(marker, Outcome::RolledBack), true),
+        Ok(false) => (gate_record(marker, Outcome::FailedNoRollback), false),
         Err(e) => {
-            let mut r = OutcomeRecord::for_marker(marker, Outcome::RollbackFailed);
+            let mut r = gate_record(marker, Outcome::RollbackFailed);
             r.reason = Some(rollback_failed_reason(reason, &e));
             (r, false)
         }
@@ -244,6 +243,122 @@ pub(crate) enum BootPass {
     Executed {
         moved: bool,
     },
+    /// An `Activated` marker written by the running boot: left untouched. Names
+    /// the update so the merge's log line says which one it left alone.
+    Deferred {
+        update_id: Option<String>,
+        applied_boot_id: String,
+    },
+}
+
+/// Whether `load` is an `Activated` marker written by the boot that is still
+/// running, so a merge must not decide it. An unreadable boot id, a marker
+/// without `applied_boot_id`, or a different boot is not deferred.
+pub(crate) fn deferred_same_boot(load: &PendingLoad, current_boot_id: Option<&str>) -> bool {
+    match (load, current_boot_id) {
+        (PendingLoad::Present(m), Some(current)) => {
+            m.phase.effective() == Phase::Activated && m.applied_boot_id.as_deref() == Some(current)
+        }
+        _ => false,
+    }
+}
+
+/// Why a marker whose abandoned apply could not be rolled back is rejected; it
+/// is how a later request in the same boot knows to try again.
+const ABANDONED_ROLLBACK_FAILED: &str = "rolling back an unfinished update failed";
+
+/// Whether `load` is what an apply that failed or died after activating leaves
+/// in the running boot: it names no runtime, and it carries the rollback actions
+/// that can undo it. Without them nothing can, so such a marker stays deferred
+/// and keeps being reported. One whose rollback already failed counts too.
+pub(crate) fn abandoned_apply(load: &PendingLoad, current_boot_id: Option<&str>) -> bool {
+    let (PendingLoad::Present(m), Some(current)) = (load, current_boot_id) else {
+        return false;
+    };
+    let undecided = match m.phase.effective() {
+        Phase::Activated => true,
+        Phase::Rejected => m
+            .reject_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(ABANDONED_ROLLBACK_FAILED)),
+        _ => false,
+    };
+    undecided
+        && m.is_os_marker()
+        && m.applied_boot_id.as_deref() == Some(current)
+        && m.runtime_id.is_none()
+        && m.rollback
+            .as_ref()
+            .is_some_and(|actions| !actions.is_empty())
+}
+
+/// Why an abandoned apply is still waiting to be rolled back, when its rollback
+/// failed: the boot loader may select a slot nothing has checked.
+pub(crate) fn failed_abandoned_rollback(base_dir: &Path) -> Option<String> {
+    let path = crate::os_update::pending_update_path_in(base_dir);
+    let PendingLoad::Present(m) = crate::os_update::load_pending_update_from(&path) else {
+        return None;
+    };
+    (m.phase == Phase::Rejected && m.is_os_marker() && m.runtime_id.is_none())
+        .then_some(m.reject_reason)
+        .flatten()
+        .filter(|r| r.starts_with(ABANDONED_ROLLBACK_FAILED))
+}
+
+/// Undo an abandoned apply. The device still runs the previous slot, so nothing
+/// reboots and the caller goes on. A rollback that fails leaves the selected
+/// slot unknown: the marker is kept as rejected, so the next boot rolls back
+/// instead of running a slot nothing checked.
+pub(crate) fn roll_back_abandoned(
+    marker: &PendingUpdate,
+    base_dir: &Path,
+    host: &impl BootHost,
+) -> Result<(), String> {
+    let (outcome, reason, failed) = match host.rollback(marker) {
+        Ok(_) => (Outcome::RolledBack, ABANDONED.to_string(), None),
+        Err(e) => {
+            let failed = format!("{ABANDONED_ROLLBACK_FAILED}: {e}");
+            (
+                Outcome::RollbackFailed,
+                rollback_failed_reason(ABANDONED, &e),
+                Some(failed),
+            )
+        }
+    };
+    let mut record = gate_record(marker, outcome);
+    record.reason = Some(reason);
+    host.record(base_dir, record);
+    let Some(failed) = failed else {
+        return host.clear_marker(base_dir);
+    };
+    if let Err(e) = crate::os_update::rewrite_marker_phase(base_dir, Phase::Rejected, Some(&failed))
+    {
+        host.warn(&format!("could not mark the update rejected: {e}"));
+    }
+    Err(failed)
+}
+
+/// `boot_pass` for the merge path: a deferred marker is left alone.
+pub(crate) fn merge_boot_pass(
+    load: PendingLoad,
+    base_dir: &Path,
+    current_boot_id: Option<&str>,
+    identity_matches: impl FnOnce() -> bool,
+    gate: impl FnOnce() -> GateState,
+    in_initrd: bool,
+    host: &impl BootHost,
+) -> Result<BootPass, SystemdError> {
+    if let (true, PendingLoad::Present(m), Some(current)) = (
+        deferred_same_boot(&load, current_boot_id),
+        &load,
+        current_boot_id,
+    ) {
+        return Ok(BootPass::Deferred {
+            update_id: m.update_id.clone(),
+            applied_boot_id: current.to_string(),
+        });
+    }
+    boot_pass(load, base_dir, identity_matches, gate, in_initrd, host)
 }
 
 /// Load-decide-execute for one boot pass. `identity_matches` and `gate` are
@@ -262,6 +377,11 @@ pub(crate) fn boot_pass(
         PendingLoad::Unreadable(msg) => return Ok(BootPass::Unreadable(msg)),
         PendingLoad::Present(m) => m,
     };
+    // A runtime trial is decided by the gate run after the boot, never here:
+    // no commit, rollback, rewrite or reboot, in the initrd or on the real root.
+    if !marker.is_os_marker() {
+        return Ok(BootPass::Executed { moved: false });
+    }
     // A trial the gate already decided, whose marker removal did not finish
     // (power cut after the record): deciding it again would roll back a second
     // time and overwrite the gate's reason, so only the removal is retried.
@@ -290,6 +410,7 @@ pub(crate) fn boot_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outcome::UpdateKind;
 
     fn marker(phase: &str, health: bool) -> PendingUpdate {
         let health_json = if health {
@@ -308,6 +429,51 @@ mod tests {
 
     fn commit(note: Option<&'static str>) -> BootAction {
         BootAction::CommitAndClear { note }
+    }
+
+    /// Everything that keeps a good pending update from being rolled back.
+    #[test]
+    fn only_an_unfinished_apply_of_the_running_boot_counts_as_abandoned() {
+        const FAILED: &str = "rolling back an unfinished update failed: exit 1";
+        let abandoned = |edit: &dyn Fn(&mut PendingUpdate), current: Option<&str>| {
+            let mut m: PendingUpdate = serde_json::from_str(
+                r#"{"os_build_id":"b","verify":null,"previous_slot":"a","phase":"activated",
+                    "rollback":[{"type":"command","command":["true"]}],
+                    "applied_boot_id":"boot-1"}"#,
+            )
+            .unwrap();
+            edit(&mut m);
+            abandoned_apply(&PendingLoad::Present(m), current)
+        };
+        let now = Some("boot-1");
+
+        assert!(abandoned(&|_| {}, now));
+        assert!(abandoned(
+            &|m| {
+                m.phase = Phase::Rejected;
+                m.reject_reason = Some(FAILED.to_string());
+            },
+            now
+        ));
+
+        assert!(!abandoned(&|_| {}, Some("boot-2")), "another boot");
+        assert!(!abandoned(&|_| {}, None), "no boot id to compare");
+        assert!(!abandoned(&|m| m.applied_boot_id = None, now));
+        assert!(!abandoned(&|m| m.applied_boot_id = None, None));
+        assert!(!abandoned(&|m| m.rollback = None, now), "nothing to run");
+        assert!(!abandoned(&|m| m.rollback = Some(Vec::new()), now));
+        assert!(!abandoned(&|m| m.runtime_id = Some("rt".into()), now));
+        assert!(!abandoned(&|m| m.kind = UpdateKind::Runtime, now));
+        assert!(!abandoned(&|m| m.phase = Phase::Writing, now));
+        assert!(!abandoned(&|m| m.phase = Phase::Trial, now));
+        assert!(!abandoned(&|m| m.phase = Phase::Rejected, now), "no reason");
+        assert!(!abandoned(
+            &|m| {
+                m.phase = Phase::Rejected;
+                m.reject_reason = Some("stream digest mismatch".to_string());
+            },
+            now
+        ));
     }
 
     #[test]
@@ -519,6 +685,82 @@ mod tests {
         host: &FakeHost,
     ) -> Result<bool, SystemdError> {
         execute(action, marker, Path::new("/base"), host)
+    }
+
+    fn marker_with_ids(runtime: Option<&str>, previous: Option<&str>) -> PendingUpdate {
+        let mut m = marker("activated", false);
+        m.runtime_id = runtime.map(str::to_string);
+        m.previous_runtime_id = previous.map(str::to_string);
+        m
+    }
+
+    #[test]
+    fn boot_record_mismatch_rollback_records_both_runtime_ids_and_kind_os() {
+        let host = FakeHost::default();
+        let m = marker_with_ids(Some("r2"), Some("r1"));
+        let moved = execute_on(BootAction::Rollback, &m, &host).unwrap();
+        assert!(moved);
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::RolledBack);
+        assert_eq!(rec.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(rec.previous_runtime_id.as_deref(), Some("r1"));
+        assert_eq!(rec.kind, Some(crate::outcome::UpdateKind::Os));
+    }
+
+    #[test]
+    fn boot_record_verified_commit_without_health_records_the_new_runtime_id() {
+        let host = FakeHost::default();
+        let m = marker_with_ids(Some("r2"), Some("r1"));
+        execute_on(BootAction::CommitAndClear { note: None }, &m, &host).unwrap();
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::Verified);
+        assert_eq!(rec.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(rec.previous_runtime_id.as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn boot_record_commit_failed_rollback_records_the_runtime_ids() {
+        let host = FakeHost {
+            commit_error: Some("efibootmgr exploded"),
+            ..Default::default()
+        };
+        let m = marker_with_ids(Some("r2"), Some("r1"));
+        execute_on(BootAction::CommitAndClear { note: None }, &m, &host).unwrap();
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::RolledBack);
+        assert_eq!(rec.note.as_deref(), Some("commit failed"));
+        assert_eq!(rec.runtime_id.as_deref(), Some("r2"));
+        assert_eq!(rec.previous_runtime_id.as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn boot_record_marker_without_ids_still_records_with_none() {
+        let host = FakeHost::default();
+        let m = marker_with_ids(None, None);
+        execute_on(BootAction::Rollback, &m, &host).unwrap();
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.outcome, Outcome::RolledBack);
+        assert_eq!(rec.runtime_id, None);
+        assert_eq!(rec.previous_runtime_id, None);
+        assert_eq!(rec.kind, Some(crate::outcome::UpdateKind::Os));
+    }
+
+    #[test]
+    fn boot_record_falls_back_to_the_promoted_runtime_id() {
+        let host = FakeHost::default();
+        let mut m = marker_with_ids(None, Some("r1"));
+        m.promoted_runtime_id = Some("r2".to_string());
+        execute_on(BootAction::CommitAndClear { note: None }, &m, &host).unwrap();
+        let rec = host.records.borrow()[0].clone();
+        assert_eq!(rec.runtime_id.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn boot_record_only_the_host_reboots_after_a_moved_rollback() {
+        let host = FakeHost::default();
+        let m = marker_with_ids(Some("r2"), Some("r1"));
+        execute_on(BootAction::Rollback, &m, &host).unwrap();
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
     }
 
     #[test]
@@ -964,5 +1206,191 @@ mod tests {
         );
         assert!(matches!(pass, Ok(BootPass::Executed { moved: true })));
         assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    // --- runtime_trial_boot_*: the gate after the boot decides a runtime trial ---
+
+    fn runtime_trial_marker() -> PendingUpdate {
+        serde_json::from_str(
+            r#"{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"","update_id":"u-1","phase":"trial","kind":"runtime","runtime_id":"r2","previous_runtime_id":"r1","health":{"units":["app.service"]}}"#,
+        )
+        .unwrap()
+    }
+
+    fn runtime_trial_boot(
+        in_initrd: bool,
+        identity: bool,
+    ) -> (BootPass, FakeHost, Vec<u8>, Vec<u8>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = crate::os_update::pending_update_path_in(dir.path());
+        crate::os_update::write_pending_update_at(&runtime_trial_marker(), &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let host = FakeHost::default();
+        let pass = boot_pass(
+            crate::os_update::load_pending_update_from(&path),
+            dir.path(),
+            || identity,
+            || OFF,
+            in_initrd,
+            &host,
+        )
+        .unwrap();
+        let after = std::fs::read(&path).unwrap();
+        (pass, host, before, after)
+    }
+
+    #[test]
+    fn runtime_trial_boot_initrd_pass_leaves_marker_and_requests_nothing() {
+        for identity in [true, false] {
+            let (pass, host, before, after) = runtime_trial_boot(true, identity);
+            assert!(
+                matches!(pass, BootPass::Executed { moved: false }),
+                "{pass:?}"
+            );
+            assert_eq!(before, after);
+            assert!(host.calls().is_empty(), "{:?}", host.calls());
+            assert!(host.records.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn runtime_trial_boot_real_root_pass_leaves_marker_and_requests_nothing() {
+        for identity in [true, false] {
+            let (pass, host, before, after) = runtime_trial_boot(false, identity);
+            assert!(
+                matches!(pass, BootPass::Executed { moved: false }),
+                "{pass:?}"
+            );
+            assert_eq!(before, after);
+            assert!(host.calls().is_empty(), "{:?}", host.calls());
+            assert!(host.records.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn runtime_trial_boot_os_marker_in_trial_still_commits_on_the_root_without_the_gate() {
+        let host = FakeHost::default();
+        let pass = boot_pass(
+            PendingLoad::Present(marker("trial", true)),
+            Path::new("/b"),
+            || true,
+            || OFF,
+            false,
+            &host,
+        );
+        assert!(matches!(pass, Ok(BootPass::Executed { moved: false })));
+        assert_eq!(host.calls(), ["commit", "promote", "record", "clear"]);
+    }
+
+    // --- deferred_*: a merge in the boot that applied the update ---
+
+    fn applied_marker(phase: &str, boot: Option<&str>) -> PendingUpdate {
+        let mut m = marker(phase, false);
+        m.applied_boot_id = boot.map(str::to_string);
+        m
+    }
+
+    /// Writes `m` to a marker file, runs the merge-path boot pass on it as the
+    /// boot `current`, and returns the pass, the host and the file's bytes
+    /// before and after.
+    fn merge_pass(
+        m: &PendingUpdate,
+        current: Option<&str>,
+        identity_matches: bool,
+    ) -> (BootPass, FakeHost, Vec<u8>, Vec<u8>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = crate::os_update::pending_update_path_in(dir.path());
+        crate::os_update::write_pending_update_at(m, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let host = FakeHost::default();
+        let pass = merge_boot_pass(
+            crate::os_update::load_pending_update_from(&path),
+            dir.path(),
+            current,
+            || identity_matches,
+            || ON,
+            false,
+            &host,
+        )
+        .unwrap();
+        let after = std::fs::read(&path).unwrap();
+        (pass, host, before, after)
+    }
+
+    #[test]
+    fn deferred_same_boot_mismatching_identity_leaves_marker_and_slots_alone() {
+        let m = applied_marker("activated", Some("boot-1"));
+        let (pass, host, before, after) = merge_pass(&m, Some("boot-1"), false);
+        assert!(matches!(pass, BootPass::Deferred { .. }), "{pass:?}");
+        assert_eq!(before, after);
+        assert!(host.calls().is_empty(), "{:?}", host.calls());
+        assert!(host.records.borrow().is_empty());
+    }
+
+    #[test]
+    fn deferred_same_boot_matching_identity_is_not_committed_or_entered_into_trial() {
+        let m = applied_marker("activated", Some("boot-1"));
+        let (pass, host, before, after) = merge_pass(&m, Some("boot-1"), true);
+        assert!(matches!(pass, BootPass::Deferred { .. }), "{pass:?}");
+        assert_eq!(before, after);
+        assert!(host.calls().is_empty(), "{:?}", host.calls());
+    }
+
+    #[test]
+    fn deferred_a_different_recorded_boot_rolls_back_as_before() {
+        let m = applied_marker("activated", Some("boot-1"));
+        let (pass, host, _, _) = merge_pass(&m, Some("boot-2"), false);
+        assert!(
+            matches!(pass, BootPass::Executed { moved: true }),
+            "{pass:?}"
+        );
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    #[test]
+    fn deferred_a_different_recorded_boot_commits_as_before() {
+        let m = applied_marker("activated", Some("boot-1"));
+        let (pass, host, _, _) = merge_pass(&m, Some("boot-2"), true);
+        assert!(
+            matches!(pass, BootPass::Executed { moved: false }),
+            "{pass:?}"
+        );
+        assert_eq!(host.calls(), ["commit", "promote", "record", "clear"]);
+    }
+
+    #[test]
+    fn deferred_a_marker_without_the_field_is_decided_as_before() {
+        let m = applied_marker("activated", None);
+        let (pass, host, _, _) = merge_pass(&m, Some("boot-1"), false);
+        assert!(
+            matches!(pass, BootPass::Executed { moved: true }),
+            "{pass:?}"
+        );
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    #[test]
+    fn deferred_an_unreadable_boot_id_is_decided_as_before() {
+        let m = applied_marker("activated", Some("boot-1"));
+        let (pass, host, _, _) = merge_pass(&m, None, false);
+        assert!(
+            matches!(pass, BootPass::Executed { moved: true }),
+            "{pass:?}"
+        );
+        assert_eq!(host.calls(), ["rollback", "record", "clear", "reboot"]);
+    }
+
+    #[test]
+    fn deferred_only_an_activated_marker_is_skipped() {
+        for phase in ["writing", "trial", "rejected"] {
+            let m = applied_marker(phase, Some("boot-1"));
+            let (pass, _, _, _) = merge_pass(&m, Some("boot-1"), false);
+            assert!(!matches!(pass, BootPass::Deferred { .. }), "{phase}");
+        }
+    }
+
+    #[test]
+    fn deferred_a_missing_marker_is_not_deferred() {
+        assert!(!deferred_same_boot(&PendingLoad::Missing, Some("boot-1")));
     }
 }
