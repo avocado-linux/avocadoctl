@@ -181,19 +181,33 @@ pub(crate) fn gate_override(
     base_dir: &Path,
     setting: Setting,
     request: RebootRequest,
-) -> Option<bool> {
+) -> Result<Option<bool>, String> {
     let explicit = if request.prompt_follows {
         None
     } else {
         request.reboot
     };
     let record = explicit.or(setting.manual_read.then_some(false));
-    let decided = crate::os_update::remember_reboot_choice(base_dir, record);
-    if request.prompt_follows {
+    let decided = match crate::os_update::remember_reboot_choice(base_dir, record) {
+        Ok(decided) => decided,
+        // A lost no lets a re-send reboot the device, so the caller must know.
+        Err(e) if explicit == Some(false) => {
+            return Err(format!(
+                "The OS update is applied and nothing reboots now, but the choice not to \
+                 reboot could not be recorded, so a re-send of this update may reboot the \
+                 device: {e}"
+            ))
+        }
+        Err(e) => {
+            eprintln!("    Warning: could not record the reboot choice: {e}");
+            record
+        }
+    };
+    Ok(if request.prompt_follows {
         Some(false)
     } else {
         decided
-    }
+    })
 }
 
 /// [`crate::commands::ext::settle_abandoned_apply`] as a request's answer.
@@ -220,15 +234,16 @@ fn request_os_reboot(
     request: impl Into<RebootRequest>,
     host: &impl RebootHost,
     applied: &str,
-) -> ApplyResult {
+) -> Result<ApplyResult, AvocadoError> {
     let setting = setting.into();
     let policy = setting.policy;
-    let override_reboot = gate_override(base_dir, setting, request.into());
+    let override_reboot = gate_override(base_dir, setting, request.into())
+        .map_err(|reason| AvocadoError::UpdateFailed { reason })?;
     reboot::finish_os_apply(policy, override_reboot, false, || false, host);
-    ApplyResult {
+    Ok(ApplyResult {
         log: vec![reboot_message(policy, override_reboot, applied)],
         reboot_required: true,
-    }
+    })
 }
 
 /// Turn the outcome of a TUF update into the batch result. `on_activated`
@@ -242,13 +257,9 @@ fn apply_update_outcome(
     on_activated: impl FnOnce(Option<TrialRefresh>) -> Result<Vec<String>, AvocadoError>,
 ) -> Result<ApplyResult, AvocadoError> {
     match outcome {
-        UpdateOutcome::RebootRequired => Ok(request_os_reboot(
-            base_dir,
-            policy,
-            request,
-            host,
-            "OS update applied.",
-        )),
+        UpdateOutcome::RebootRequired => {
+            request_os_reboot(base_dir, policy, request, host, "OS update applied.")
+        }
         // Nothing changed, so nothing to refresh. See the streaming path.
         UpdateOutcome::AlreadyCurrent => Ok(ApplyResult {
             log: vec!["Runtime already at target version, nothing to do.".to_string()],
@@ -273,10 +284,11 @@ fn reboot_streaming(
     setting: impl Into<Setting>,
     request: impl Into<RebootRequest>,
     applied: &str,
-) -> StreamHandle {
+) -> Result<StreamHandle, AvocadoError> {
     let setting = setting.into();
     let policy = setting.policy;
-    let override_reboot = gate_override(base_dir, setting, request.into());
+    let override_reboot = gate_override(base_dir, setting, request.into())
+        .map_err(|reason| AvocadoError::UpdateFailed { reason })?;
     let msg = reboot_message(policy, override_reboot, applied);
     let (tx, rx) = mpsc::sync_channel(4);
     let handle = thread::spawn(move || {
@@ -284,7 +296,7 @@ fn reboot_streaming(
         reboot::finish_os_apply(policy, override_reboot, false, || false, &SystemReboot);
         Ok(())
     });
-    (rx, handle)
+    Ok((rx, handle))
 }
 
 /// Add a runtime from a TUF repository URL with streaming output.
@@ -318,18 +330,12 @@ pub fn add_from_url_streaming(
         e
     })?;
     let (policy, _warning) = policy_for_gate(config, before);
-    Ok(stream_update_outcome(
-        base_path,
-        outcome,
-        policy,
-        request,
-        |trial| {
-            if config.auto_gc() {
-                let _ = garbage_collect(config);
-            }
-            refresh_activated_streaming(config, previous, trial, &SystemHost)
-        },
-    ))
+    stream_update_outcome(base_path, outcome, policy, request, |trial| {
+        if config.auto_gc() {
+            let _ = garbage_collect(config);
+        }
+        refresh_activated_streaming(config, previous, trial, &SystemHost)
+    })
 }
 
 /// [`apply_update_outcome`] with streaming output.
@@ -339,14 +345,14 @@ fn stream_update_outcome(
     policy: impl Into<Setting>,
     request: impl Into<RebootRequest>,
     on_activated: impl FnOnce(Option<TrialRefresh>) -> StreamHandle,
-) -> RebootStream {
-    match outcome {
+) -> Result<RebootStream, AvocadoError> {
+    Ok(match outcome {
         UpdateOutcome::RebootRequired => reboot_stream(reboot_streaming(
             base_dir,
             policy,
             request,
             "OS update applied.",
-        )),
+        )?),
         // Nothing changed, so nothing to refresh. Refreshing here would tear down
         // and re-merge every extension — including the one the caller is running
         // from — for no reason.
@@ -355,7 +361,7 @@ fn stream_update_outcome(
         )),
         UpdateOutcome::Activated => no_reboot_stream(on_activated(None)),
         UpdateOutcome::ActivatedOnTrial(trial) => no_reboot_stream(on_activated(Some(trial))),
-    }
+    })
 }
 
 /// Add a runtime from a local manifest file with streaming output.
@@ -465,8 +471,13 @@ fn activate_runtime_streaming_with(
         return Ok(None); // Already active, nothing to do
     }
     refuse_rejected_runtime(base_path, &matched.id)?;
-    if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, matched)? {
-        return Ok(resume_trial_streaming(&matched.id, config, trial_host).map(no_reboot_stream));
+    // The pending runtime's own marker is what the trial check would refuse.
+    if !reapplies_pending {
+        if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, matched)? {
+            return Ok(
+                resume_trial_streaming(&matched.id, config, trial_host).map(no_reboot_stream)
+            );
+        }
     }
     // Read the setting before the OS is written; read again at the gate.
     let before = decided_policy(config);
@@ -476,7 +487,7 @@ fn activate_runtime_streaming_with(
             before.0,
             request,
             "OS update already applied.",
-        ))));
+        )?)));
     }
 
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
@@ -486,7 +497,7 @@ fn activate_runtime_streaming_with(
             policy,
             request,
             "OS change required.",
-        ))));
+        )?)));
     }
 
     // Pre-flight: verify target runtime's images before tearing down current extensions
@@ -700,9 +711,12 @@ fn activate_runtime_with_hosts(
         return Ok(no_op());
     }
     refuse_rejected_runtime(base_path, &matched.id)?;
-    if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, matched)? {
-        drop(lock);
-        return resumed_or_no_op();
+    // See the streaming path: a pending runtime passed this check already.
+    if !reapplies_pending {
+        if let TrialStanding::TrialRuntime = runtime_trial_standing(base_path, matched)? {
+            drop(lock);
+            return resumed_or_no_op();
+        }
     }
     // Read the setting before the OS is written; read again at the gate.
     let (policy, warning) = decided_policy(config);
@@ -714,7 +728,7 @@ fn activate_runtime_with_hosts(
                 request,
                 host,
                 "OS update already applied.",
-            ),
+            )?,
             warning,
         ));
     }
@@ -722,7 +736,7 @@ fn activate_runtime_with_hosts(
     if runtime_requires_os_change(matched, base_path, &update::apply_options(config))? {
         let (policy, warning) = policy_for_gate(config, (policy, warning));
         return Ok(with_policy_warning(
-            request_os_reboot(base_path, policy, request, host, "OS change required."),
+            request_os_reboot(base_path, policy, request, host, "OS change required.")?,
             warning,
         ));
     }
@@ -1494,7 +1508,8 @@ mod reboot_gate_tests {
             Some(false),
             &host,
             "OS change required.",
-        );
+        )
+        .unwrap();
         assert!(r.reboot_required);
         assert_eq!(host.0.get(), 0);
         let r = request_os_reboot(
@@ -1503,7 +1518,8 @@ mod reboot_gate_tests {
             Some(true),
             &host,
             "OS change required.",
-        );
+        )
+        .unwrap();
         assert!(r.reboot_required);
         assert_eq!(host.0.get(), 1);
     }
@@ -1517,7 +1533,8 @@ mod reboot_gate_tests {
             None,
             &host,
             "OS change required.",
-        );
+        )
+        .unwrap();
         assert!(manual.reboot_required);
         assert_eq!(host.0.get(), 0);
         let auto = request_os_reboot(
@@ -1526,7 +1543,8 @@ mod reboot_gate_tests {
             None,
             &host,
             "OS change required.",
-        );
+        )
+        .unwrap();
         assert!(auto.reboot_required);
         assert_eq!(host.0.get(), 1);
     }
@@ -2582,7 +2600,8 @@ mod runtime_trial_tests {
                 handed = trial;
                 message_streaming("refreshed")
             },
-        );
+        )
+        .unwrap();
         let reboot_required = stream.2;
         drain_opt(Some(stream));
 
@@ -2734,6 +2753,85 @@ mod runtime_trial_tests {
 
         assert!(host.calls.borrow().is_empty(), "{:?}", host.calls.borrow());
         assert!(!marker_path(tmp.path()).exists());
+    }
+
+    /// Stands in for `reboot`, so no test here can restart the machine.
+    struct NoReboot;
+
+    impl RebootHost for NoReboot {
+        fn reboot(&self) -> std::io::Result<std::process::ExitStatus> {
+            panic!("no test here may reboot");
+        }
+    }
+
+    /// A health-declaring OS runtime waits on its reboot with the marker the
+    /// trial would use, so the trial check must not refuse re-applying it.
+    #[test]
+    fn a_pending_runtime_with_health_can_be_applied_again() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        let (tmp, config) = health_base();
+        plant_marker(tmp.path(), "os", "activated", "rt-new");
+        let host = Host::new(tmp.path());
+
+        let batch = activate_runtime_with_hosts("rt-new", Some(false), &config, &NoReboot, &host)
+            .expect("the batch activation");
+        assert!(batch.reboot_required);
+
+        let streamed = activate_runtime_streaming_with("rt-new", Some(false), &config, &host)
+            .expect("the streamed activation");
+        assert!(streamed.as_ref().is_some_and(|s| s.2), "reboot required");
+        drain_opt(streamed);
+
+        assert_eq!(marker_json(tmp.path())["reboot_deferred"], true);
+        assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-old"));
+    }
+
+    /// What an apply cut short after activating leaves, in the running boot.
+    fn plant_abandoned_marker(base: &Path) {
+        let boot = crate::outcome::current_boot_id().expect("a boot id");
+        std::fs::write(
+            marker_path(base),
+            format!(
+                r#"{{"os_build_id":"b","verify":null,"previous_slot":"a","new_slot":"b",
+                    "rollback":[{{"type":"command","command":["touch","{}"]}}],
+                    "phase":"activated","update_id":"u-1","applied_boot_id":"{boot}"}}"#,
+                base.join("rolled-back").display()
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Every request that takes the update lock rolls an abandoned apply back
+    /// first, then goes on.
+    #[test]
+    fn every_activation_and_manifest_add_rolls_an_abandoned_apply_back_first() {
+        let _guard = crate::commands::test_env::ENV_VAR_MUTEX.lock().unwrap();
+        for (name, call) in PATHS {
+            let (tmp, config) = base(&[("rt-old", false), ("rt-new", false)], Some("rt-old"));
+            plant_abandoned_marker(tmp.path());
+            let _tools = MockTools::install(tmp.path());
+            let src = TempDir::new().unwrap();
+            let host = Host::new(tmp.path());
+            let path = manifest_file(src.path(), "rt-new", false);
+
+            let result = match name {
+                "add" => add_from_manifest_with(&path, &config, &host).map(|_| ()),
+                "add_streaming" => add_from_manifest_streaming_with(&path, &config, &host)
+                    .map(|(rx, handle)| drain_opt(Some((rx, handle, false)))),
+                _ => call(src.path(), &config, &host),
+            };
+
+            assert!(result.is_ok(), "{name}: {result:?}");
+            assert!(tmp.path().join("rolled-back").exists(), "{name}");
+            assert!(!marker_path(tmp.path()).exists(), "{name}");
+            assert_eq!(active_id(tmp.path()).as_deref(), Some("rt-new"), "{name}");
+            let outcome =
+                std::fs::read_to_string(crate::outcome::outcome_path(tmp.path())).unwrap();
+            assert!(
+                outcome.contains("update activated its slot but did not complete"),
+                "{name}: {outcome}"
+            );
+        }
     }
 
     #[test]

@@ -208,21 +208,34 @@ fn finish_os_apply(
         reboot: flag,
         prompt_follows: will_ask,
     };
-    let decided = crate::service::runtime::gate_override(base_path, setting, request);
+    let decided = match crate::service::runtime::gate_override(base_path, setting, request) {
+        Ok(decided) => decided,
+        Err(e) => {
+            output.error(cmd, &e);
+            std::process::exit(1);
+        }
+    };
     let choice = if will_ask { None } else { decided };
+    let mut lost_no = None;
     let outcome = crate::reboot::finish_os_apply(
         setting.policy,
         choice,
         interactive,
         || match ask_reboot_now() {
             Some(yes) => {
-                crate::os_update::remember_reboot_choice(base_path, Some(yes));
+                if let Err(e) = crate::os_update::remember_reboot_choice(base_path, Some(yes)) {
+                    lost_no = (!yes).then_some(e);
+                }
                 yes
             }
             None => false,
         },
         &crate::reboot::SystemReboot,
     );
+    if let Some(e) = lost_no {
+        output.error(cmd, &format!("Could not record the declined reboot: {e}"));
+        std::process::exit(1);
+    }
     if outcome == crate::reboot::GateOutcome::Deferred {
         output.step(
             cmd,

@@ -132,8 +132,17 @@ fn manifest_json(id: &str, bundle: Option<&[u8]>) -> String {
     manifest.to_string()
 }
 
-fn repository(signer: &Signer, bundle: Vec<u8>) -> HashMap<String, Vec<u8>> {
-    let manifest = manifest_json(RUNTIME_ID, Some(&bundle)).into_bytes();
+fn repository(
+    signer: &Signer,
+    bundle: Vec<u8>,
+    health: Option<serde_json::Value>,
+) -> HashMap<String, Vec<u8>> {
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&manifest_json(RUNTIME_ID, Some(&bundle))).unwrap();
+    if let Some(health) = health {
+        manifest["health"] = health;
+    }
+    let manifest = manifest.to_string().into_bytes();
     let bundle_name = format!("{BUNDLE_ID}.raw");
     let target = |bytes: &[u8]| serde_json::json!({ "hashes": { "sha256": sha256(bytes) }, "length": bytes.len() });
     let targets = signer.sign(serde_json::json!({
@@ -229,6 +238,16 @@ impl Device {
         Self::launch(dir, signer, os_bundle("uboot-ab", &activate, None))
     }
 
+    /// [`Self::start`] under `auto`, with a runtime that declares `health`.
+    fn with_health() -> Self {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("avocadoctl.conf");
+        fs::write(&config, config_text("auto")).unwrap();
+        let health = serde_json::json!({ "units": ["app.service"] });
+        let bundle = os_bundle("uboot-ab", "true", None);
+        Self::launch_with(dir, Signer::new(), bundle, Some(health))
+    }
+
     /// A sorting-loader bundle whose first activation fails, leaving the marker
     /// activated with no runtime id. Its rollback touches `rolled-back`.
     fn with_failing_activation() -> Self {
@@ -254,6 +273,15 @@ impl Device {
     }
 
     fn launch(dir: TempDir, signer: Signer, bundle: Vec<u8>) -> Self {
+        Self::launch_with(dir, signer, bundle, None)
+    }
+
+    fn launch_with(
+        dir: TempDir,
+        signer: Signer,
+        bundle: Vec<u8>,
+        health: Option<serde_json::Value>,
+    ) -> Self {
         let base = dir.path().join("base");
         let config = dir.path().join("avocadoctl.conf");
 
@@ -265,7 +293,7 @@ impl Device {
 
         fs::create_dir_all(base.join("images")).unwrap();
         fs::write(base.join(format!("images/{BUNDLE_ID}.raw")), &bundle).unwrap();
-        let url = serve(repository(&signer, bundle));
+        let url = serve(repository(&signer, bundle, health));
 
         let socket_path = dir.path().join("avocadoctl.sock");
         let socket = format!("unix:{}", socket_path.display());
@@ -874,4 +902,143 @@ fn a_no_that_cannot_be_recorded_is_an_error() {
         "{out}"
     );
     assert!(out.contains("--no-reboot"), "{out}");
+}
+
+// ── A runtime that declares health ──────────────────────────────────────────
+
+/// `avocado build` writes `health` into the OS bundle and the manifest, so
+/// every OS update of such a runtime looks like this.
+#[test]
+fn a_no_is_kept_for_a_pending_runtime_that_declares_health() {
+    let device = Device::with_health();
+
+    let (ok, out) =
+        device.client_on_a_terminal(&["runtime", "add", "--url", &device.url], "n\n", 0);
+
+    assert!(ok, "{out}");
+    device.add(&[]);
+    assert_eq!(device.reboot_calls(), 0, "{out}");
+    for more in [false, true] {
+        let reply = device.varlink("Activate", serde_json::json!({ "id": RUNTIME_ID }), more);
+        assert!(!reply.contains("\"error\""), "more={more}: {reply}");
+    }
+    assert_eq!(device.reboot_calls(), 0);
+    succeeded(&device.client(&["runtime", "activate", RUNTIME_ID, "--reboot"]));
+    assert_eq!(device.reboot_calls(), 1);
+}
+
+// ── A choice that cannot be written ─────────────────────────────────────────
+
+/// What a full disk does to the next marker write: the temporary file cannot
+/// be created.
+fn break_marker_writes(base: &Path) {
+    fs::create_dir(base.join("pending-update.json.new")).unwrap();
+}
+
+#[test]
+fn a_no_at_the_prompt_that_cannot_be_written_is_an_error() {
+    let device = Device::start("auto");
+
+    let (ok, out) =
+        device.client_answering_late(&["runtime", "add", "--url", &device.url], "n\n", 0, || {
+            break_marker_writes(&device.base)
+        });
+
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("Could not record the declined reboot"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_no_reboot_that_cannot_be_written_is_an_error() {
+    let device = Device::start("auto");
+    device.add(&["--reboot"]);
+    break_marker_writes(&device.base);
+
+    let out = device.client(&["runtime", "activate", RUNTIME_ID, "--no-reboot"]);
+
+    assert!(!out.status.success(), "{out:?}");
+    for more in [false, true] {
+        let url = device.url.clone();
+        let reply = device.varlink(
+            "AddFromUrl",
+            serde_json::json!({ "url": url, "reboot": false }),
+            more,
+        );
+        assert!(reply.contains("\"error\""), "more={more}: {reply}");
+    }
+    assert_eq!(device.reboot_calls(), 1, "only the --reboot add");
+}
+
+#[test]
+fn a_no_reboot_the_direct_cli_cannot_write_is_an_error() {
+    let device = Device::start("auto");
+    device.add(&["--no-reboot"]);
+    device.add(&["--reboot"]);
+    break_marker_writes(&device.base);
+
+    let out = Command::new(binary())
+        .args(["runtime", "activate", RUNTIME_ID, "--no-reboot"])
+        .env("AVOCADO_TEST_MODE", "1")
+        .env("AVOCADO_BASE_DIR", &device.base)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success(), "{out:?}");
+}
+
+/// An explicit yes still reboots: a failed write only leaves an older no
+/// behind, which holds back a later re-send.
+#[test]
+fn a_reboot_flag_still_reboots_when_the_marker_cannot_be_written() {
+    let device = Device::start("auto");
+    device.add(&["--no-reboot"]);
+    break_marker_writes(&device.base);
+
+    device.add(&["--reboot"]);
+
+    assert_eq!(device.reboot_calls(), 1);
+}
+
+// ── What list and refresh show ──────────────────────────────────────────────
+
+fn listed(device: &Device) -> Vec<serde_json::Value> {
+    let out = succeeded(&device.client(&["--output", "json", "runtime", "list"]));
+    serde_json::from_str(&out).unwrap()
+}
+
+#[test]
+fn a_pending_reboot_with_no_runtime_id_is_shown_by_runtime_list() {
+    let device = Device::start("auto");
+    assert!(listed(&device)[0].get("rebootPending").is_none());
+    fs::write(
+        device.base.join("pending-update.json"),
+        r#"{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"activated"}"#,
+    )
+    .unwrap();
+
+    let table = succeeded(&device.client(&["runtime", "list"]));
+
+    assert!(table.contains("Reboot pending: an OS update"), "{table}");
+    assert_eq!(listed(&device)[0]["rebootPending"], true);
+}
+
+#[test]
+fn a_failed_rollback_is_shown_to_the_caller() {
+    let device = Device::failing_first_activation("false");
+    let out = device.client(&["runtime", "add", "--url", &device.url]);
+    assert!(!out.status.success(), "{out:?}");
+    const FAILED: &str = "rolling back an unfinished update failed";
+
+    let refreshed = succeeded(&device.client(&["refresh"]));
+    let status = succeeded(&device.client(&["status"]));
+    let table = succeeded(&device.client(&["runtime", "list"]));
+
+    assert!(refreshed.contains(FAILED), "{refreshed}");
+    assert!(status.contains(FAILED), "{status}");
+    assert!(table.contains(FAILED), "{table}");
+    let reason = listed(&device)[0]["rollbackFailed"].to_string();
+    assert!(reason.contains(FAILED), "{reason}");
 }

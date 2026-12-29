@@ -1002,26 +1002,27 @@ pub(crate) fn pending_reboot_runtime(base_dir: &Path) -> Option<String> {
 
 /// Record an explicit reboot choice in a pending update and answer the choice
 /// this call is decided by: the explicit one, else `Some(false)` when an
-/// earlier call declined the reboot. A marker that cannot be written only warns;
-/// the choice still holds for this call.
-pub(crate) fn remember_reboot_choice(base_dir: &Path, choice: Option<bool>) -> Option<bool> {
+/// earlier call declined the reboot. An error means the choice was not written;
+/// it still holds for this call.
+pub(crate) fn remember_reboot_choice(
+    base_dir: &Path,
+    choice: Option<bool>,
+) -> Result<Option<bool>, OsUpdateError> {
     let path = pending_update_path_in(base_dir);
     let PendingLoad::Present(mut pending) = load_pending_update_from(&path) else {
-        return choice;
+        return Ok(choice);
     };
     if pending.phase.effective() != Phase::Activated {
-        return choice;
+        return Ok(choice);
     }
     let Some(reboot) = choice else {
-        return pending.reboot_deferred.then_some(false);
+        return Ok(pending.reboot_deferred.then_some(false));
     };
     if pending.reboot_deferred == reboot {
         pending.reboot_deferred = !reboot;
-        if let Err(e) = write_pending_update_at(&pending, &path) {
-            eprintln!("    Warning: could not record the reboot choice: {e}");
-        }
+        write_pending_update_at(&pending, &path)?;
     }
-    choice
+    Ok(choice)
 }
 
 /// Refuse an OS update while an earlier one is still waiting on a boot: in the
