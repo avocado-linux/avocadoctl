@@ -94,18 +94,39 @@ fn message_streaming(message: &str) -> StreamHandle {
     (rx, handle)
 }
 
+/// What the reads of the `reboot` setting decided.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Setting {
+    pub policy: RebootPolicy,
+    /// A read found `manual` itself, not an unusable value decided like it.
+    pub manual_read: bool,
+}
+
+impl From<RebootPolicy> for Setting {
+    fn from(policy: RebootPolicy) -> Self {
+        Self {
+            policy,
+            manual_read: policy == RebootPolicy::Manual,
+        }
+    }
+}
+
 /// The `reboot` setting for one call, read from the file as it is now. A value
 /// that cannot be used is decided as `manual` rather than refusing the call:
 /// the update may never reach the reboot gate, and a typo in the confext that
 /// would fix itself must stay deliverable through the update path. The problem
 /// goes to the journal here and is returned for the caller's own log.
-fn decided_policy(config: &Config) -> (RebootPolicy, Option<String>) {
+fn decided_policy(config: &Config) -> (Setting, Option<String>) {
     let (policy, error) = config.decision_reboot_policy();
     let warning = error.map(|e| unusable_reboot_message(&e));
     if let Some(w) = &warning {
         eprintln!("✗ {w}");
     }
-    (policy, warning)
+    let setting = Setting {
+        policy,
+        manual_read: warning.is_none() && policy == RebootPolicy::Manual,
+    };
+    (setting, warning)
 }
 
 /// The setting for the reboot gate, read again once the apply is done. The
@@ -114,17 +135,25 @@ fn decided_policy(config: &Config) -> (RebootPolicy, Option<String>) {
 /// see no file. `manual` from either read defers.
 pub(crate) fn policy_for_gate(
     config: &Config,
-    before: (RebootPolicy, Option<String>),
-) -> (RebootPolicy, Option<String>) {
+    before: (Setting, Option<String>),
+) -> (Setting, Option<String>) {
     // An unusable value already decided `manual` and was reported.
     if before.1.is_some() {
         return before;
     }
     let (after, warning) = decided_policy(config);
-    match before.0 {
-        RebootPolicy::Manual => (RebootPolicy::Manual, warning),
-        RebootPolicy::Auto => (after, warning),
-    }
+    let policy = match before.0.policy {
+        RebootPolicy::Manual => RebootPolicy::Manual,
+        RebootPolicy::Auto => after.policy,
+    };
+    let manual_read = before.0.manual_read || after.manual_read;
+    (
+        Setting {
+            policy,
+            manual_read,
+        },
+        warning,
+    )
 }
 
 /// What an operator reads when the `reboot` setting could not be used. It names
@@ -150,7 +179,7 @@ fn with_policy_warning(mut result: ApplyResult, warning: Option<String>) -> Appl
 /// the pending runtime is applied again.
 pub(crate) fn gate_override(
     base_dir: &Path,
-    policy: RebootPolicy,
+    setting: Setting,
     request: RebootRequest,
 ) -> Option<bool> {
     let explicit = if request.prompt_follows {
@@ -158,10 +187,7 @@ pub(crate) fn gate_override(
     } else {
         request.reboot
     };
-    let record = match (explicit, policy) {
-        (None, RebootPolicy::Manual) => Some(false),
-        _ => explicit,
-    };
+    let record = explicit.or(setting.manual_read.then_some(false));
     let decided = crate::os_update::remember_reboot_choice(base_dir, record);
     if request.prompt_follows {
         Some(false)
@@ -190,12 +216,14 @@ fn reboot_message(policy: RebootPolicy, override_reboot: Option<bool>, applied: 
 /// and `manual` leaves the device running.
 fn request_os_reboot(
     base_dir: &Path,
-    policy: RebootPolicy,
+    setting: impl Into<Setting>,
     request: impl Into<RebootRequest>,
     host: &impl RebootHost,
     applied: &str,
 ) -> ApplyResult {
-    let override_reboot = gate_override(base_dir, policy, request.into());
+    let setting = setting.into();
+    let policy = setting.policy;
+    let override_reboot = gate_override(base_dir, setting, request.into());
     reboot::finish_os_apply(policy, override_reboot, false, || false, host);
     ApplyResult {
         log: vec![reboot_message(policy, override_reboot, applied)],
@@ -208,7 +236,7 @@ fn request_os_reboot(
 fn apply_update_outcome(
     base_dir: &Path,
     outcome: UpdateOutcome,
-    policy: RebootPolicy,
+    policy: impl Into<Setting>,
     request: impl Into<RebootRequest>,
     host: &impl RebootHost,
     on_activated: impl FnOnce(Option<TrialRefresh>) -> Result<Vec<String>, AvocadoError>,
@@ -242,11 +270,13 @@ fn apply_update_outcome(
 /// before an `auto` reboot takes the daemon down.
 fn reboot_streaming(
     base_dir: &Path,
-    policy: RebootPolicy,
+    setting: impl Into<Setting>,
     request: impl Into<RebootRequest>,
     applied: &str,
 ) -> StreamHandle {
-    let override_reboot = gate_override(base_dir, policy, request.into());
+    let setting = setting.into();
+    let policy = setting.policy;
+    let override_reboot = gate_override(base_dir, setting, request.into());
     let msg = reboot_message(policy, override_reboot, applied);
     let (tx, rx) = mpsc::sync_channel(4);
     let handle = thread::spawn(move || {
@@ -306,7 +336,7 @@ pub fn add_from_url_streaming(
 fn stream_update_outcome(
     base_dir: &Path,
     outcome: UpdateOutcome,
-    policy: RebootPolicy,
+    policy: impl Into<Setting>,
     request: impl Into<RebootRequest>,
     on_activated: impl FnOnce(Option<TrialRefresh>) -> StreamHandle,
 ) -> RebootStream {
@@ -2095,12 +2125,7 @@ mod effective_reboot_policy_tests {
             assert!(reported.contains(needle), "{needle} missing: {reported}");
         }
         assert!(reported.contains("reboot when ready"), "{reported}");
-        // Only the deferral `manual` made is added to the marker.
-        let after = crate::os_update::read_pending_update_from(&marker).unwrap();
-        assert!(after.reboot_deferred);
-        assert_eq!(after.runtime_id.as_deref(), Some("rt-pending"));
-        assert_ne!(std::fs::read(&marker).unwrap(), before);
-        let before = std::fs::read(&marker).unwrap();
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
 
         let (rx, handle, reboot_required) = activate_runtime_streaming("rt-pending", None, &config)
             .unwrap()

@@ -799,3 +799,16 @@ fn the_direct_cli_refuses_the_active_runtime_while_another_is_pending() {
 
     assert!(!out.status.success(), "{out:?}");
 }
+
+/// A typo in the setting defers like `manual`, but only for the call that read
+/// it: once the value is fixed, the pending runtime may reboot again.
+#[test]
+fn an_unusable_setting_is_not_remembered_as_a_deferral() {
+    let device = Device::start("later");
+    device.add(&[]);
+    fs::write(&device.config, config_text("auto")).unwrap();
+
+    let stdout = succeeded(&device.client(&["runtime", "activate", RUNTIME_ID]));
+
+    assert_eq!(device.reboot_calls(), 1, "{stdout}");
+}

@@ -171,20 +171,25 @@ fn decided_reboot_policy(
     config: &Config,
     output: &OutputManager,
     cmd: &str,
-) -> (crate::config::RebootPolicy, Option<String>) {
+) -> (crate::service::runtime::Setting, Option<String>) {
     let (policy, error) = config.decision_reboot_policy();
     let warning = error.map(|e| crate::service::runtime::unusable_reboot_message(&e));
     if let Some(w) = &warning {
         output.error(cmd, w);
     }
-    (policy, warning)
+    let manual_read = warning.is_none() && policy == crate::config::RebootPolicy::Manual;
+    let setting = crate::service::runtime::Setting {
+        policy,
+        manual_read,
+    };
+    (setting, warning)
 }
 
 /// Decide and perform the reboot after a successful OS apply.
 fn finish_os_apply(
     matches: &ArgMatches,
     config: &Config,
-    before: (crate::config::RebootPolicy, Option<String>),
+    before: (crate::service::runtime::Setting, Option<String>),
     output: &OutputManager,
     cmd: &str,
 ) {
@@ -193,7 +198,7 @@ fn finish_os_apply(
         std::io::stdout().is_terminal(),
         output.is_json(),
     );
-    let (policy, _warning) = crate::service::runtime::policy_for_gate(config, before);
+    let (setting, _warning) = crate::service::runtime::policy_for_gate(config, before);
     let base_dir = config.get_avocado_base_dir();
     let base_path = Path::new(&base_dir);
     let flag = reboot_override(matches);
@@ -203,10 +208,10 @@ fn finish_os_apply(
         reboot: flag,
         prompt_follows: will_ask,
     };
-    let decided = crate::service::runtime::gate_override(base_path, policy, request);
+    let decided = crate::service::runtime::gate_override(base_path, setting, request);
     let choice = if will_ask { None } else { decided };
     let outcome = crate::reboot::finish_os_apply(
-        policy,
+        setting.policy,
         choice,
         interactive,
         || match ask_reboot_now() {
