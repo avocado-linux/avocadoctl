@@ -306,8 +306,13 @@ pub(crate) fn finish_client_apply(
                 if let Err(e) = decline() {
                     output.error(
                         operation,
-                        &format!("Could not record the declined reboot: {e}"),
+                        &format!(
+                            "Could not record the declined reboot: {e}. A re-send of this \
+                             update may reboot the device; record the choice with \
+                             'avocadoctl runtime activate <id> --no-reboot'."
+                        ),
                     );
+                    std::process::exit(1);
                 }
             }
             output.success(

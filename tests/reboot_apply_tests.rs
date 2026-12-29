@@ -354,6 +354,18 @@ impl Device {
         input: &str,
         reboot_status: u8,
     ) -> (bool, String) {
+        self.client_answering_late(args, input, reboot_status, || {})
+    }
+
+    /// [`Self::client_on_a_terminal`], running `at_prompt` once the prompt is
+    /// up and before the answer is typed.
+    fn client_answering_late(
+        &self,
+        args: &[&str],
+        input: &str,
+        reboot_status: u8,
+        at_prompt: impl FnOnce(),
+    ) -> (bool, String) {
         use std::os::fd::{FromRawFd, OwnedFd};
         use std::os::unix::fs::PermissionsExt;
         let bin = self.path(&format!("client-bin-{reboot_status}"));
@@ -393,11 +405,19 @@ impl Device {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
-        master.write_all(input.as_bytes()).unwrap();
         let mut child = command.spawn().expect("run client");
         // The command holds the slave end; reading would not end while it does.
         drop(command);
         let mut output = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !String::from_utf8_lossy(&output).contains("Reboot now?") {
+            match master.read(&mut chunk) {
+                Ok(n) if n > 0 => output.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+        }
+        at_prompt();
+        master.write_all(input.as_bytes()).unwrap();
         // Reading a terminal whose other end closed ends in an error.
         let _ = master.read_to_end(&mut output);
         let status = child.wait().unwrap();
@@ -811,4 +831,47 @@ fn an_unusable_setting_is_not_remembered_as_a_deferral() {
     let stdout = succeeded(&device.client(&["runtime", "activate", RUNTIME_ID]));
 
     assert_eq!(device.reboot_calls(), 1, "{stdout}");
+}
+
+fn hold_update_lock(base: &Path) -> fs::File {
+    let lock = fs::File::create(base.join(".update.lock")).unwrap();
+    lock.try_lock().unwrap();
+    lock
+}
+
+#[test]
+fn a_no_while_the_update_lock_is_briefly_busy_is_still_recorded() {
+    let device = Device::start("auto");
+    let base = device.base.clone();
+
+    let (ok, out) =
+        device.client_answering_late(&["runtime", "add", "--url", &device.url], "n\n", 0, || {
+            let lock = hold_update_lock(&base);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                drop(lock);
+            });
+        });
+
+    assert!(ok, "{out}");
+    device.add(&[]);
+    assert_eq!(device.reboot_calls(), 0, "{out}");
+}
+
+#[test]
+fn a_no_that_cannot_be_recorded_is_an_error() {
+    let device = Device::start("auto");
+    let held = std::cell::RefCell::new(None);
+
+    let (ok, out) =
+        device.client_answering_late(&["runtime", "add", "--url", &device.url], "n\n", 0, || {
+            *held.borrow_mut() = Some(hold_update_lock(&device.base))
+        });
+
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("Could not record the declined reboot"),
+        "{out}"
+    );
+    assert!(out.contains("--no-reboot"), "{out}");
 }

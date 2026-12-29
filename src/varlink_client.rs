@@ -429,6 +429,9 @@ pub fn print_runtimes(
     println!("Total: {} runtime(s)", runtimes.len());
 }
 
+const DECLINE_ATTEMPTS: u32 = 10;
+const DECLINE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Tell the daemon the operator answered no, by applying the pending runtime
 /// again with `reboot: false`, so that a later re-send does not reboot.
 pub fn decline_reboot(address: &str, output: &OutputManager) -> Result<(), String> {
@@ -441,11 +444,22 @@ pub fn decline_reboot(address: &str, output: &OutputManager) -> Result<(), Strin
     else {
         return Err("no runtime is pending".to_string());
     };
-    client
-        .activate(pending.id, Some(false), None)
-        .call()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    // The daemon refuses while another request holds the update lock, so give
+    // one that is only passing through time to let go.
+    let mut attempt = 1;
+    loop {
+        match client
+            .activate(pending.id.clone(), Some(false), None)
+            .call()
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if attempt == DECLINE_ATTEMPTS => {
+                return Err(humanize_rpc_error(&e.to_string()))
+            }
+            Err(_) => std::thread::sleep(DECLINE_RETRY_DELAY),
+        }
+        attempt += 1;
+    }
 }
 
 /// The `Reboot pending: ...` line for the runtime flagged `pendingReboot`, or
