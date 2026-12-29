@@ -302,6 +302,42 @@ impl Device {
         self.base.parent().unwrap().join(name)
     }
 
+    /// A staged runtime that needs the OS bundle, so activating it applies it.
+    fn stage_os_runtime(&self) {
+        let dir = self.base.join("runtimes").join(RUNTIME_ID);
+        fs::create_dir_all(&dir).unwrap();
+        let bundle = fs::read(self.base.join(format!("images/{BUNDLE_ID}.raw"))).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            manifest_json(RUNTIME_ID, Some(&bundle)),
+        )
+        .unwrap();
+    }
+
+    /// One varlink call on the daemon socket, the way an agent makes it. With
+    /// `more` the daemon takes its streaming path. Returns the last reply.
+    fn varlink(&self, method: &str, parameters: serde_json::Value, more: bool) -> String {
+        let mut socket =
+            std::os::unix::net::UnixStream::connect(self.path("avocadoctl.sock")).unwrap();
+        let call = serde_json::json!({
+            "method": format!("org.avocado.Runtimes.{method}"),
+            "parameters": parameters,
+            "more": more,
+        });
+        socket.write_all(call.to_string().as_bytes()).unwrap();
+        socket.write_all(&[0]).unwrap();
+        let mut replies = std::io::BufReader::new(socket);
+        loop {
+            let mut reply = Vec::new();
+            std::io::BufRead::read_until(&mut replies, 0, &mut reply).unwrap();
+            assert_eq!(reply.pop(), Some(0), "connection closed early");
+            let value: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+            if value["continues"] != true {
+                return value.to_string();
+            }
+        }
+    }
+
     /// Runs the client with a terminal on stdin and stdout, typing `input` at
     /// the prompt. `reboot` on the client's PATH exits with `reboot_status`.
     fn client_on_a_terminal(
@@ -537,29 +573,45 @@ fn a_pending_reboot_with_no_runtime_id_is_shown_and_refuses_another_runtime() {
     assert!(!device.base.join("active").exists(), "nothing was switched");
 }
 
+/// The answer is typed at the client's prompt; nothing may be remembered unless
+/// it is a "no".
 #[test]
-fn the_direct_cli_refuses_the_active_runtime_while_another_is_pending() {
-    let dir = TempDir::new().unwrap();
-    let runtime = dir.path().join("runtimes").join(OTHER_ID);
-    fs::create_dir_all(&runtime).unwrap();
-    fs::write(runtime.join("manifest.json"), manifest_json(OTHER_ID, None)).unwrap();
-    std::os::unix::fs::symlink(&runtime, dir.path().join("active")).unwrap();
-    fs::write(
-        dir.path().join("pending-update.json"),
-        format!(
-            r#"{{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"activated","runtime_id":"{RUNTIME_ID}"}}"#
-        ),
-    )
-    .unwrap();
+fn a_no_at_the_prompt_is_remembered() {
+    let device = Device::start("auto");
 
-    let out = Command::new(binary())
-        .args(["runtime", "activate", OTHER_ID])
-        .env("AVOCADO_TEST_MODE", "1")
-        .env("AVOCADO_BASE_DIR", dir.path())
-        .output()
-        .unwrap();
+    let (ok, out) =
+        device.client_on_a_terminal(&["runtime", "add", "--url", &device.url], "n\n", 0);
 
-    assert!(!out.status.success(), "{out:?}");
+    assert!(ok, "{out}");
+    assert!(out.contains("Reboot now?"), "{out}");
+    let stdout = device.add(&[]);
+    assert_eq!(device.reboot_calls(), 0, "{stdout}");
+}
+
+#[test]
+fn a_prompt_that_gets_no_answer_is_not_remembered() {
+    let device = Device::start("auto");
+
+    // End of input, as a terminal that goes away gives.
+    let (ok, out) =
+        device.client_on_a_terminal(&["runtime", "add", "--url", &device.url], "\x04", 0);
+
+    assert!(ok, "{out}");
+    let stdout = device.add(&[]);
+    assert_eq!(device.reboot_calls(), 1, "{stdout}");
+}
+
+#[test]
+fn a_yes_whose_reboot_fails_is_an_error_and_is_not_remembered_as_a_no() {
+    let device = Device::start("auto");
+
+    let (ok, out) =
+        device.client_on_a_terminal(&["runtime", "add", "--url", &device.url], "y\n", 1);
+
+    assert!(!ok, "{out}");
+    assert!(!out.contains("Rebooting to activate"), "{out}");
+    let stdout = device.add(&[]);
+    assert_eq!(device.reboot_calls(), 1, "{stdout}");
 }
 
 #[test]
@@ -612,45 +664,76 @@ fn an_apply_still_running_is_neither_reported_nor_rolled_back() {
     assert_eq!(device.reboot_calls(), 0);
 }
 
-/// The answer is typed at the client's prompt; nothing may be remembered unless
-/// it is a "no".
 #[test]
-fn a_no_at_the_prompt_is_remembered() {
-    let device = Device::start("auto");
+fn manual_set_during_a_streamed_activation_defers_the_reboot() {
+    let device = Device::start_with("auto", Some("manual"));
+    device.stage_os_runtime();
 
-    let (ok, out) =
-        device.client_on_a_terminal(&["runtime", "add", "--url", &device.url], "n\n", 0);
+    let stdout = succeeded(&device.client(&["runtime", "activate", RUNTIME_ID]));
 
-    assert!(ok, "{out}");
-    assert!(out.contains("Reboot now?"), "{out}");
-    let stdout = device.add(&[]);
+    assert!(says_pending(&stdout), "{stdout}");
     assert_eq!(device.reboot_calls(), 0, "{stdout}");
 }
 
 #[test]
-fn a_prompt_that_gets_no_answer_is_not_remembered() {
-    let device = Device::start("auto");
+fn manual_set_during_a_batch_activation_defers_the_reboot() {
+    let device = Device::start_with("auto", Some("manual"));
+    device.stage_os_runtime();
 
-    // End of input, as a terminal that goes away gives.
-    let (ok, out) =
-        device.client_on_a_terminal(&["runtime", "add", "--url", &device.url], "\x04", 0);
+    let reply = device.varlink("Activate", serde_json::json!({ "id": RUNTIME_ID }), false);
 
-    assert!(ok, "{out}");
-    let stdout = device.add(&[]);
-    assert_eq!(device.reboot_calls(), 1, "{stdout}");
+    assert!(reply.contains("\"rebootRequired\":true"), "{reply}");
+    assert_eq!(device.reboot_calls(), 0, "{reply}");
 }
 
 #[test]
-fn a_yes_whose_reboot_fails_is_an_error_and_is_not_remembered_as_a_no() {
+fn manual_set_during_a_batch_add_defers_the_reboot() {
+    let device = Device::start_with("auto", Some("manual"));
+
+    let reply = device.varlink(
+        "AddFromUrl",
+        serde_json::json!({ "url": device.url }),
+        false,
+    );
+
+    assert!(reply.contains("\"rebootRequired\":true"), "{reply}");
+    assert_eq!(device.reboot_calls(), 0, "{reply}");
+}
+
+#[test]
+fn a_batch_re_send_keeps_the_declined_reboot() {
     let device = Device::start("auto");
+    let url = device.url.clone();
+    device.varlink(
+        "AddFromUrl",
+        serde_json::json!({ "url": url, "reboot": false }),
+        false,
+    );
 
-    let (ok, out) =
-        device.client_on_a_terminal(&["runtime", "add", "--url", &device.url], "y\n", 1);
+    let reply = device.varlink("AddFromUrl", serde_json::json!({ "url": url }), false);
 
-    assert!(!ok, "{out}");
-    assert!(!out.contains("Rebooting to activate"), "{out}");
-    let stdout = device.add(&[]);
-    assert_eq!(device.reboot_calls(), 1, "{stdout}");
+    assert!(reply.contains("\"rebootRequired\":true"), "{reply}");
+    assert_eq!(device.reboot_calls(), 0, "{reply}");
+}
+
+#[test]
+fn an_unnamed_pending_reboot_refuses_activating_the_active_runtime() {
+    let device = Device::start("auto");
+    std::os::unix::fs::symlink(
+        device.base.join("runtimes").join(OTHER_ID),
+        device.base.join("active"),
+    )
+    .unwrap();
+    fs::write(
+        device.base.join("pending-update.json"),
+        r#"{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"activated"}"#,
+    )
+    .unwrap();
+
+    for more in [false, true] {
+        let reply = device.varlink("Activate", serde_json::json!({ "id": OTHER_ID }), more);
+        assert!(reply.contains("RebootPending"), "more={more}: {reply}");
+    }
 }
 
 /// The confext that says `manual` can be unmerged when the pending runtime is
@@ -665,4 +748,29 @@ fn a_reboot_deferred_by_manual_stays_deferred_without_the_setting() {
 
     assert!(says_pending(&stdout), "{stdout}");
     assert_eq!(device.reboot_calls(), 0, "{stdout}");
+}
+
+#[test]
+fn the_direct_cli_refuses_the_active_runtime_while_another_is_pending() {
+    let dir = TempDir::new().unwrap();
+    let runtime = dir.path().join("runtimes").join(OTHER_ID);
+    fs::create_dir_all(&runtime).unwrap();
+    fs::write(runtime.join("manifest.json"), manifest_json(OTHER_ID, None)).unwrap();
+    std::os::unix::fs::symlink(&runtime, dir.path().join("active")).unwrap();
+    fs::write(
+        dir.path().join("pending-update.json"),
+        format!(
+            r#"{{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"activated","runtime_id":"{RUNTIME_ID}"}}"#
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(binary())
+        .args(["runtime", "activate", OTHER_ID])
+        .env("AVOCADO_TEST_MODE", "1")
+        .env("AVOCADO_BASE_DIR", dir.path())
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success(), "{out:?}");
 }
