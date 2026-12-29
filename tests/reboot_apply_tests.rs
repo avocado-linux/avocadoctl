@@ -444,3 +444,28 @@ fn a_pending_reboot_with_no_runtime_id_is_shown_and_refuses_another_runtime() {
     assert!(stderr.contains("Reboot pending"), "{stderr}");
     assert!(!device.base.join("active").exists(), "nothing was switched");
 }
+
+#[test]
+fn the_direct_cli_refuses_the_active_runtime_while_another_is_pending() {
+    let dir = TempDir::new().unwrap();
+    let runtime = dir.path().join("runtimes").join(OTHER_ID);
+    fs::create_dir_all(&runtime).unwrap();
+    fs::write(runtime.join("manifest.json"), manifest_json(OTHER_ID, None)).unwrap();
+    std::os::unix::fs::symlink(&runtime, dir.path().join("active")).unwrap();
+    fs::write(
+        dir.path().join("pending-update.json"),
+        format!(
+            r#"{{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","phase":"activated","runtime_id":"{RUNTIME_ID}"}}"#
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(binary())
+        .args(["runtime", "activate", OTHER_ID])
+        .env("AVOCADO_TEST_MODE", "1")
+        .env("AVOCADO_BASE_DIR", dir.path())
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success(), "{out:?}");
+}

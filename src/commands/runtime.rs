@@ -502,9 +502,7 @@ fn handle_activate(matches: &ArgMatches, config: &Config, output: &OutputManager
 
     let short_id = &matched.id[..8.min(matched.id.len())];
 
-    let pending_here =
-        crate::os_update::pending_reboot_runtime(base_path).as_deref() == Some(&matched.id);
-    if is_active && !pending_here {
+    if is_active && crate::os_update::pending_reboot(base_path).is_none() {
         output.info(
             "Runtime Activate",
             &format!(
