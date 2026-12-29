@@ -1,0 +1,370 @@
+//! The reboot decision of a real OS apply: a `serve` daemon fetches a runtime
+//! with a small OS bundle from a TUF repository on localhost, applies it, and a
+//! recording `reboot` first on PATH shows whether the device would have rebooted.
+
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use tempfile::TempDir;
+
+const RUNTIME_ID: &str = "2f0f6a1e-6e2a-4c0e-9b86-1d8a3c5e7a10";
+const OTHER_ID: &str = "9c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+const BUNDLE_ID: &str = "7d3b1a90-2c4e-4f6a-8b0d-1e3f5a7c9d21";
+const EXPIRES: &str = "2030-01-01T00:00:00Z";
+
+fn binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_avocadoctl"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+// ── Repository ──────────────────────────────────────────────────────────────
+
+struct Signer {
+    keys: ed25519_compact::KeyPair,
+    public: String,
+    id: String,
+}
+
+impl Signer {
+    fn new() -> Self {
+        let keys = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new([7; 32]));
+        let public = hex(keys.pk.as_ref());
+        let id = sha256(
+            format!(
+                r#"{{"keytype":"ed25519","keyval":{{"public":"{public}"}},"scheme":"ed25519"}}"#
+            )
+            .as_bytes(),
+        );
+        Signer { keys, public, id }
+    }
+
+    fn sign(&self, signed: serde_json::Value) -> Vec<u8> {
+        let canonical = serde_json::to_string(&signed).unwrap();
+        let sig = hex(self.keys.sk.sign(canonical.as_bytes(), None).as_ref());
+        serde_json::to_vec(&serde_json::json!({
+            "signatures": [{ "keyid": self.id, "sig": sig }],
+            "signed": signed,
+        }))
+        .unwrap()
+    }
+
+    fn root(&self) -> Vec<u8> {
+        let role = serde_json::json!({ "keyids": [&self.id], "threshold": 1 });
+        self.sign(serde_json::json!({
+            "_type": "root",
+            "consistent_snapshot": false,
+            "expires": EXPIRES,
+            "keys": { &self.id: {
+                "keytype": "ed25519",
+                "keyval": { "public": self.public },
+                "scheme": "ed25519"
+            } },
+            "roles": { "root": role, "snapshot": role, "targets": role, "timestamp": role },
+            "spec_version": "1.0.0",
+            "version": 1
+        }))
+    }
+}
+
+fn file_meta(bytes: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "hashes": { "sha256": sha256(bytes) },
+        "length": bytes.len(),
+        "version": 1
+    })
+}
+
+/// An `.aos` with no artifacts, so nothing is written to a block device:
+/// `activate` is the only step that touches the machine.
+fn os_bundle(activate: &str) -> Vec<u8> {
+    let bundle = serde_json::json!({
+        "format_version": 1,
+        "platform": "test",
+        "architecture": "x86_64",
+        "os_build_id": "not-the-running-os",
+        "update": {
+            "strategy": "uboot-ab",
+            "slot_detection": { "type": "command", "command": ["echo", "a"] },
+            "artifacts": [],
+            "activate": [{ "type": "command", "command": ["sh", "-c", activate] }]
+        }
+    })
+    .to_string();
+    let mut header = tar::Header::new_gnu();
+    header.set_size(bundle.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    let mut archive = tar::Builder::new(Vec::new());
+    archive
+        .append_data(&mut header, "bundle.json", bundle.as_bytes())
+        .unwrap();
+    zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap()
+}
+
+fn manifest_json(id: &str, bundle: Option<&[u8]>) -> String {
+    let mut manifest = serde_json::json!({
+        "manifest_version": 2,
+        "id": id,
+        "built_at": "2026-01-01T00:00:00Z",
+        "runtime": { "name": "dev", "version": "2.0.0" },
+        "extensions": []
+    });
+    if let Some(bundle) = bundle {
+        manifest["os_bundle"] = serde_json::json!({
+            "image_id": BUNDLE_ID,
+            "sha256": sha256(bundle),
+            "os_build_id": "not-the-running-os",
+        });
+    }
+    manifest.to_string()
+}
+
+fn repository(signer: &Signer, bundle: Vec<u8>) -> HashMap<String, Vec<u8>> {
+    let manifest = manifest_json(RUNTIME_ID, Some(&bundle)).into_bytes();
+    let bundle_name = format!("{BUNDLE_ID}.raw");
+    let target = |bytes: &[u8]| serde_json::json!({ "hashes": { "sha256": sha256(bytes) }, "length": bytes.len() });
+    let targets = signer.sign(serde_json::json!({
+        "_type": "targets",
+        "expires": EXPIRES,
+        "spec_version": "1.0.0",
+        "targets": { "manifest.json": target(&manifest), &bundle_name: target(&bundle) },
+        "version": 1
+    }));
+    let snapshot = signer.sign(serde_json::json!({
+        "_type": "snapshot",
+        "expires": EXPIRES,
+        "spec_version": "1.0.0",
+        "meta": { "targets.json": file_meta(&targets) },
+        "version": 1
+    }));
+    let timestamp = signer.sign(serde_json::json!({
+        "_type": "timestamp",
+        "expires": EXPIRES,
+        "spec_version": "1.0.0",
+        "meta": { "snapshot.json": file_meta(&snapshot) },
+        "version": 1
+    }));
+    HashMap::from([
+        ("/metadata/timestamp.json".to_string(), timestamp),
+        ("/metadata/snapshot.json".to_string(), snapshot),
+        ("/metadata/targets.json".to_string(), targets),
+        ("/targets/manifest.json".to_string(), manifest),
+        (format!("/targets/{bundle_name}"), bundle),
+    ])
+}
+
+fn serve(files: HashMap<String, Vec<u8>>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut request = [0u8; 4096];
+            let n = sock.read(&mut request).unwrap_or(0);
+            let head = String::from_utf8_lossy(&request[..n]).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("");
+            let (status, body) = match files.get(path) {
+                Some(body) => ("200 OK", body.as_slice()),
+                None => ("404 Not Found", b"".as_slice()),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes());
+            let _ = sock.write_all(body);
+        }
+    });
+    url
+}
+
+// ── Device ──────────────────────────────────────────────────────────────────
+
+struct Device {
+    daemon: Child,
+    socket: String,
+    base: PathBuf,
+    config: PathBuf,
+    reboot_log: PathBuf,
+    url: String,
+    _dir: TempDir,
+}
+
+fn config_text(policy: &str) -> String {
+    format!("[avocado.update]\nreboot = \"{policy}\"\n")
+}
+
+impl Device {
+    fn start(policy: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().join("base");
+        let config = dir.path().join("avocadoctl.conf");
+        fs::write(&config, config_text(policy)).unwrap();
+
+        let signer = Signer::new();
+        fs::create_dir_all(base.join("metadata")).unwrap();
+        fs::write(base.join("metadata/root.json"), signer.root()).unwrap();
+        let other = base.join("runtimes").join(OTHER_ID);
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("manifest.json"), manifest_json(OTHER_ID, None)).unwrap();
+
+        let url = serve(repository(&signer, os_bundle("true")));
+
+        let socket_path = dir.path().join("avocadoctl.sock");
+        let socket = format!("unix:{}", socket_path.display());
+        let reboot_log = dir.path().join("reboot.log");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let path = format!(
+            "{}:{}",
+            fixtures.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let daemon = Command::new(binary())
+            .args(["-c", config.to_str().unwrap(), "serve", "--address"])
+            .arg(&socket)
+            .env("AVOCADO_TEST_MODE", "1")
+            .env("AVOCADO_TEST_TMPDIR", dir.path())
+            .env("AVOCADO_BASE_DIR", &base)
+            .env("AVOCADO_EXTENSIONS_PATH", dir.path().join("extensions"))
+            .env("REBOOT_LOG", &reboot_log)
+            .env("PATH", path)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn daemon");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !socket_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(socket_path.exists(), "daemon socket should appear");
+
+        Device {
+            daemon,
+            socket,
+            base,
+            config,
+            reboot_log,
+            url,
+            _dir: dir,
+        }
+    }
+
+    fn client(&self, args: &[&str]) -> Output {
+        Command::new(binary())
+            .args(["--socket", &self.socket])
+            .args(args)
+            .env_remove("AVOCADO_TEST_MODE")
+            .env("AVOCADO_BASE_DIR", &self.base)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run client")
+    }
+
+    fn add(&self, extra: &[&str]) -> String {
+        let mut args = vec!["runtime", "add", "--url", self.url.as_str()];
+        args.extend_from_slice(extra);
+        succeeded(&self.client(&args))
+    }
+
+    fn marker(&self) -> Vec<u8> {
+        fs::read(self.base.join("pending-update.json")).expect("pending-update marker")
+    }
+
+    fn reboot_calls(&self) -> usize {
+        fs::read_to_string(&self.reboot_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+    }
+}
+
+fn succeeded(out: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
+fn says_pending(stdout: &str) -> bool {
+    stdout.contains("A reboot is pending; reboot to activate the new OS.")
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_os_update_under_auto_reboots_once_and_a_refresh_leaves_it_pending() {
+    let device = Device::start("auto");
+
+    let stdout = device.add(&[]);
+
+    assert_eq!(device.reboot_calls(), 1, "{stdout}");
+    let marker = device.marker();
+    succeeded(&device.client(&["refresh"]));
+    assert_eq!(
+        device.marker(),
+        marker,
+        "refresh must not decide the update"
+    );
+    assert_eq!(device.reboot_calls(), 1);
+}
+
+#[test]
+fn an_os_update_under_manual_stays_pending_across_a_refresh() {
+    let device = Device::start("auto");
+    // Written after the daemon loaded its configuration.
+    fs::write(&device.config, config_text("manual")).unwrap();
+
+    let stdout = device.add(&[]);
+
+    assert!(says_pending(&stdout), "{stdout}");
+    let marker = device.marker();
+    succeeded(&device.client(&["refresh"]));
+    assert_eq!(
+        device.marker(),
+        marker,
+        "refresh must not decide the update"
+    );
+    assert_eq!(device.reboot_calls(), 0);
+
+    let out = device.client(&["runtime", "activate", OTHER_ID]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr.contains("Reboot pending (runtime:"), "{stderr}");
+}
+
+#[test]
+fn no_reboot_defers_an_os_update_under_auto() {
+    let device = Device::start("auto");
+
+    let stdout = device.add(&["--no-reboot"]);
+
+    assert!(says_pending(&stdout), "{stdout}");
+    assert_eq!(device.reboot_calls(), 0);
+}
+
+#[test]
+fn reboot_flag_reboots_an_os_update_under_manual() {
+    let device = Device::start("manual");
+
+    device.add(&["--reboot"]);
+
+    assert_eq!(device.reboot_calls(), 1);
+}
