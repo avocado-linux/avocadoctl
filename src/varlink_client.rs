@@ -441,8 +441,9 @@ pub fn pending_reboot_line(runtimes: &[vl_rt::Runtime]) -> Option<String> {
 }
 
 /// The lines `status` prints for the runtimes: the active runtime with its
-/// build ids, and the pending line.
-pub fn runtime_status_lines(runtimes: &[vl_rt::Runtime]) -> Vec<String> {
+/// build ids, and the pending line. `reboot_pending` covers a pending update
+/// that names no runtime, so no entry is flagged.
+pub fn runtime_status_lines(runtimes: &[vl_rt::Runtime], reboot_pending: bool) -> Vec<String> {
     let mut lines = Vec::new();
     let active = runtimes.iter().find(|r| r.active);
     if let Some(active) = active {
@@ -452,7 +453,10 @@ pub fn runtime_status_lines(runtimes: &[vl_rt::Runtime]) -> Vec<String> {
             active.runtime.name, active.runtime.version
         ));
     }
-    lines.extend(pending_reboot_line(runtimes));
+    lines.extend(
+        pending_reboot_line(runtimes)
+            .or_else(|| reboot_pending.then(|| "Reboot pending: an OS update".to_string())),
+    );
     if let Some(active) = active {
         if let Some(ref id) = active.osBuildId {
             lines.push(format!("Rootfs Build ID:    {id}"));
@@ -727,16 +731,19 @@ mod guard_status_tests {
 
     #[test]
     fn guard_status_prints_the_pending_line_with_no_active_runtime() {
-        let lines = runtime_status_lines(&[rt("bbbbbbbb2222", false, true)]);
+        let lines = runtime_status_lines(&[rt("bbbbbbbb2222", false, true)], false);
         assert_eq!(lines, vec!["Reboot pending: avocado 2.0.0 (bbbbbbbb)"]);
     }
 
     #[test]
     fn guard_status_keeps_the_active_runtime_lines_and_pending_line() {
-        let lines = runtime_status_lines(&[
-            rt("aaaaaaaa1111", true, false),
-            rt("bbbbbbbb2222", false, true),
-        ]);
+        let lines = runtime_status_lines(
+            &[
+                rt("aaaaaaaa1111", true, false),
+                rt("bbbbbbbb2222", false, true),
+            ],
+            false,
+        );
         assert_eq!(
             lines,
             vec![
@@ -749,7 +756,7 @@ mod guard_status_tests {
 
     #[test]
     fn guard_status_prints_nothing_without_active_or_pending() {
-        assert!(runtime_status_lines(&[rt("aaaaaaaa1111", false, false)]).is_empty());
+        assert!(runtime_status_lines(&[rt("aaaaaaaa1111", false, false)], false).is_empty());
     }
 }
 

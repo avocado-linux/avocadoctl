@@ -27,7 +27,9 @@ type Runtime (
 )
 
 # List all available runtimes
-method List() -> (runtimes: []Runtime)
+method List() -> (runtimes: []Runtime,
+    # true while an OS update waits on a reboot, also when no runtime carries pendingReboot
+    rebootPending: ?bool)
 
 # Add a runtime from a TUF repository URL (authToken: optional bearer token for protected endpoints)
 # Supports streaming: client may set more=true to receive per-message progress

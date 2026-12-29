@@ -700,7 +700,8 @@ fn main() {
 
             // Show active runtime OS release info
             if let Ok(reply) = rt_client.list().call() {
-                for line in varlink_client::runtime_status_lines(&reply.runtimes) {
+                let pending = reply.rebootPending == Some(true);
+                for line in varlink_client::runtime_status_lines(&reply.runtimes, pending) {
                     println!("{line}");
                 }
             }

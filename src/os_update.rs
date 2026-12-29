@@ -983,15 +983,21 @@ fn promote_before_boot_write(
     Ok(())
 }
 
-/// The runtime id the marker waits to promote, when its effective phase is
-/// `Activated` (a marker with no phase counts as such) and a reboot is
-/// pending. `None` for any other phase, a missing or unreadable marker, or a
-/// marker that carries no runtime id.
-pub(crate) fn pending_reboot_runtime(base_dir: &Path) -> Option<String> {
+/// The pending reboot, when the marker's effective phase is `Activated` (a
+/// marker with no phase counts as such). `None` for any other phase and for a
+/// missing or unreadable marker. The inner value is the runtime the marker
+/// waits to promote: an apply cut short after activating records none, and the
+/// reboot is pending all the same.
+pub(crate) fn pending_reboot(base_dir: &Path) -> Option<Option<String>> {
     match load_pending_update_from(&pending_update_path_in(base_dir)) {
-        PendingLoad::Present(p) if p.phase.effective() == Phase::Activated => p.runtime_id,
+        PendingLoad::Present(p) if p.phase.effective() == Phase::Activated => Some(p.runtime_id),
         _ => None,
     }
+}
+
+/// The runtime named by [`pending_reboot`], when it names one.
+pub(crate) fn pending_reboot_runtime(base_dir: &Path) -> Option<String> {
+    pending_reboot(base_dir).flatten()
 }
 
 /// Record an explicit reboot choice in a pending update and answer the choice

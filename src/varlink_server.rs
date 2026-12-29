@@ -308,7 +308,9 @@ impl vl_rt::VarlinkInterface for RuntimesHandler {
         match service::runtime::list_runtimes(&self.config) {
             Ok(runtimes) => {
                 let base_dir = self.config.get_avocado_base_dir();
-                call.reply(runtimes_to_varlink(runtimes, Path::new(&base_dir)))
+                let base_path = Path::new(&base_dir);
+                let pending = crate::os_update::pending_reboot(base_path).map(|_| true);
+                call.reply(runtimes_to_varlink(runtimes, base_path), pending)
             }
             Err(e) => map_rt_error!(call, e),
         }

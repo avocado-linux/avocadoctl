@@ -424,3 +424,23 @@ fn a_re_sent_update_keeps_the_no_reboot_choice_until_an_explicit_reboot() {
         "--reboot ended the choice, so auto applies again"
     );
 }
+
+#[test]
+fn a_pending_reboot_with_no_runtime_id_is_shown_and_refuses_another_runtime() {
+    let device = Device::start("auto");
+    // What an apply cut short after activating leaves behind.
+    fs::write(
+        device.base.join("pending-update.json"),
+        r#"{"os_build_id":"b","verify":null,"rollback":null,"previous_slot":"a","new_slot":"b","phase":"activated"}"#,
+    )
+    .unwrap();
+
+    let status = succeeded(&device.client(&["status"]));
+    assert!(status.contains("Reboot pending: an OS update"), "{status}");
+
+    let out = device.client(&["runtime", "activate", OTHER_ID]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr.contains("Reboot pending"), "{stderr}");
+    assert!(!device.base.join("active").exists(), "nothing was switched");
+}

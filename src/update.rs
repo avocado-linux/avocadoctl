@@ -571,17 +571,17 @@ fn run_update(
     // every other phase, which keeps their existing refusals.
     if let Ok(content) = fs::read_to_string(staging_dir.join("manifest.json")) {
         if let Ok(manifest) = serde_json::from_str::<RuntimeManifest>(&content) {
-            if let Some(pending) = crate::os_update::pending_reboot_runtime(base_dir) {
-                if pending == manifest.id {
+            if let Some(pending) = crate::os_update::pending_reboot(base_dir) {
+                if pending.as_ref() == Some(&manifest.id) {
                     println!(
                         "  Runtime {} is already applied and waiting on a reboot, nothing to do.",
-                        short_runtime_id(&pending)
+                        short_runtime_id(&manifest.id)
                     );
                     let _ = fs::remove_dir_all(&staging_dir);
                     return Ok((UpdateOutcome::RebootRequired, accepted));
                 }
                 let _ = fs::remove_dir_all(&staging_dir);
-                return Err(UpdateError::RebootPending(Some(pending)));
+                return Err(UpdateError::RebootPending(pending));
             }
         }
     }
@@ -4494,6 +4494,25 @@ mod tests {
             RuntimeManifest::load_active(tmp.path()).is_none(),
             "runtime activated while a reboot is pending"
         );
+    }
+
+    #[test]
+    fn pending_marker_with_no_runtime_id_refuses_an_extension_only_update() {
+        let repo = TestRepo::new();
+        let tmp = pending_base(b"unused", "activated", "unused");
+        fs::write(
+            tmp.path().join("pending-update.json"),
+            r#"{"os_build_id":"running","verify":null,"rollback":null,"previous_slot":"a","phase":"activated"}"#,
+        )
+        .unwrap();
+
+        let (result, _) = update_over(&repo, tmp.path(), false);
+
+        assert!(
+            matches!(result, Err(UpdateError::RebootPending(None))),
+            "{result:?}"
+        );
+        assert!(RuntimeManifest::load_active(tmp.path()).is_none());
     }
 
     #[test]

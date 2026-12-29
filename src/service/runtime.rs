@@ -388,7 +388,7 @@ fn activate_runtime_streaming_with(
     // Nothing pending: the no-op touches nothing, so it needs no lock and
     // stays an answer while an update holds it. A trial this activation left
     // open without a gate run is taken up again.
-    if is_active && crate::os_update::pending_reboot_runtime(base_path).is_none() {
+    if is_active && crate::os_update::pending_reboot(base_path).is_none() {
         return Ok(resume_trial_streaming(&matched.id, config, trial_host).map(no_reboot_stream));
     }
     let lock = update::acquire_update_lock(base_path)?;
@@ -622,7 +622,7 @@ fn activate_runtime_with_hosts(
         None => Ok(no_op()),
     };
     // See the streaming path: no lock for a no-op with nothing pending.
-    if is_active && crate::os_update::pending_reboot_runtime(base_path).is_none() {
+    if is_active && crate::os_update::pending_reboot(base_path).is_none() {
         return resumed_or_no_op();
     }
     let lock = update::acquire_update_lock(base_path)?;
@@ -723,11 +723,11 @@ pub(crate) fn refuse_other_pending_reboot(
     base_dir: &Path,
     target_id: &str,
 ) -> Result<bool, AvocadoError> {
-    match crate::os_update::pending_reboot_runtime(base_dir) {
-        Some(pending) if pending != target_id => {
-            Err(AvocadoError::RebootPending { runtime: pending })
-        }
-        Some(_) => Ok(true),
+    match crate::os_update::pending_reboot(base_dir) {
+        Some(Some(pending)) if pending == target_id => Ok(true),
+        Some(pending) => Err(AvocadoError::RebootPending {
+            runtime: pending.unwrap_or_default(),
+        }),
         None => Ok(false),
     }
 }
